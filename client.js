@@ -25,23 +25,656 @@
   const PKG = '@local/dsh-git-tree';
   const TAB_KIND = 'gittree';
 
-  /* ===== glyph 表（名称 ↔ 中文，tooltip 与图例用） ===== */
+  /* ===== 国际化（中英双语） =====
+   * 为什么集中成一张表：factory 里只能 require('react')、没有构建步骤，文案散落在
+   * h(...) 里就没法做「zh/en 键集相等」的自测；集中一份还能让语言切换只改一个 state。
+   * 约定：zh / en 的键集必须完全相等（test/logic.mjs 递归断言），值里的 {name} 是插值占位。 */
+  const STRINGS = {
+    zh: {
+      appName: 'GitTree',
+      countEvents: '{events} 个事件 · {lanes} 条泳道',
+      countSearch: '命中 {hits} / 共 {total} 个事件',
+      btnFocus: '聚焦',
+      btnAll: '全部',
+      btnDense: '总览',
+      btnDemo: '演示',
+      btnFollow: '跟随',
+      // 导出（Markdown 摘要 / 独立 SVG 蓝图）：按钮、菜单、文件内容全部走这张表
+      btnExport: '导出',
+      exportCopy: '复制 Markdown',
+      exportMd: '下载 Markdown',
+      exportSvg: '下载 SVG',
+      exportCopied: '已复制',
+      exportFailed: '复制不可用，已改为下载 Markdown',
+      exportDownloadFailed: '下载失败（当前环境不支持）',
+      mdTitle: 'GitTree 会话事件树',
+      mdEvents: '事件：{value}',
+      mdLanes: '泳道：{value}',
+      mdSpan: '时间跨度：{value}',
+      mdErrors: '错误：{value}',
+      mdEmpty: '（没有事件）',
+      mdLaneHead: '{label}（{count} 个事件）',
+      mdLaneHeadOne: '{label}（1 个事件）',
+      svgOmitted: '… 已省略 {count} 行',
+      btnOlder: '加载更早的子代理',
+      capsuleLatest: '↓ 最新事件',
+      langSwitchToEn: 'EN',
+      langSwitchToZh: '中',
+      langTitle: '切换语言',
+      searchPlaceholder: '搜索事件…',
+      searchLabel: '搜索事件',
+      searchClear: '清除搜索',
+      searchEmpty: '没有匹配「{query}」的事件',
+      treeLabel: '会话事件树',
+      laneCardRunning: '{label}（运行中）',
+      laneCardDone: '{label}（已结束）',
+      laneRunning: '运行中',
+      laneDone: '已结束',
+      appConfig: '配置',
+      appConfigTitle: '在插件目录的 apps.json 里增删条目（改完刷新页面即生效）',
+      appConfigMsg: '配置位置：插件目录 / apps.json（改完刷新页面）',
+      appProjects: '{count} 个项目',
+      appMenuHead: '{app} · 选择要打开的项目',
+      appMenuPlain: '只打开应用（不带项目）',
+      appNoEnv: '这个环境不能启动本机程序',
+      appStarted: '已启动',
+      appLaunchFailed: '启动请求失败',
+      appLaunchFailedShort: '启动失败',
+      truncOlder: '⋯ 已折叠更早的 {count} 个事件',
+      emptyTitle: '还没有事件',
+      emptyHint: '开始一次对话后，这里会出现分叉的事件树',
+      legendLine1: '◯ 提交 · ● 推送 · ◉ 审查 · ✓ 测试 · ✕ 失败 · ◇ 派发 · ◎ 合流',
+      legendLine2: '▢ 产物 · ◌ 等待 · ⤳ 引用 · ↻ 重试 · ! 错误 · ○ 起点',
+      legendOlderHint: '· 更早的子代理不在这页历史里',
+      legendForkHint: '· 开子代理后会从这里分叉出彩色光线',
+      statsLine: '{events} 个事件 · {lanes} 条泳道 · {span} · {errors} 个错误 · 常用：{tools}',
+      statsLineNoTools: '{events} 个事件 · {lanes} 条泳道 · {span} · {errors} 个错误',
+      tipErrorPrefix: '错误：',
+      tipErrorFallback: '执行失败',
+      // 树行标题 / 详情（buildRelayTree 生成；纯函数按 lang 取）
+      rowMainLane: '主会话',
+      rowSubagentIndex: '子代理 #{index}',
+      rowSubagentPrefix: '子代理',
+      rowSubagent: '子代理 {label}',
+      rowSpawn: '开子代理',
+      rowTask: '任务 {text}',
+      rowResult: '结果 {text}',
+      rowMerge: '合并 {label}',
+      rowSubagentDone: '子代理结束',
+      rowLaunch: '调用 {label}',
+      rowParallel: '并行派发 {count} 个子代理',
+      rowReview: '审查 {count} 处',
+      rowStartTurn: '开始一轮',
+      rowSteering: '插话',
+      rowContext: '上下文',
+      rowDeliver: '交付 {text}',
+      rowReply: '回复 {text}',
+      rowRetry: '重试',
+      rowError: '错误',
+      rowCompact: '压缩上下文',
+      rowCommand: '命令 {text}',
+      rowMaxTokens: '达到最大 token',
+      rowUnknown: '未知事件',
+      rowSay: '说 {text}',
+      rowOutput: '产出 {text}',
+      rowTurn: '第 {turn} 轮 ',
+      rowModelRetry: '模型调用重试',
+      rowTurnFailed: '本轮失败',
+      rowCompactDetail: '压缩历史消息',
+      rowAppTool: '工具',
+      rowLaunchFailed: '启动失败',
+      rowLaunched: '已启动',
+      glyph_review: '审查',
+      glyph_review_hint: '带勾圆圈',
+      glyph_commit: '提交',
+      glyph_commit_hint: '空心圆',
+      glyph_push: '推送',
+      glyph_push_hint: '实心圆',
+      glyph_test: '测试',
+      glyph_test_hint: '绿 ✓ / 红 ✕',
+      glyph_error: '错误',
+      glyph_error_hint: '红实心圆 !',
+      glyph_retry: '重试',
+      glyph_retry_hint: '红描边 ↻',
+      glyph_artifact: '产物',
+      glyph_artifact_hint: '折角方块',
+      glyph_wait: '等待',
+      glyph_wait_hint: '琥珀圆环',
+      glyph_xref: '交叉引用',
+      glyph_xref_hint: '虚线圆环',
+      glyph_handoff: '派发',
+      glyph_handoff_hint: '菱形',
+      glyph_start: '开始',
+      glyph_start_hint: '小空心圆环',
+      glyph_fork: '分叉',
+      glyph_fork_hint: '空心圆环',
+      glyph_merge: '合流',
+      glyph_merge_hint: '双环',
+      glyph_tool: '工具',
+      glyph_tool_hint: '小圆点',
+      glyph_app: '调用',
+      glyph_app_hint: '工具条图标',
+    },
+    en: {
+      appName: 'GitTree',
+      countEvents: '{events} events · {lanes} lanes',
+      countSearch: 'matched {hits} / {total} events',
+      btnFocus: 'Focus',
+      btnAll: 'All',
+      btnDense: 'Overview',
+      btnDemo: 'Demo',
+      btnFollow: 'Follow',
+      // export (Markdown summary / standalone SVG blueprint)
+      btnExport: 'Export',
+      exportCopy: 'Copy Markdown',
+      exportMd: 'Download Markdown',
+      exportSvg: 'Download SVG',
+      exportCopied: 'Copied',
+      exportFailed: 'Copy unavailable — downloaded Markdown instead',
+      exportDownloadFailed: 'Download failed (not supported here)',
+      mdTitle: 'GitTree session event tree',
+      mdEvents: 'Events: {value}',
+      mdLanes: 'Lanes: {value}',
+      mdSpan: 'Span: {value}',
+      mdErrors: 'Errors: {value}',
+      mdEmpty: '(no events)',
+      mdLaneHead: '{label} ({count} events)',
+      mdLaneHeadOne: '{label} (1 event)',
+      svgOmitted: '… {count} rows omitted',
+      btnOlder: 'Load earlier subagents',
+      capsuleLatest: '↓ Latest',
+      langSwitchToEn: 'EN',
+      langSwitchToZh: '中',
+      langTitle: 'Switch language',
+      searchPlaceholder: 'Search events…',
+      searchLabel: 'Search events',
+      searchClear: 'Clear search',
+      searchEmpty: 'No events match "{query}"',
+      treeLabel: 'Session event tree',
+      laneCardRunning: '{label} (running)',
+      laneCardDone: '{label} (ended)',
+      laneRunning: 'Running',
+      laneDone: 'Ended',
+      appConfig: 'Config',
+      appConfigTitle: 'Add or remove entries in the plugin apps.json (refresh to apply)',
+      appConfigMsg: 'Config: plugin dir / apps.json (refresh after editing)',
+      appProjects: '{count} projects',
+      appMenuHead: '{app} · choose a project',
+      appMenuPlain: 'Open app only (no project)',
+      appNoEnv: 'This environment cannot launch local programs',
+      appStarted: 'Started',
+      appLaunchFailed: 'launch request failed',
+      appLaunchFailedShort: 'Launch failed',
+      truncOlder: '⋯ {count} earlier events folded',
+      emptyTitle: 'No events yet',
+      emptyHint: 'Start a conversation and the branching event tree appears here',
+      legendLine1: '◯ commit · ● push · ◉ review · ✓ test · ✕ fail · ◇ handoff · ◎ merge',
+      legendLine2: '▢ artifact · ◌ wait · ⤳ xref · ↻ retry · ! error · ○ start',
+      legendOlderHint: '· earlier subagents are not in this page history',
+      legendForkHint: '· colored beams branch out here once a subagent starts',
+      statsLine: '{events} events · {lanes} lanes · {span} · {errors} errors · Top: {tools}',
+      statsLineNoTools: '{events} events · {lanes} lanes · {span} · {errors} errors',
+      tipErrorPrefix: 'Error: ',
+      tipErrorFallback: 'Failed',
+      // tree row titles / details (buildRelayTree; resolved by lang)
+      rowMainLane: 'Main session',
+      rowSubagentIndex: 'Subagent #{index}',
+      rowSubagentPrefix: 'Subagent',
+      rowSubagent: 'Subagent {label}',
+      rowSpawn: 'spawn subagent',
+      rowTask: 'Task {text}',
+      rowResult: 'Result {text}',
+      rowMerge: 'Merge {label}',
+      rowSubagentDone: 'subagent finished',
+      rowLaunch: 'Launch {label}',
+      rowParallel: '{count} subagents in parallel',
+      rowReview: 'reviewed {count} items',
+      rowStartTurn: 'Turn started',
+      rowSteering: 'Steering',
+      rowContext: 'Context',
+      rowDeliver: 'Deliver {text}',
+      rowReply: 'Reply {text}',
+      rowRetry: 'Retry',
+      rowError: 'Error',
+      rowCompact: 'Compacting context',
+      rowCommand: 'Command {text}',
+      rowMaxTokens: 'max tokens reached',
+      rowUnknown: 'Unknown event',
+      rowSay: 'Says {text}',
+      rowOutput: 'Output {text}',
+      rowTurn: 'turn {turn} ',
+      rowModelRetry: 'model call retry',
+      rowTurnFailed: 'turn failed',
+      rowCompactDetail: 'compact history',
+      rowAppTool: 'tool',
+      rowLaunchFailed: 'launch failed',
+      rowLaunched: 'launched',
+      glyph_review: 'review',
+      glyph_review_hint: 'circle with check',
+      glyph_commit: 'commit',
+      glyph_commit_hint: 'hollow circle',
+      glyph_push: 'push',
+      glyph_push_hint: 'filled circle',
+      glyph_test: 'test',
+      glyph_test_hint: 'green ✓ / red ✕',
+      glyph_error: 'error',
+      glyph_error_hint: 'red filled circle !',
+      glyph_retry: 'retry',
+      glyph_retry_hint: 'red ring ↻',
+      glyph_artifact: 'artifact',
+      glyph_artifact_hint: 'folded square',
+      glyph_wait: 'wait',
+      glyph_wait_hint: 'amber ring',
+      glyph_xref: 'xref',
+      glyph_xref_hint: 'dashed ring',
+      glyph_handoff: 'handoff',
+      glyph_handoff_hint: 'diamond',
+      glyph_start: 'start',
+      glyph_start_hint: 'small hollow ring',
+      glyph_fork: 'fork',
+      glyph_fork_hint: 'hollow ring',
+      glyph_merge: 'merge',
+      glyph_merge_hint: 'double ring',
+      glyph_tool: 'tool',
+      glyph_tool_hint: 'small dot',
+      glyph_app: 'app',
+      glyph_app_hint: 'toolbar icon',
+    },
+  };
+
+  const LANG_STORAGE_KEY = 'dsh-git-tree:lang';
+  const PREFS_STORAGE_KEY = 'dsh-git-tree:prefs';
+  const LOCALES = { zh: 'zh-CN', en: 'en-US' };
+  const DEFAULT_PREFS = { lang: null, dense: false, follow: true, focusLane: null };
+
+  function isLang(v) {
+    return v === 'zh' || v === 'en';
+  }
+
+  /** 取文案：替换 {name} 占位；vars 里没有的占位原样保留，绝不抛错。 */
+  function t(lang, key, vars) {
+    const table = STRINGS[isLang(lang) ? lang : 'zh'] || STRINGS.zh;
+    const raw = table && typeof table[key] === 'string' ? table[key] : key;
+    if (!vars) return raw;
+    return raw.replace(/\{(\w+)\}/g, function (m, name) {
+      if (!Object.prototype.hasOwnProperty.call(vars, name)) return m;
+      const v = vars[name];
+      return v == null ? m : String(v);
+    });
+  }
+
+  /** 语言判定：显式 zh/en 优先；'auto' 或缺失时看 navigator.language 前缀。 */
+  function resolveLang(navigatorLanguage, stored) {
+    if (isLang(stored)) return stored;
+    const v = typeof navigatorLanguage === 'string' ? navigatorLanguage.toLowerCase() : '';
+    return v.indexOf('zh') === 0 ? 'zh' : 'en';
+  }
+
+  function localeOf(lang) {
+    return LOCALES[isLang(lang) ? lang : 'zh'] || 'zh-CN';
+  }
+
+  function prefsStorage() {
+    return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
+  }
+
+  /** 显式语言键：'dsh-git-tree:lang'（'zh' / 'en' / 'auto'）。 */
+  function readLangKey(storage) {
+    try {
+      if (!storage || typeof storage.getItem !== 'function') return null;
+      const raw = storage.getItem(LANG_STORAGE_KEY);
+      return raw === 'zh' || raw === 'en' || raw === 'auto' ? raw : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function writeLangKey(storage, lang) {
+    try {
+      if (!storage || typeof storage.setItem !== 'function') return;
+      if (lang !== 'auto' && !isLang(lang)) return;
+      storage.setItem(LANG_STORAGE_KEY, lang);
+    } catch (err) { /* 隐私模式写不进去就算了 */ }
+  }
+
+  /** 偏好归一化：类型不对的字段一律退回默认值（readPrefs/writePrefs 共用）。 */
+  function normalizePrefs(prefs) {
+    const p = prefs && typeof prefs === 'object' && !Array.isArray(prefs) ? prefs : {};
+    const lang = p.lang === 'auto' || isLang(p.lang) ? p.lang : null;
+    const focus = typeof p.focusLane === 'number' && isFinite(p.focusLane) && p.focusLane >= 0
+      ? Math.floor(p.focusLane) : null;
+    return { lang: lang, dense: p.dense === true, follow: p.follow !== false, focusLane: focus };
+  }
+
+  /** 读偏好：storage 缺失 / getItem 抛错 / JSON 半截 / 值类型不对，一律返回默认值。 */
+  function readPrefs(storage) {
+    try {
+      if (!storage || typeof storage.getItem !== 'function') return Object.assign({}, DEFAULT_PREFS);
+      const raw = storage.getItem(PREFS_STORAGE_KEY);
+      if (typeof raw !== 'string' || !raw) return Object.assign({}, DEFAULT_PREFS);
+      return normalizePrefs(JSON.parse(raw));
+    } catch (err) {
+      return Object.assign({}, DEFAULT_PREFS);
+    }
+  }
+
+  function writePrefs(storage, prefs) {
+    try {
+      if (!storage || typeof storage.setItem !== 'function') return;
+      storage.setItem(PREFS_STORAGE_KEY, JSON.stringify(normalizePrefs(prefs)));
+    } catch (err) { /* 隐私模式写不进去就算了 */ }
+  }
+
+  /** 搜索：任一字段大小写不敏感子串命中即 true；空 query 对任何行都 true。 */
+  function matchEvent(row, query) {
+    const q = String(query == null ? '' : query).trim().toLowerCase();
+    if (!q) return true;
+    if (!row || typeof row !== 'object') return false;
+    const fields = [row.title, row.detail, row.name, row.callId];
+    for (let i = 0; i < fields.length; i += 1) {
+      const f = fields[i];
+      if (typeof f === 'string' && f.toLowerCase().indexOf(q) >= 0) return true;
+    }
+    return false;
+  }
+
+  /** 底部统计：事件数 / 泳道数 / 时间跨度 / 错误数 / 常用工具 top5。 */
+  function computeStats(rows, lanes) {
+    const list = Array.isArray(rows) ? rows : EMPTY;
+    const laneList = Array.isArray(lanes) ? lanes : EMPTY;
+    let spanMs = 0;
+    if (list.length >= 2) {
+      const first = num(list[0] && list[0].sortTime, 0);
+      const last = num(list[list.length - 1] && list[list.length - 1].sortTime, 0);
+      spanMs = last - first;
+      if (!isFinite(spanMs) || spanMs < 0) spanMs = 0;
+    }
+    let errors = 0;
+    const counts = new Map();
+    list.forEach(function (row) {
+      if (!row || typeof row !== 'object') return;
+      if (row.glyph === 'error') errors += 1;
+      const name = typeof row.name === 'string' ? row.name : '';
+      if (!name) return;
+      counts.set(name, (counts.get(name) || 0) + 1);
+    });
+    const topTools = [];
+    counts.forEach(function (count, name) { topTools.push({ name: name, count: count }); });
+    // 同数按 name 升序：Map 的遍历顺序不可依赖，自测需要确定性
+    topTools.sort(function (a, b) {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
+    return {
+      events: list.length,
+      lanes: laneList.length,
+      spanMs: spanMs,
+      errors: errors,
+      topTools: topTools.slice(0, 5),
+    };
+  }
+
+  /** 毫秒 → 12s / 3m 05s / 1h 02m；不足 1 秒按 0s。 */
+  function formatSpan(ms, lang) {
+    let total = 0;
+    if (typeof ms === 'number' && isFinite(ms) && ms >= 1000) total = Math.round(ms / 1000);
+    if (total < 60) return total + 's';
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    if (m < 60) return m + 'm ' + (s < 10 ? '0' + s : String(s)) + 's';
+    const h = Math.floor(m / 60);
+    const mm = m % 60;
+    return h + 'h ' + (mm < 10 ? '0' + mm : String(mm)) + 'm';
+  }
+
+  /* ===== 导出（Markdown 摘要 / 独立 SVG 蓝图） =====
+   * 为什么直接由数据生成而不是克隆面板 DOM：面板里的泳道色是 CSS 变量 --lc，样式表也在
+   * 面板 <style> 里；克隆出来的文件脱离面板后颜色全丢（变黑）。这里自己画，颜色全部内联。 */
+  const MAX_SVG_ROWS = 400; // 独立 SVG 最多导出多少行
+
+  /** 两位补零（时间戳、文件名共用）。 */
+  function pad2(n) {
+    return n < 10 ? '0' + n : String(n);
+  }
+
+  /** 本地时间 HH:MM:SS（24h、补零）。不用 toLocaleTimeString：locale 会改格式，测试不稳。 */
+  function clockHms(ms) {
+    const d = new Date(typeof ms === 'number' && isFinite(ms) ? ms : 0);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+
+  /** 压成单行 + 反引号换成撇号：保证 Markdown 的行内代码/粗体不会被内容撕开。 */
+  function mdOneLine(v) {
+    return String(v == null ? '' : v).replace(/\s+/g, ' ').trim().replace(/`/g, '\u2019');
+  }
+
+  /** XML 文本转义：& < > " ' 全转；中文原样输出（文件本身是 UTF-8）。 */
+  function xmlEscape(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  /** 行时间：sortTime 优先，退回 time；都没有按 0（1970 本地 0 点）。 */
+  function rowClock(row) {
+    if (!row || typeof row !== 'object') return 0;
+    if (typeof row.sortTime === 'number' && isFinite(row.sortTime)) return row.sortTime;
+    if (typeof row.time === 'number' && isFinite(row.time)) return row.time;
+    return 0;
+  }
+
+  /** 下载用的时间戳：yyyyMMdd-HHmm（本地时间）。 */
+  function stampNow() {
+    const d = new Date();
+    return '' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate())
+      + '-' + pad2(d.getHours()) + pad2(d.getMinutes());
+  }
+
+  /** 把字符串存成文件：Blob + createObjectURL + 隐藏 <a download>，用完立刻 revoke。
+   * 为什么不用 document.body.appendChild：SPEC 硬规则禁止（body 是宿主的，动它会干扰布局）。
+   * 但少数 WebKit 版本要求 <a> 在文档里才会触发下载，所以退一步挂到 documentElement
+   * （html 根节点，不在宿主内容区里），click 之后立即 remove。 */
+  function triggerDownload(text, filename, mime) {
+    if (typeof document === 'undefined' || typeof Blob !== 'function') return false;
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return false;
+    let url = '';
+    try {
+      url = URL.createObjectURL(new Blob([String(text == null ? '' : text)], { type: mime || 'text/plain;charset=utf-8' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      const host = document.documentElement || null;
+      if (host && typeof host.appendChild === 'function') host.appendChild(a);
+      if (typeof a.click === 'function') a.click();
+      else return false;
+      if (a.parentNode && typeof a.parentNode.removeChild === 'function') a.parentNode.removeChild(a);
+      try { URL.revokeObjectURL(url); } catch (err) { /* 已释放也无所谓 */ }
+      return true;
+    } catch (err) {
+      try { if (url && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+      return false;
+    }
+  }
+
+  /** 导出 Markdown 摘要：标题 + 四条统计 + 每条「有行」的泳道一节（空泳道跳过）。 */
+  function buildMarkdownExport(rows, lanes, lang) {
+    const langKey = isLang(lang) ? lang : 'zh';
+    const tr = function (key, vars) { return t(langKey, key, vars); };
+    const list = Array.isArray(rows) ? rows : EMPTY;
+    const laneList = Array.isArray(lanes) ? lanes : EMPTY;
+    const title = '# ' + tr('mdTitle');
+    if (!list.length || !laneList.length) return title + '\n\n' + tr('mdEmpty') + '\n';
+    const stats = computeStats(list, laneList);
+    let text = [
+      title,
+      '',
+      '- ' + tr('mdEvents', { value: stats.events }),
+      '- ' + tr('mdLanes', { value: stats.lanes }),
+      '- ' + tr('mdSpan', { value: formatSpan(stats.spanMs, langKey) }),
+      '- ' + tr('mdErrors', { value: stats.errors }),
+    ].join('\n') + '\n';
+    laneList.forEach(function (lane, lanePos) {
+      if (!lane || typeof lane !== 'object') return;
+      const laneIndex = typeof lane.index === 'number' ? lane.index : lanePos;
+      const own = [];
+      list.forEach(function (row) { if (row && row.lane === laneIndex) own.push(row); });
+      if (!own.length) return; // 没有行的泳道不输出空小节
+      own.sort(function (a, b) { return num(a.index, 0) - num(b.index, 0); });
+      const label = mdOneLine(lane.label || tr('rowMainLane'));
+      text += '\n## ' + tr(own.length === 1 ? 'mdLaneHeadOne' : 'mdLaneHead', { label: label, count: own.length }) + '\n\n';
+      text += own.map(function (row) {
+        const detail = mdOneLine(row.detail);
+        return '- `' + clockHms(rowClock(row)) + '` **' + mdOneLine(row.title) + '**'
+          + (detail ? ' — ' + detail : '');
+      }).join('\n') + '\n';
+    });
+    return text;
+  }
+
+  /** 独立 SVG 里每行圆点的半径分档（只要看得出轻重，不必和面板 1:1）。 */
+  function glyphDotRadius(glyph) {
+    if (glyph === 'error' || glyph === 'test') return 4.6;
+    if (glyph === 'push' || glyph === 'review' || glyph === 'commit') return 3.8;
+    if (glyph === 'tool') return 2.2;
+    return 3.2;
+  }
+
+  /** 独立 SVG 蓝图：深色底 + 泳道竖线 + fork/merge 曲线 + 每行圆点与标题。
+   * 颜色全部写成内联属性（不引用 CSS 变量），文件单独打开/贴进文档都能显示。 */
+  function buildSvgExport(snapshot, lang) {
+    const langKey = isLang(lang) ? lang : 'zh';
+    const tr = function (key, vars) { return t(langKey, key, vars); };
+    const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
+    const rows = Array.isArray(snap.rows) ? snap.rows : EMPTY;
+    const lanes = Array.isArray(snap.lanes) ? snap.lanes : EMPTY;
+    const shown = rows.slice(0, MAX_SVG_ROWS);
+    const omitted = rows.length - shown.length;
+    const drawn = shown.length + (omitted > 0 ? 1 : 0);
+    const laneCount = Math.max(1, lanes.length);
+    const lastLaneX = laneX(laneCount - 1);
+    const W = Math.max(num(snap.canvasW, 0), lastLaneX + 360);
+    const H = Math.max(num(snap.canvasH, 0), drawn ? rowY(drawn - 1) + 34 : 120);
+    const out = [];
+    out.push('<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">');
+    out.push('<style>svg{background:#14161a}text{fill:#e8eaed;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}</style>');
+    out.push('<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="#14161a"/>');
+    if (!shown.length) {
+      // 空树也要是合法 SVG：只画一条居中说明
+      out.push('<text x="' + Math.round(W / 2) + '" y="' + Math.round(H / 2) + '" text-anchor="middle" font-size="12" fill="#8b919c">'
+        + xmlEscape(tr('emptyTitle')) + '</text>');
+      out.push('</svg>');
+      return out.join('\n');
+    }
+
+    const byId = new Map();
+    shown.forEach(function (row) { if (row && row.id != null) byId.set(row.id, row); });
+    const laneIndexAt = function (lane, pos) {
+      return lane && typeof lane.index === 'number' ? lane.index : pos;
+    };
+    const laneMap = new Map();
+    lanes.forEach(function (lane, pos) { if (lane && typeof lane === 'object') laneMap.set(laneIndexAt(lane, pos), lane); });
+    const colorOf = function (laneIndex) {
+      const lane = laneMap.get(laneIndex);
+      const c = lane && lane.color;
+      return typeof c === 'string' && c ? c : LANE_COLORS[Math.abs(laneIndex) % LANE_COLORS.length];
+    };
+    const xOf = function (laneIndex) { return laneX(laneIndex); };
+    const yOf = function (rowIndex) { return rowY(num(rowIndex, 0)); };
+    const hollow = { commit: 1, start: 1, fork: 1, review: 1, xref: 1, merge: 1, wait: 1 };
+
+    // ① 每条泳道的竖线：从该泳道首行画到末行（合流行在主泳道上，不能多画尾巴）
+    lanes.forEach(function (lane, pos) {
+      if (!lane || typeof lane !== 'object') return;
+      const idx = laneIndexAt(lane, pos);
+      const own = shown.filter(function (row) { return row && row.lane === idx; });
+      if (!own.length) return;
+      const y0 = yOf(own[0].index);
+      const y1 = yOf(own[own.length - 1].index);
+      out.push('<line x1="' + xOf(idx) + '" y1="' + y0 + '" x2="' + xOf(idx) + '" y2="' + y1
+        + '" stroke="' + xmlEscape(colorOf(idx)) + '" stroke-width="1.5" opacity="0.55"/>');
+    });
+
+    // ② 子泳道的 fork / merge 曲线（颜色取子泳道色）
+    lanes.forEach(function (lane, pos) {
+      if (!lane || typeof lane !== 'object') return;
+      const idx = laneIndexAt(lane, pos);
+      if (idx === 0) return;
+      const color = xmlEscape(colorOf(idx));
+      const fork = lane.forkRowId != null ? byId.get(lane.forkRowId) : null;
+      const start = lane.startRowId != null ? byId.get(lane.startRowId) : null;
+      if (fork && start) {
+        const x0 = xOf(0); const y0 = yOf(fork.index);
+        const x1 = xOf(idx); const y1 = yOf(start.index);
+        out.push('<path d="M ' + x0 + ' ' + y0 + ' C ' + x0 + ' ' + (y0 + 8) + ', ' + x1 + ' ' + (y1 - 8)
+          + ', ' + x1 + ' ' + y1 + '" fill="none" stroke="' + color + '" stroke-width="1.4" opacity="0.85"/>');
+      }
+      const last = lane.lastRowId != null ? byId.get(lane.lastRowId) : null;
+      const merge = lane.endRowId != null ? byId.get(lane.endRowId) : null;
+      if (last && merge) {
+        const x1 = xOf(idx); const y1 = yOf(last.index);
+        const x0 = xOf(0); const y0 = yOf(merge.index);
+        out.push('<path d="M ' + x1 + ' ' + y1 + ' C ' + x1 + ' ' + (y1 + 8) + ', ' + x0 + ' ' + (y0 - 8)
+          + ', ' + x0 + ' ' + y0 + '" fill="none" stroke="' + color + '" stroke-width="1.4" opacity="0.85"/>');
+      }
+    });
+
+    // ③ 每行：圆点 + 标题文字（标题放在所有泳道线右侧，跟面板的列布局一致）
+    const textX = lastLaneX + 18;
+    shown.forEach(function (row) {
+      if (!row || typeof row !== 'object') return;
+      const laneIndex = num(row.lane, 0);
+      const cx = xOf(laneIndex);
+      const cy = yOf(row.index);
+      const color = row.isError && row.glyph !== 'error' ? '#ef4444' : colorOf(laneIndex);
+      const strokeOnly = hollow[row.glyph] === 1;
+      out.push('<circle cx="' + cx + '" cy="' + cy + '" r="' + glyphDotRadius(row.glyph) + '" fill="'
+        + (strokeOnly ? 'none' : xmlEscape(color))
+        + (strokeOnly ? '" stroke="' + xmlEscape(color) + '" stroke-width="1.4' : '') + '"/>');
+      out.push('<text x="' + textX + '" y="' + (cy + 4) + '" font-size="11" fill="#e8eaed">'
+        + xmlEscape(oneLine(row.title, 60)) + '</text>');
+    });
+
+    // 超出上限：明确写一行「省略了多少」，不要静默截断
+    if (omitted > 0) {
+      const y = yOf(drawn - 1) + 4;
+      out.push('<text x="' + xOf(0) + '" y="' + y + '" font-size="11" fill="#f59e0b">'
+        + xmlEscape(tr('svgOmitted', { count: omitted })) + '</text>');
+    }
+
+    // 泳道名放最底下：顶部留给第一行，标签不与事件重叠
+    lanes.forEach(function (lane, pos) {
+      if (!lane || typeof lane !== 'object') return;
+      const idx = laneIndexAt(lane, pos);
+      out.push('<text x="' + (xOf(idx) + 2) + '" y="' + (H - 9) + '" font-size="10" fill="'
+        + xmlEscape(colorOf(idx)) + '">' + xmlEscape(oneLine(lane.label, 18)) + '</text>');
+    });
+
+    out.push('</svg>');
+    return out.join('\n');
+  }
+
+  /* ===== glyph 表（名称 ↔ 文案键；tooltip 与图例用） ===== */
   const GLYPHS = {
-    review: { label: '审查', hint: '带勾圆圈' },
-    commit: { label: '提交', hint: '空心圆' },
-    push: { label: '推送', hint: '实心圆' },
-    test: { label: '测试', hint: '绿 ✓ / 红 ✕' },
-    error: { label: '错误', hint: '红实心圆 !' },
-    retry: { label: '重试', hint: '红描边 ↻' },
-    artifact: { label: '产物', hint: '折角方块' },
-    wait: { label: '等待', hint: '琥珀圆环' },
-    xref: { label: '交叉引用', hint: '虚线圆环' },
-    handoff: { label: '派发', hint: '菱形' },
-    start: { label: '开始', hint: '小空心圆环' },
-    fork: { label: '分叉', hint: '空心圆环' },
-    merge: { label: '合流', hint: '双环' },
-    tool: { label: '工具', hint: '小圆点' },
-    app: { label: '调用', hint: '工具条图标' },
+    review: { labelKey: 'glyph_review', hintKey: 'glyph_review_hint' },
+    commit: { labelKey: 'glyph_commit', hintKey: 'glyph_commit_hint' },
+    push: { labelKey: 'glyph_push', hintKey: 'glyph_push_hint' },
+    test: { labelKey: 'glyph_test', hintKey: 'glyph_test_hint' },
+    error: { labelKey: 'glyph_error', hintKey: 'glyph_error_hint' },
+    retry: { labelKey: 'glyph_retry', hintKey: 'glyph_retry_hint' },
+    artifact: { labelKey: 'glyph_artifact', hintKey: 'glyph_artifact_hint' },
+    wait: { labelKey: 'glyph_wait', hintKey: 'glyph_wait_hint' },
+    xref: { labelKey: 'glyph_xref', hintKey: 'glyph_xref_hint' },
+    handoff: { labelKey: 'glyph_handoff', hintKey: 'glyph_handoff_hint' },
+    start: { labelKey: 'glyph_start', hintKey: 'glyph_start_hint' },
+    fork: { labelKey: 'glyph_fork', hintKey: 'glyph_fork_hint' },
+    merge: { labelKey: 'glyph_merge', hintKey: 'glyph_merge_hint' },
+    tool: { labelKey: 'glyph_tool', hintKey: 'glyph_tool_hint' },
+    app: { labelKey: 'glyph_app', hintKey: 'glyph_app_hint' },
   };
 
   /* ===== 上方工具条：Host 不可用时的兜底清单（只有展示信息） ===== */
@@ -426,7 +1059,7 @@
   }
 
   /* ===== 折叠算法 ===== */
-  function childLabel(launch, entry, k) {
+  function childLabel(launch, entry, k, langKey) {
     // 工具参数里的 name 就是模型给这个子代理起的名字，比按顺序对 catalog 更可靠
     if (launch && typeof launch.argsName === 'string' && launch.argsName) return launch.argsName;
     if (entry) {
@@ -436,10 +1069,13 @@
     const args = parsedArgs(launch && launch.source);
     if (args && typeof args.name === 'string' && args.name) return args.name;
     if (args && typeof args.label === 'string' && args.label) return args.label;
-    return '子代理 #' + (k + 1);
+    return t(langKey === 'en' ? 'en' : 'zh', 'rowSubagentIndex', { index: k + 1 });
   }
 
-  function buildRelayTree(nodes, runningCalls, catalog, outlines, localCalls) {
+  function buildRelayTree(nodes, runningCalls, catalog, outlines, localCalls, lang) {
+    // 行标题/详情也跟语言走：只认 'en'，其余一律按中文（保持既有默认行为）
+    const langKey = lang === 'en' ? 'en' : 'zh';
+    const tr = function (key, vars) { return t(langKey, key, vars); };
     const nodeList = Array.isArray(nodes) ? nodes : EMPTY;
     const runList = Array.isArray(runningCalls) ? runningCalls : EMPTY;
     const outlineMap = outlines && typeof outlines === 'object' ? outlines : null;
@@ -540,7 +1176,7 @@
     const lanes = [{
       index: 0,
       id: 'main',
-      label: '主会话',
+      label: tr('rowMainLane'),
       color: LANE_COLORS[0],
       parentLane: -1,
       startRowId: null,
@@ -559,7 +1195,7 @@
       const entry = catalogList[k] || null;
       const laneIndex = lanes.length;
       L.laneIndex = laneIndex;
-      L.label = childLabel(L, entry, k);
+      L.label = childLabel(L, entry, k, langKey);
       const lane = {
         index: laneIndex,
         // id 优先 catalog 的 childSessionId，否则用 callId
@@ -630,8 +1266,9 @@
             fork.order = 0;
             fork.lane = 0;
             fork.glyph = L.name === 'team_dispatch' ? 'handoff' : 'fork';
-            fork.title = L.label.indexOf('子代理') === 0 ? L.label : '子代理 ' + L.label;
-            fork.detail = oneLine(base.__argsRaw, 160) || '开子代理';
+            const subPrefix = tr('rowSubagentPrefix');
+            fork.title = L.label.indexOf(subPrefix) === 0 ? L.label : tr('rowSubagent', { label: L.label });
+            fork.detail = oneLine(base.__argsRaw, 160) || tr('rowSpawn');
             fork.name = L.name;
             fork.callId = L.callId;
             fork.__children = [{ label: L.label, brief: briefOfSource(L.source), callId: L.callId }];
@@ -648,7 +1285,7 @@
           start.lane = L.laneIndex;
           start.glyph = 'start';
           start.title = L.label;
-          start.detail = '开子代理';
+          start.detail = tr('rowSpawn');
           start.name = L.name;
           start.callId = L.callId;
           add(start);
@@ -661,7 +1298,7 @@
             task.order = 1.2;
             task.lane = L.laneIndex;
             task.glyph = 'handoff';
-            task.title = '任务 ' + oneLine(brief, 46);
+            task.title = tr('rowTask', { text: oneLine(brief, 46) });
             task.detail = brief;
             task.name = 'subagent-task';
             task.callId = L.callId;
@@ -674,7 +1311,7 @@
             ret.order = 1.8;
             ret.lane = L.laneIndex;
             ret.glyph = 'commit';
-            ret.title = '结果 ' + oneLine(returned, 46);
+            ret.title = tr('rowResult', { text: oneLine(returned, 46) });
             ret.detail = returned;
             ret.name = 'subagent-output';
             ret.callId = L.callId;
@@ -688,8 +1325,8 @@
           merge.glyph = 'merge';
           // 耗时只在拿到真实 callTime 时才有意义（窗口裁掉调用头时两者相等，别显示 0s）
           const elapsed = L.endTime - L.sortTime;
-          merge.title = '合并 ' + L.label + (elapsed >= 1000 ? ' · ' + fmtDuration(elapsed) : '');
-          merge.detail = oneLine(base.__argsRaw, 160) || '子代理结束';
+          merge.title = tr('rowMerge', { label: L.label }) + (elapsed >= 1000 ? ' · ' + fmtDuration(elapsed) : '');
+          merge.detail = oneLine(base.__argsRaw, 160) || tr('rowSubagentDone');
           merge.name = L.name;
           merge.callId = L.callId;
           add(merge);
@@ -715,7 +1352,7 @@
       if (kind === 'user') {
         const row = base;
         row.glyph = 'start';
-        row.title = '开始一轮';
+        row.title = tr('rowStartTurn');
         row.detail = oneLine(contentText(node), 160);
         add(row);
         return;
@@ -724,7 +1361,7 @@
       if (kind === 'steering' || kind === 'context') {
         const row = base;
         row.glyph = 'xref';
-        row.title = kind === 'steering' ? '插话' : '上下文';
+        row.title = kind === 'steering' ? tr('rowSteering') : tr('rowContext');
         row.detail = oneLine(contentText(node), 160);
         add(row);
         return;
@@ -737,7 +1374,9 @@
         const last = isLastAssistant(node, i);
         const row = base;
         row.glyph = last ? 'push' : 'tool';
-        row.title = (last ? '交付 ' : '回复 ') + oneLine(text, 42);
+        row.title = last
+          ? tr('rowDeliver', { text: oneLine(text, 42) })
+          : tr('rowReply', { text: oneLine(text, 42) });
         row.detail = oneLine(text, 160);
         add(row);
         return;
@@ -746,8 +1385,8 @@
       if (kind === 'model-retry') {
         const row = base;
         row.glyph = 'retry';
-        row.title = '重试' + (node.attempt ? ' #' + node.attempt : '');
-        row.detail = oneLine(node.reason || node.code || node.message || '模型调用重试', 160);
+        row.title = tr('rowRetry') + (node.attempt ? ' #' + node.attempt : '');
+        row.detail = oneLine(node.reason || node.code || node.message || tr('rowModelRetry'), 160);
         add(row);
         return;
       }
@@ -756,8 +1395,8 @@
         const row = base;
         row.glyph = 'error';
         row.isError = true;
-        row.title = '错误' + (node.code ? ' ' + node.code : '');
-        row.detail = oneLine(node.message || node.code || '本轮失败', 160);
+        row.title = tr('rowError') + (node.code ? ' ' + node.code : '');
+        row.detail = oneLine(node.message || node.code || tr('rowTurnFailed'), 160);
         add(row);
         return;
       }
@@ -765,8 +1404,8 @@
       if (kind === 'compaction') {
         const row = base;
         row.glyph = 'wait';
-        row.title = '压缩上下文';
-        row.detail = oneLine(node.reason || node.message || '压缩历史消息', 160);
+        row.title = tr('rowCompact');
+        row.detail = oneLine(node.reason || node.message || tr('rowCompactDetail'), 160);
         add(row);
         return;
       }
@@ -774,7 +1413,7 @@
       if (kind === 'command') {
         const row = base;
         row.glyph = 'xref';
-        row.title = '命令 ' + oneLine(node.command || node.name || '', 40);
+        row.title = tr('rowCommand', { text: oneLine(node.command || node.name || '', 40) });
         row.detail = oneLine(node.command || node.message || '', 160);
         add(row);
         return;
@@ -784,7 +1423,7 @@
       if (kind !== 'turn-max-tokens' && kind !== 'unknown') return;
       const row = base;
       row.glyph = 'tool';
-      row.title = kind === 'turn-max-tokens' ? '达到最大 token' : '未知事件';
+      row.title = kind === 'turn-max-tokens' ? tr('rowMaxTokens') : tr('rowUnknown');
       row.detail = oneLine(node.message || '', 160);
       add(row);
     });
@@ -809,8 +1448,9 @@
           fork.order = 0;
           fork.lane = 0;
           fork.glyph = L.name === 'team_dispatch' ? 'handoff' : 'fork';
-          fork.title = L.label.indexOf('子代理') === 0 ? L.label : '子代理 ' + L.label;
-          fork.detail = oneLine(rawArgsText(call), 160) || '开子代理';
+          const subPrefix = tr('rowSubagentPrefix');
+          fork.title = L.label.indexOf(subPrefix) === 0 ? L.label : tr('rowSubagent', { label: L.label });
+          fork.detail = oneLine(rawArgsText(call), 160) || tr('rowSpawn');
           fork.name = L.name;
           fork.running = true;
           fork.callId = L.callId;
@@ -828,7 +1468,7 @@
         start.lane = L.laneIndex;
         start.glyph = 'start';
         start.title = L.label;
-        start.detail = '开子代理';
+        start.detail = tr('rowSpawn');
         start.name = L.name;
         start.running = true;
         start.callId = L.callId;
@@ -840,7 +1480,7 @@
           task.order = 1.2;
           task.lane = L.laneIndex;
           task.glyph = 'handoff';
-          task.title = '任务 ' + oneLine(brief, 46);
+          task.title = tr('rowTask', { text: oneLine(brief, 46) });
           task.detail = brief;
           task.name = 'subagent-task';
           task.callId = L.callId;
@@ -870,8 +1510,9 @@
       const row = baseOf(-100 - i, num(c.time, Date.now()));
       row.lane = 0;
       row.glyph = 'app';
-      row.title = '调用 ' + (c.label || c.appId || '工具') + (c.projectLabel ? ' · ' + c.projectLabel : '');
-      row.detail = c.detail || (c.ok === false ? '启动失败' : '已启动');
+      const appLabel = (c.label || c.appId || tr('rowAppTool')) + (c.projectLabel ? ' · ' + c.projectLabel : '');
+      row.title = tr('rowLaunch', { label: appLabel });
+      row.detail = c.detail || (c.ok === false ? tr('rowLaunchFailed') : tr('rowLaunched'));
       row.name = 'launch:' + (c.appId || '') + (c.projectId ? ':' + c.projectId : '');
       row.callId = c.id || '';
       row.isError = c.ok === false;
@@ -886,7 +1527,7 @@
       const f = forkByAnchor[key];
       if (!f || !f.__children || f.__children.length < 2) return;
       const names = f.__children.map(function (c) { return c.label; }).join(' + ');
-      f.title = '并行派发 ' + f.__children.length + ' 个子代理';
+      f.title = tr('rowParallel', { count: f.__children.length });
       f.detail = names + (f.__children[0].brief ? ' ｜ ' + f.__children[0].brief : '');
       // 扇出节点属于每个子代理那一组：截断时按组保留，它必须跟任一子代理一起被保住
       f.__groupCallIds = f.__children.map(function (c) { return c.callId; });
@@ -942,7 +1583,7 @@
               row.order = 1;
               row.lane = lane.index;
               row.glyph = 'handoff';
-              row.title = '说 ' + text;
+              row.title = tr('rowSay', { text: text });
               row.detail = oneLine(assistantText(n), 160);
               row.name = 'subagent-say';
               add(row);
@@ -961,7 +1602,7 @@
         const step = span / (entries.length + 1);
         entries.forEach(function (e, i) {
           const at = t0 + step * (i + 1);
-          const turn = e && e.turn != null ? '第 ' + e.turn + ' 轮 ' : '';
+          const turn = e && e.turn != null ? tr('rowTurn', { turn: e.turn }) : '';
           const prompt = e && typeof e.prompt === 'string' ? oneLine(e.prompt, 60) : '';
           const response = e && typeof e.response === 'string' ? oneLine(e.response, 60) : '';
           if (prompt) {
@@ -969,7 +1610,7 @@
             ask.order = 1;
             ask.lane = lane.index;
             ask.glyph = 'handoff';
-            ask.title = '任务 ' + turn + oneLine(prompt, 34);
+            ask.title = tr('rowTask', { text: turn + oneLine(prompt, 34) });
             ask.detail = prompt;
             ask.name = 'subagent-task';
             add(ask);
@@ -979,7 +1620,7 @@
             out.order = 1;
             out.lane = lane.index;
             out.glyph = 'commit';
-            out.title = '产出 ' + turn + oneLine(response, 34);
+            out.title = tr('rowOutput', { text: turn + oneLine(response, 34) });
             out.detail = response;
             out.name = 'subagent-output';
             add(out);
@@ -1030,7 +1671,7 @@
         const merged = {};
         Object.keys(head).forEach(function (k) { merged[k] = head[k]; });
         merged.glyph = 'review';
-        merged.title = '审查 ' + run.length + ' 处';
+        merged.title = tr('rowReview', { count: run.length });
         merged.detail = oneLine(run.map(function (r) { return r.title; }).join(' · '), 160);
         folded.push(merged);
       } else {
@@ -1139,6 +1780,7 @@
     '.gt-row:hover { background: var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06)); }',
     '.gt-row.sel { background: var(--dsw-alias-interactive-bg-active,rgba(59,130,246,.16)); }',
     '.gt-row.dim { opacity:.3; }',
+    '.gt-row:focus-visible { outline:1px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-2px; }',
     '.gt-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
     '.gt-meta { margin-left:auto; flex:0 0 auto; }',
     /* 顶部泳道卡片：参考 Lancer 的「会话列头」 */
@@ -1154,9 +1796,17 @@
     '.gt-root.dense .gt-title, .gt-root.dense .gt-meta { display:none; }',
     '.gt-root.dense .gt-g-holder { transform: scale(.62); transform-origin: center; }',
     '.gt-root.dense .gt-count { display:none; }',
-    '.gt-btn { all:unset; cursor:pointer; padding:2px 8px; border-radius:6px; font-size:11px; color: var(--dsw-alias-label-secondary,#a8aeb8); border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); }',
+    '.gt-btn { all:unset; cursor:pointer; flex:0 0 auto; white-space:nowrap; padding:2px 8px; border-radius:6px; font-size:11px; color: var(--dsw-alias-label-secondary,#a8aeb8); border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); }',
     '.gt-btn:hover { background: var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08)); }',
     '.gt-btn[data-on="1"] { color: var(--dsw-alias-brand-primary,#3B82F6); border-color: currentColor; }',
+    '.gt-btn:focus-visible { outline:1px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:1px; }',
+    /* 搜索框：头部里唯一可压缩的一格（窄面板先牺牲它，按钮不换行） */
+    '.gt-search { flex:1 1 96px; min-width:48px; height:20px; box-sizing:border-box; padding:0 6px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); background: var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06)); color: inherit; font: inherit; font-size:11px; }',
+    '.gt-search::placeholder { color: var(--dsw-alias-label-tertiary,#8b919c); }',
+    '.gt-search::-webkit-search-cancel-button { display:none; }',
+    '.gt-search:focus { outline:1px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:0; }',
+    '.gt-search-clear { padding:2px 6px; }',
+    '.gt-stats { white-space:nowrap; }',
     '.gt-legend { flex:0 0 auto; display:flex; flex-wrap:wrap; gap:2px 10px; padding:5px 10px; font-size:10.5px; line-height:1.5; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-legend-hint { color: var(--dsw-alias-label-tertiary,#8b919c); opacity:.8; }',
     '@media (max-width: 240px) { .gt-meta, .gt-count { display:none !important; } }',
@@ -1207,6 +1857,10 @@
     '.gt-app-menu-dot-plain { background:transparent; border:1px solid currentColor; opacity:.5; }',
     '.gt-app-menu-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
     '.gt-app-menu-plain { opacity:.72; }',
+    /* 导出菜单：外壳复用 .gt-app-menu 那套皮，只改贴靠位置（顶栏按钮正下方、右对齐） */
+    '.gt-export-wrap { position:relative; flex:0 0 auto; display:flex; }',
+    '.gt-export-menu { position:absolute; top:calc(100% + 4px); left:auto; right:0; min-width:150px; z-index:130; }',
+    '.gt-export-menu .gt-app-menu-item { padding-left:8px; }',
     /* 光线层：铺满整个面板，永远不吃鼠标（贴 absolute 而不是 fixed，
      * 因为右侧栏滑动时祖先带 transform，fixed 会被它的坐标系带偏） */
     '.gt-beam-layer { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:95; overflow:visible; }',
@@ -1255,7 +1909,9 @@
     return base;
   }
 
-  function getDemoData() {
+  /* 演示数据：全部是「样例对话内容」（用户/助手原文、工具参数、错误消息），不是 UI 文案，
+   * 所以不随语言翻译；lang 参数保留给按语言取样的调用方（缺省按中文）。 */
+  function getDemoData(lang) {
     if (demoCache) return demoCache;
     const nodes = [
       { kind: 'user', seq: 1, time: 1000, content: '在右侧栏做出 GitTree 事件树，泳道要能分叉。' },
@@ -1380,20 +2036,30 @@
           };
         }
 
-        function glyphMeta(glyph) {
-          return GLYPHS[glyph] || GLYPHS.tool;
+        /** glyph → 本地化后的 label/hint（tooltip 用）。 */
+        function glyphMeta(glyph, lang) {
+          const meta = GLYPHS[glyph] || GLYPHS.tool;
+          const l = isLang(lang) ? lang : 'zh';
+          return { label: t(l, meta.labelKey), hint: t(l, meta.hintKey) };
         }
 
-        function laneOf(lanes, index) {
-          return lanes && lanes[index] ? lanes[index] : (lanes && lanes[0]) || { color: LANE_COLORS[0], label: '主会话' };
+        function laneOf(lanes, index, lang) {
+          return lanes && lanes[index]
+            ? lanes[index]
+            : (lanes && lanes[0]) || { color: LANE_COLORS[0], label: t(isLang(lang) ? lang : 'zh', 'rowMainLane') };
         }
 
-        function timeStr(t) {
-          if (typeof t !== 'number' || !isFinite(t)) return '';
+        /** 时间格式化：locale 跟当前语言走；非法 locale 会抛 RangeError，必须兜住。 */
+        function timeStr(ms, lang) {
+          if (typeof ms !== 'number' || !isFinite(ms)) return '';
           try {
-            return new Date(t).toLocaleTimeString();
+            return new Date(ms).toLocaleTimeString(localeOf(lang));
           } catch (err) {
-            return '';
+            try {
+              return new Date(ms).toLocaleTimeString();
+            } catch (e) {
+              return '';
+            }
           }
         }
 
@@ -1465,10 +2131,29 @@
           const useTabInfo = typeof props.useTabInfo === 'function' ? props.useTabInfo : null;
           const hasHooks = !!useChat;
 
+          // 偏好：挂载时读一次 localStorage 作为初始 state（之后这四个值变化时写回）
+          const prefsRef = React.useRef(null);
+          if (prefsRef.current === null) prefsRef.current = readPrefs(prefsStorage());
+          const initialPrefs = prefsRef.current;
+          // 当前语言必须进 state，否则点「EN / 中」不会重渲染。
+          // 判定顺序：显式 lang 键 → prefs.lang → navigator.language 前缀
+          const langState = React.useState(function () {
+            const stored = readLangKey(prefsStorage());
+            const nav = typeof navigator !== 'undefined' ? navigator.language : undefined;
+            return resolveLang(nav, stored !== null ? stored : initialPrefs.lang);
+          });
+          const lang = langState[0];
+          const setLang = langState[1];
+          // 搜索词：只过滤窗口内的行，不改 buildRelayTree 的截断语义
+          const queryState = React.useState('');
+          const query = queryState[0];
+          const setQuery = queryState[1];
+          const tt = function (key, vars) { return t(lang, key, vars); };
+
           const demoState = React.useState(!hasHooks); // 拿不到 hook 时直接演示数据兜底
           const demo = demoState[0];
           const setDemo = demoState[1];
-          const followState = React.useState(true); // 自动跟随默认开
+          const followState = React.useState(initialPrefs.follow); // 自动跟随默认开
           const follow = followState[0];
           const setFollow = followState[1];
           const capsuleState = React.useState(false);
@@ -1484,9 +2169,47 @@
           const focusState = React.useState(null);
           const focusLane = focusState[0];
           const setFocusLane = focusState[1];
-          const denseState = React.useState(false);
+          const denseState = React.useState(initialPrefs.dense);
           const dense = denseState[0];
           const setDense = denseState[1];
+          // 导出菜单：顶栏按钮下方的小菜单 + “已复制”1.5s 瞬时反馈
+          const exportMenuState = React.useState(false);
+          const exportMenu = exportMenuState[0];
+          const setExportMenu = exportMenuState[1];
+          const exportCopiedState = React.useState(false);
+          const exportCopied = exportCopiedState[0];
+          const setExportCopied = exportCopiedState[1];
+          const exportWrapRef = React.useRef(null);
+          const exportCopyTimer = React.useRef(0);
+
+          // 导出菜单：点菜单外区域或按 Esc 关闭。只在打开时挂 document 监听，关掉就摘，
+          // 不常驻 —— 面板被卸载/重挂时也不会留下野监听。
+          React.useEffect(function () {
+            if (!exportMenu) return undefined;
+            if (typeof document === 'undefined' || !document.addEventListener) return undefined;
+            const onDocDown = function (ev) {
+              const wrap = exportWrapRef.current;
+              const target = ev && ev.target;
+              if (wrap && target && typeof wrap.contains === 'function' && wrap.contains(target)) return;
+              setExportMenu(false);
+            };
+            const onDocKey = function (ev) {
+              if (ev && ev.key === 'Escape') setExportMenu(false);
+            };
+            document.addEventListener('mousedown', onDocDown);
+            document.addEventListener('keydown', onDocKey);
+            return function () {
+              try { document.removeEventListener('mousedown', onDocDown); } catch (err) { /* ignore */ }
+              try { document.removeEventListener('keydown', onDocKey); } catch (err) { /* ignore */ }
+            };
+          }, [exportMenu]);
+
+          // 卸载时清掉「已复制」的复原定时器，避免定时器打到已卸载的组件上
+          React.useEffect(function () {
+            return function () {
+              try { if (exportCopyTimer.current) clearTimeout(exportCopyTimer.current); } catch (err) { /* ignore */ }
+            };
+          }, []);
 
           const scrollRef = React.useRef(null);
           const rootRef = React.useRef(null);
@@ -1526,6 +2249,16 @@
               if (beamRef.current) { beamRef.current.destroy(); beamRef.current = null; }
             };
           }, []);
+
+          // 偏好写回：首次挂载不写（否则会把「auto 语言」固化成当前语言）
+          const prefsReadyRef = React.useRef(false);
+          React.useEffect(function () {
+            if (!prefsReadyRef.current) {
+              prefsReadyRef.current = true;
+              return;
+            }
+            writePrefs(prefsStorage(), { lang: lang, dense: dense, follow: follow, focusLane: focusLane });
+          }, [lang, dense, follow, focusLane]);
 
           // 本机调用记录跟着会话走
           React.useEffect(function () {
@@ -1576,11 +2309,39 @@
               sourceNodes, sourceRunning, sourceCatalog,
               demo ? demoData.outlines : outlines,
               demo ? EMPTY : calls,
+              lang,
             );
-          }, [sourceNodes, sourceRunning, sourceCatalog, demo, outlines, calls]);
+          }, [sourceNodes, sourceRunning, sourceCatalog, demo, outlines, calls, lang]);
           const rows = tree.rows || EMPTY;
           const lanes = tree.lanes || [];
           const truncated = tree.truncated || 0;
+
+          const searchActive = query.trim().length > 0;
+          /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
+           * 行是绝对定位的，index 不连续会在树里留下等高的空洞。 */
+          const visibleRows = React.useMemo(function () {
+            if (!searchActive) return rows;
+            const hit = [];
+            for (let i = 0; i < rows.length; i += 1) {
+              if (matchEvent(rows[i], query)) hit.push(rows[i]);
+            }
+            return hit.map(function (row, i) { return Object.assign({}, row, { index: i }); });
+          }, [rows, query, searchActive]);
+          const stats = React.useMemo(function () { return computeStats(rows, lanes); }, [rows, lanes]);
+
+          /* 聚焦泳道读回：只认当前 lanes 里存在的 index ——
+           * 历史里那条泳道没了就忽略，否则整棵树会被压暗成一片。 */
+          const focusRestoredRef = React.useRef(false);
+          React.useEffect(function () {
+            if (focusRestoredRef.current) return;
+            const idx = initialPrefs.focusLane;
+            if (typeof idx !== 'number') { focusRestoredRef.current = true; return; }
+            if (!lanes.length) return; // 等泳道加载出来再判定
+            focusRestoredRef.current = true;
+            for (let i = 0; i < lanes.length; i += 1) {
+              if (lanes[i] && lanes[i].index === idx) { setFocusLane(idx); return; }
+            }
+          }, [lanes]);
 
           /* 子代理「做了什么」：子会话的事件不在父会话日志里，所以要对每个子会话
            * 短暂 retain（打开它自己的历史），再读它的 Chat 会话快照 —— 里面是它真实的
@@ -1898,11 +2659,58 @@
           const pitch = laneCount <= 1 ? LANE_W : Math.max(34, Math.min(LANE_W, usable / (laneCount - 1)));
           const lanesWidth = LANE_X0 + (laneCount - 1) * pitch + 10;
           const canvasW = lanesWidth + TEXT_MIN + 20;
-          const canvasH = Math.max(rows.length * rowH, rowH);
+          const canvasH = Math.max(visibleRows.length * rowH, rowH);
           const yOf = function (i) { return i * rowH + rowH / 2; };
           const xOf = function (i) { return LANE_X0 + i * pitch; };
           const dimmed = function (laneIndex) {
             return focusLane !== null && focusLane !== laneIndex;
+          };
+
+          /* ===== 导出动作（Markdown 摘要 / 独立 SVG 蓝图） =====
+           * 画布尺寸传当前这次渲染算出来的 canvasW/canvasH：导出文件和面板看到的是同一棵树。 */
+          const markdownOf = function () { return buildMarkdownExport(rows, lanes, lang); };
+          const svgOf = function () {
+            return buildSvgExport({ rows: rows, lanes: lanes, canvasW: canvasW, canvasH: canvasH }, lang);
+          };
+          const flashCopied = function () {
+            setExportMenu(false);
+            setExportCopied(true);
+            try {
+              if (exportCopyTimer.current) clearTimeout(exportCopyTimer.current);
+              exportCopyTimer.current = setTimeout(function () { setExportCopied(false); }, 1500);
+            } catch (err) { setExportCopied(false); }
+          };
+          const saveExport = function (text, ext, mime) {
+            const ok = triggerDownload(text, 'git-tree-' + stampNow() + '.' + ext, mime);
+            if (!ok) setAppMsg(tt('exportDownloadFailed')); // 没有 Blob/URL（老环境）：至少给一句提示
+            return ok;
+          };
+          const onExportMd = function () {
+            setExportMenu(false);
+            saveExport(markdownOf(), 'md', 'text/markdown;charset=utf-8');
+          };
+          const onExportSvg = function () {
+            setExportMenu(false);
+            saveExport(svgOf(), 'svg', 'image/svg+xml;charset=utf-8');
+          };
+          const onExportCopy = function () {
+            const md = markdownOf();
+            const fallback = function () {
+              // 复制不可用（无 clipboard / 被拒）→ 退化成下载 Markdown，并给一句可见提示
+              setExportMenu(false);
+              setAppMsg(tt('exportFailed'));
+              saveExport(md, 'md', 'text/markdown;charset=utf-8');
+            };
+            let clip = null;
+            try { clip = typeof navigator !== 'undefined' && navigator ? navigator.clipboard : null; } catch (err) { clip = null; }
+            if (!clip || typeof clip.writeText !== 'function') { fallback(); return; }
+            let pending = null;
+            try { pending = clip.writeText(md); } catch (err) { fallback(); return; }
+            if (pending && typeof pending.then === 'function') {
+              pending.then(function () { flashCopied(); }, function () { fallback(); });
+              return;
+            }
+            flashCopied();
           };
 
           /* 点上方工具条：① 算出这条光线从哪飞到哪 ② 先记一条本机事件（树里立刻多一个节点）
@@ -1990,7 +2798,7 @@
               const canvas = box ? box.querySelector('.gt-canvas') : null;
               const cr = canvas ? canvas.getBoundingClientRect() : null;
               if (cr && beamRef.current) {
-                beamRef.current.emit(from, { x: cr.left + xOf(0), y: cr.top + rows.length * rowH }, app.color);
+                beamRef.current.emit(from, { x: cr.left + xOf(0), y: cr.top + visibleRows.length * rowH }, app.color);
               }
             };
             setTimeout(function () { fly(0); }, 60);
@@ -2005,7 +2813,7 @@
             } catch (err) { cwd = ''; }
             if (!cwd && workspacePath) cwd = workspacePath;
 
-            if (typeof fetch !== 'function') { patch({ ok: false, detail: '这个环境不能启动本机程序' }); return; }
+            if (typeof fetch !== 'function') { patch({ ok: false, detail: tt('appNoEnv') }); return; }
             fetch('/git-tree/launch', {
               method: 'POST',
               credentials: 'same-origin',
@@ -2018,25 +2826,25 @@
                   const launched = res.launched || {};
                   patch({
                     ok: true,
-                    detail: launched.path || '已启动',
+                    detail: launched.path || tt('appStarted'),
                     projectLabel: launched.project || (project ? project.label : ''),
                   });
                   return;
                 }
-                const why = (res && (res.message || res.code)) || '启动失败';
+                const why = (res && (res.message || res.code)) || tt('appLaunchFailedShort');
                 patch({ ok: false, detail: why });
                 setAppMsg(app.label + (project ? ' · ' + project.label : '') + ' · ' + why);
               })
               .catch(function (err) {
                 patch({ ok: false, detail: String(err && err.message || err) });
-                setAppMsg(app.label + ' · 启动请求失败');
+                setAppMsg(app.label + ' · ' + tt('appLaunchFailed'));
               });
           };
 
           // 参考 Lancer：分叉/合流是「虚线」曲线，运行中的泳道再叠一条流动光线。
           const view = React.useMemo(function () {
             const byId = new Map();
-            rows.forEach(function (r) { byId.set(r.id, r); });
+            visibleRows.forEach(function (r) { byId.set(r.id, r); });
             const items = [];
             const beams = [];
 
@@ -2110,7 +2918,7 @@
             // 每个节点在泳道线上挖一个洞：空心圆（提交/审查/起点）不能被线穿过，
             // 否则“空心”看起来就像被切开的实心。用 SVG mask 而不是描边底色，
             // 这样在明暗两套主题、任意容器底色下都对。
-            const holes = rows.map(function (r) {
+            const holes = visibleRows.map(function (r) {
               return h('circle', {
                 key: 'hole-' + r.id,
                 cx: xOf(r.lane), cy: yOf(r.index), r: dense ? 4.5 : GLYPH_MASK_R, fill: '#000',
@@ -2118,12 +2926,13 @@
             });
 
             return { items: items, holes: holes };
-          }, [rows, lanes, canvasH, rowH, dense, focusLane, pitch]);
+          }, [visibleRows, lanes, canvasH, rowH, dense, focusLane, pitch]);
 
           // 挂载与行数变化后滚到底：首帧字体/CSS 可能还没算出高度，所以补一帧再滚一次。
           React.useEffect(function () {
             const el = scrollRef.current;
-            if (!el || !follow) return;
+            // 搜索时暂停跟随：过滤后行数变少，自动滚到底会乱跳
+            if (!el || !follow || searchActive) return;
             mountGuardRef.current = Date.now();
             const scroll = function () {
               if (!scrollRef.current) return;
@@ -2138,11 +2947,11 @@
               if (raf) { try { cancelAnimationFrame(raf); } catch (err) { /* ignore */ } }
               clearTimeout(t);
             };
-          }, [rows.length, follow]);
+          }, [visibleRows.length, follow, searchActive]);
 
           const onScroll = function (e) {
             const el = e && e.currentTarget;
-            if (!el) return;
+            if (!el || searchActive) return; // 搜索期间不让滚动改跟随状态
             // 刚挂载时的滚动事件不算“用户向上翻”，否则跟随会被自己关掉。
             if (Date.now() - mountGuardRef.current < 400) return;
             const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -2213,14 +3022,55 @@
             }
           };
 
+          /* 树容器键盘：↑/↓ 与 j/k 移动选中行，Enter = 该行的点击（滚到对话），
+           * Esc 清搜索并退出聚焦。输入框里的按键不吞 —— Esc 由 input 自己处理。 */
+          const onTreeKeyDown = function (ev) {
+            const target = ev && ev.target;
+            const tag = target && target.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || (target && target.isContentEditable)) return;
+            const key = ev && ev.key;
+            const list = visibleRows;
+            if (!list.length) return;
+            let cur = -1;
+            for (let i = 0; i < list.length; i += 1) {
+              if (list[i].id === selected) { cur = i; break; }
+            }
+            if (key === 'ArrowDown' || key === 'j' || key === 'J') {
+              ev.preventDefault();
+              const next = list[cur < 0 ? 0 : Math.min(list.length - 1, cur + 1)];
+              if (next) setSelected(next.id);
+              return;
+            }
+            if (key === 'ArrowUp' || key === 'k' || key === 'K') {
+              ev.preventDefault();
+              const prev = list[cur < 0 ? 0 : Math.max(0, cur - 1)];
+              if (prev) setSelected(prev.id);
+              return;
+            }
+            if (key === 'Enter') {
+              if (cur >= 0) { ev.preventDefault(); onRowClick(list[cur]); }
+              return;
+            }
+            if (key === 'Escape') {
+              setQuery('');
+              setFocusLane(null);
+              setExportMenu(false); // 导出菜单也吃 Esc（打开时 document 上另有监听兜底）
+            }
+          };
+
           const rowEls = React.useMemo(function () {
-            return rows.map(function (row) {
-              const lane = laneOf(lanes, row.lane);
+            return visibleRows.map(function (row) {
+              const lane = laneOf(lanes, row.lane, lang);
               const color = lane.color || LANE_COLORS[0];
               const dim = dimmed(row.lane);
+              const isSel = selected === row.id;
               return h('div', {
                 key: row.id,
-                className: 'gt-row' + (selected === row.id ? ' sel' : '') + (dim ? ' dim' : ''),
+                role: 'treeitem',
+                'aria-level': 1,
+                'aria-selected': isSel ? 'true' : 'false',
+                tabIndex: isSel ? 0 : -1,
+                className: 'gt-row' + (isSel ? ' sel' : '') + (dim ? ' dim' : ''),
                 style: { top: row.index * rowH, height: rowH, paddingLeft: lanesWidth + 6 },
                 onMouseEnter: function (ev) {
                   lastTipPos.current = { x: ev.clientX, y: ev.clientY };
@@ -2239,14 +3089,14 @@
                 h('span', { className: 'gt-meta' }, row.running ? '⋯' : '')
               );
             });
-          }, [rows, lanes, lanesWidth, rowH, selected, focusLane, dense]);
+          }, [visibleRows, lanes, lanesWidth, rowH, selected, focusLane, dense]);
 
           /* 每长出一行就拉一根光线：上一行的图形 → 新行的图形。
            * 为什么放在 DOM 之后：落点必须量**渲染后**的坐标（行会被压缩/换列/滚动），
            * 提前算几何会和实际位置差十几像素。首次挂载不发光（那是历史，不是「刚刚发生」）。 */
           const seenRowsRef = React.useRef(null);
           React.useEffect(function () {
-            const ids = rows.map(function (r) { return r.id; });
+            const ids = visibleRows.map(function (r) { return r.id; });
             const prevIds = seenRowsRef.current;
             seenRowsRef.current = ids;
             if (!prevIds) return;
@@ -2264,8 +3114,8 @@
                   if (!cur || !prev) continue;
                   const a = prev.getBoundingClientRect();
                   const b = cur.getBoundingClientRect();
-                  const row = rows[idx];
-                  const lane = laneOf(lanes, row ? row.lane : 0);
+                  const row = visibleRows[idx];
+                  const lane = laneOf(lanes, row ? row.lane : 0, lang);
                   beamRef.current.emit(
                     { x: a.left + a.width / 2, y: a.top + a.height / 2 },
                     { x: b.left + b.width / 2, y: b.top + b.height / 2 },
@@ -2275,22 +3125,22 @@
               } catch (err) { /* 光线是装饰，失败不影响树 */ }
             }, 70);
             return function () { clearTimeout(timer); };
-          }, [rows]);
+          }, [visibleRows]);
 
           let tipEl = null;
           if (tip) {
-            const tipLane = laneOf(lanes, tip.row.lane);
+            const tipLane = laneOf(lanes, tip.row.lane, lang);
             const pos = tipPos(tip.x, tip.y);
             tipEl = h('div', { className: 'gt-tip', style: pos },
               h('div', { className: 'gt-tip-head' },
-                h('span', null, glyphMeta(tip.row.glyph).label),
+                h('span', null, glyphMeta(tip.row.glyph, lang).label),
                 h('span', { className: 'gt-tip-bar', style: { background: tipLane.color } }),
                 h('span', null, tipLane.label),
-                h('span', null, timeStr(tip.row.sortTime))
+                h('span', null, timeStr(tip.row.sortTime, lang))
               ),
               h('div', { className: 'gt-tip-t' }, tip.row.title),
               tip.row.detail ? h('div', { className: 'gt-tip-d' }, tip.row.detail) : null,
-              tip.row.isError ? h('div', { className: 'gt-tip-e' }, '错误：' + (tip.row.detail || '执行失败')) : null
+              tip.row.isError ? h('div', { className: 'gt-tip-e' }, tt('tipErrorPrefix') + (tip.row.detail || tt('tipErrorFallback'))) : null
             );
           }
 
@@ -2306,13 +3156,13 @@
               'data-on': on ? '1' : '0',
               'data-lane': String(lane.index),
               style: { '--lc': lane.color },
-              title: lane.label + (lane.active ? '（运行中）' : '（已结束）'),
+              title: tt(lane.active ? 'laneCardRunning' : 'laneCardDone', { label: lane.label }),
               onClick: function () { setFocusLane(on ? null : lane.index); },
             },
               h('span', { className: 'gt-lane-name' }, lane.label),
               h('span', { className: 'gt-lane-state' },
                 h('span', { className: 'gt-lane-dot' + (lane.active ? '' : ' idle') }),
-                lane.active ? '运行中' : '已结束')
+                tt(lane.active ? 'laneRunning' : 'laneDone'))
             );
           });
 
@@ -2323,28 +3173,99 @@
           },
             h('style', null, CSS),
             h('header', { className: 'gt-head' },
-              h('span', { className: 'gt-name' }, 'GitTree'),
-              h('span', { className: 'gt-count' }, totalEvents + ' 个事件 · ' + lanes.length + ' 条泳道'),
+              h('span', { className: 'gt-name' }, tt('appName')),
+              h('span', { className: 'gt-count' }, searchActive
+                ? tt('countSearch', { hits: visibleRows.length, total: totalEvents })
+                : tt('countEvents', { events: totalEvents, lanes: lanes.length })),
+              h('input', {
+                className: 'gt-search',
+                type: 'search',
+                role: 'searchbox',
+                'data-gt': 'search',
+                value: query,
+                placeholder: tt('searchPlaceholder'),
+                'aria-label': tt('searchLabel'),
+                // 搜索时自动暂停跟随：过滤后行数变少，自动滚到底会乱跳
+                onChange: function (ev) { setQuery(ev.target.value); setFollow(false); },
+                onKeyDown: function (ev) {
+                  // 输入框里的 Esc 只清搜索，不冒泡去动树
+                  if (ev.key === 'Escape') { ev.preventDefault(); setQuery(''); }
+                },
+              }),
+              query
+                ? h('button', {
+                  className: 'gt-btn gt-search-clear', type: 'button', 'data-gt': 'search-clear',
+                  'aria-label': tt('searchClear'), title: tt('searchClear'),
+                  onClick: function () { setQuery(''); },
+                }, '×')
+                : null,
+              h('button', {
+                className: 'gt-btn', type: 'button', 'data-gt': 'lang',
+                'aria-label': tt('langTitle'), title: tt('langTitle'),
+                'aria-pressed': lang === 'en' ? 'true' : 'false',
+                onClick: function () {
+                  const next = lang === 'zh' ? 'en' : 'zh';
+                  setLang(next);
+                  writeLangKey(prefsStorage(), next);
+                },
+              }, lang === 'zh' ? tt('langSwitchToEn') : tt('langSwitchToZh')),
               h('button', {
                 className: 'gt-btn', type: 'button', 'data-gt': 'focus',
                 'data-on': focusLane !== null ? '1' : '0',
+                'aria-label': tt('btnFocus'), 'aria-pressed': focusLane !== null ? 'true' : 'false',
                 onClick: function () { setFocusLane(null); },
-              }, focusLane !== null ? '全部' : '聚焦'),
+              }, focusLane !== null ? tt('btnAll') : tt('btnFocus')),
               h('button', {
                 className: 'gt-btn', type: 'button', 'data-gt': 'dense',
                 'data-on': dense ? '1' : '0',
+                'aria-label': tt('btnDense'), 'aria-pressed': dense ? 'true' : 'false',
                 onClick: function () { setDense(!dense); },
-              }, '总览'),
+              }, tt('btnDense')),
               h('button', {
                 className: 'gt-btn', type: 'button', 'data-gt': 'demo',
                 'data-on': demo ? '1' : '0',
+                'aria-label': tt('btnDemo'), 'aria-pressed': demo ? 'true' : 'false',
                 onClick: function () { setDemo(!demo); },
-              }, '演示'),
+              }, tt('btnDemo')),
               h('button', {
                 className: 'gt-btn', type: 'button', 'data-gt': 'fit',
                 'data-on': follow ? '1' : '0',
+                'aria-label': tt('btnFollow'), 'aria-pressed': follow ? 'true' : 'false',
                 onClick: toggleFollow,
-              }, '跟随')
+              }, tt('btnFollow')),
+              // 导出：按钮下方弹一个小菜单（复制 / 下载 Markdown / 下载 SVG）。
+              // 外层 div 是定位锚点，菜单绝对定位在它下面，跟工具条的项目菜单同一套皮。
+              h('div', { className: 'gt-export-wrap', ref: exportWrapRef },
+                h('button', {
+                  className: 'gt-btn', type: 'button', 'data-gt': 'export',
+                  'aria-haspopup': 'menu',
+                  'aria-expanded': exportMenu ? 'true' : 'false',
+                  'aria-label': tt('btnExport'), title: tt('btnExport'),
+                  onClick: function () { setExportMenu(!exportMenu); },
+                }, exportCopied ? tt('exportCopied') : tt('btnExport')),
+                exportMenu
+                  ? h('div', {
+                    className: 'gt-app-menu gt-export-menu',
+                    role: 'menu',
+                    'data-gt': 'export-menu',
+                    'aria-label': tt('btnExport'),
+                  },
+                    h('button', {
+                      className: 'gt-app-menu-item', type: 'button', role: 'menuitem',
+                      'data-gt': 'export-copy',
+                      onClick: onExportCopy,
+                    }, tt('exportCopy')),
+                    h('button', {
+                      className: 'gt-app-menu-item', type: 'button', role: 'menuitem',
+                      'data-gt': 'export-md',
+                      onClick: onExportMd,
+                    }, tt('exportMd')),
+                    h('button', {
+                      className: 'gt-app-menu-item', type: 'button', role: 'menuitem',
+                      'data-gt': 'export-svg',
+                      onClick: onExportSvg,
+                    }, tt('exportSvg')))
+                  : null)
             ),
             // 上方工具条：点一下 → 启动 + 树上记一个节点 + 一条光线飞过去。
             // 外面这层是**定位锚点**：项目菜单是它的绝对定位子元素，
@@ -2366,19 +3287,19 @@
                       : (app.glyph || String(app.label || '').slice(0, 2))),
                   h('span', { className: 'gt-app-name' }, app.label),
                   app.projectCount > 0
-                    ? h('span', { className: 'gt-app-dot', title: app.projectCount + ' 个项目' })
+                    ? h('span', { className: 'gt-app-dot', title: tt('appProjects', { count: app.projectCount }) })
                     : null);
               }),
               h('button', {
                 className: 'gt-app gt-app-add',
                 type: 'button',
-                title: '在插件目录的 apps.json 里增删条目（改完刷新页面即生效）',
+                title: tt('appConfigTitle'),
                 onClick: function () {
-                  setAppMsg('配置位置：插件目录 / apps.json（改完刷新页面）');
+                  setAppMsg(tt('appConfigMsg'));
                 },
               },
                 h('span', { className: 'gt-app-ico' }, '+'),
-                h('span', { className: 'gt-app-name' }, '配置'))
+                h('span', { className: 'gt-app-name' }, tt('appConfig')))
               ),
               // 项目菜单：一条软件下配了多个工程/模型时，先选「哪个项目」再启动
               appMenu
@@ -2389,7 +3310,7 @@
                       className: 'gt-app-menu',
                       style: { left: Math.max(2, appMenu.x), top: appMenu.y },
                     },
-                      h('div', { className: 'gt-app-menu-head' }, app.label + ' · 选择要打开的项目'),
+                      h('div', { className: 'gt-app-menu-head' }, tt('appMenuHead', { app: app.label })),
                       (app.projects || []).map(function (p) {
                         return h('button', {
                           key: app.id + ':' + p.id,
@@ -2411,18 +3332,24 @@
                         'data-project': '',
                         onClick: function (ev) { setAppMenu(null); doLaunch(app, ev, null); },
                       }, h('span', { className: 'gt-app-menu-dot gt-app-menu-dot-plain' }),
-                         h('span', { className: 'gt-app-menu-label' }, '只打开应用（不带项目）')));
+                         h('span', { className: 'gt-app-menu-label' }, tt('appMenuPlain'))));
                   })()
                 : null
             ),
             appMsg ? h('div', { className: 'gt-app-msg' }, appMsg) : null,
             lanes.length > 0 ? h('div', { className: 'gt-lanes' }, laneCards) : null,
             truncated > 0
-              ? h('div', { className: 'gt-trunc' }, '⋯ 已折叠更早的 ' + truncated + ' 个事件')
+              ? h('div', { className: 'gt-trunc' }, tt('truncOlder', { count: truncated }))
               : null,
             h('div', { className: 'gt-body' },
               h('div', { className: 'gt-scroll', ref: scrollRef, onScroll: onScroll },
-                h('div', { className: 'gt-canvas', style: { height: canvasH, minWidth: canvasW, position: 'relative' } },
+                h('div', {
+                  className: 'gt-canvas',
+                  role: 'tree',
+                  'aria-label': tt('treeLabel'),
+                  onKeyDown: onTreeKeyDown,
+                  style: { height: canvasH, minWidth: canvasW, position: 'relative' },
+                },
                   h('svg', { className: 'gt-lines', width: canvasW, height: canvasH },
                     h('defs', null,
                       h('filter', { id: 'gt-glow', x: '-60%', y: '-60%', width: '220%', height: '220%' },
@@ -2436,30 +3363,57 @@
                     h('g', { mask: 'url(#gt-node-mask)' }, view.items)
                   ),
                   rowEls,
-                  rows.length === 0
-                    ? h('div', { className: 'gt-empty' },
-                        h('b', null, '还没有事件'),
-                        h('span', null, '开始一次对话后，这里会出现分叉的事件树')
-                      )
+                  visibleRows.length === 0
+                    ? (searchActive
+                      // 0 命中：给一行说明 + 清空入口，否则用户以为树坏了
+                      ? h('div', { className: 'gt-empty' },
+                          h('b', null, tt('searchEmpty', { query: query.trim() })),
+                          h('button', {
+                            className: 'gt-btn', type: 'button', 'data-gt': 'search-reset',
+                            'aria-label': tt('searchClear'),
+                            onClick: function () { setQuery(''); },
+                          }, tt('searchClear')))
+                      : h('div', { className: 'gt-empty' },
+                          h('b', null, tt('emptyTitle')),
+                          h('span', null, tt('emptyHint'))))
                     : null
                 )
               ),
               showCapsule
-                ? h('button', { className: 'gt-capsule', type: 'button', onClick: resumeFollow }, '↓ 最新事件')
+                ? h('button', { className: 'gt-capsule', type: 'button', onClick: resumeFollow }, tt('capsuleLatest'))
                 : null
             ),
             h('footer', { className: 'gt-legend' },
-              h('span', null, '◯ 提交 · ● 推送 · ◉ 审查 · ✓ 测试 · ✕ 失败 · ◇ 派发 · ◎ 合流'),
-              h('span', null, '▢ 产物 · ◌ 等待 · ⤳ 引用 · ↻ 重试 · ! 错误 · ○ 起点'),
+              h('span', null, tt('legendLine1')),
+              h('span', null, tt('legendLine2')),
               lanes.length <= 1
                 ? (catalogList.length > 0
                   // 已经有子代理、但它们在更早的、还没加载的历史里
-                  ? h('span', { className: 'gt-legend-hint' }, '· 更早的子代理不在这页历史里')
-                  : h('span', { className: 'gt-legend-hint' }, '· 开子代理后会从这里分叉出彩色光线'))
+                  ? h('span', { className: 'gt-legend-hint' }, tt('legendOlderHint'))
+                  : h('span', { className: 'gt-legend-hint' }, tt('legendForkHint')))
                 : null,
+              // 底部统计：事件 / 泳道 / 跨度 / 错误 / 常用工具（全部走 STRINGS）
+              h('span', { className: 'gt-stats', 'data-gt': 'stats' },
+                stats.topTools.length
+                  ? tt('statsLine', {
+                    events: stats.events,
+                    lanes: stats.lanes,
+                    span: formatSpan(stats.spanMs, lang),
+                    errors: stats.errors,
+                    tools: stats.topTools.map(function (x) { return x.name + '×' + x.count; }).join(' '),
+                  })
+                  : tt('statsLineNoTools', {
+                    events: stats.events,
+                    lanes: stats.lanes,
+                    span: formatSpan(stats.spanMs, lang),
+                    errors: stats.errors,
+                  })),
               // 长会话只加载了尾部一页时，早先的子代理不在窗口里：给一个明确的「往前翻」入口
               lanes.length <= 1 && catalogList.length > 0
-                ? h('button', { className: 'gt-btn', type: 'button', 'data-gt': 'older', onClick: loadOlder }, '加载更早的子代理')
+                ? h('button', {
+                  className: 'gt-btn', type: 'button', 'data-gt': 'older',
+                  'aria-label': tt('btnOlder'), onClick: loadOlder,
+                }, tt('btnOlder'))
                 : null),
             // 光线层（整屏固定、不吃鼠标）：所有飞行动效都画在这里
             h('svg', { className: 'gt-beam-layer', ref: beamSvgRef, 'aria-hidden': 'true' },
@@ -2764,11 +3718,24 @@
       MAX_ROWS: MAX_ROWS,
       laneX: laneX,
       rowY: rowY,
+      demoTool: demoTool,
       getDemoData: getDemoData,
       createBeamLayer: createBeamLayer,
       FALLBACK_APPS: FALLBACK_APPS,
       readCalls: readCalls,
       saveCalls: saveCalls,
+      STRINGS: STRINGS,
+      t: t,
+      matchEvent: matchEvent,
+      computeStats: computeStats,
+      formatSpan: formatSpan,
+      buildMarkdownExport: buildMarkdownExport,
+      buildSvgExport: buildSvgExport,
+      MAX_SVG_ROWS: MAX_SVG_ROWS,
+      clockHms: clockHms,
+      readPrefs: readPrefs,
+      writePrefs: writePrefs,
+      resolveLang: resolveLang,
     };
   } catch (err) {
     /* window 不存在时安静跳过 */

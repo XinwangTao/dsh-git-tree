@@ -26,6 +26,7 @@ const win = {
 
 const sandbox = {
   window: win,
+  navigator: { language: 'zh-CN' },
   console,
   setTimeout,
   clearTimeout,
@@ -219,8 +220,9 @@ function fakeRuntimeSmoke() {
     },
   };
   const sandbox2 = {
-    window: win2, console, setTimeout, clearTimeout, Date, JSON, Math, Array, Object,
-    String, Number, Boolean, Error, RegExp, Map, Set, Promise, parseInt, parseFloat, isFinite, isNaN,
+    window: win2, navigator: { language: 'zh-CN' }, console, setTimeout, clearTimeout, Date, JSON,
+    Math, Array, Object, String, Number, Boolean, Error, RegExp, Map, Set, Promise,
+    parseInt, parseFloat, isFinite, isNaN,
   };
   sandbox2.globalThis = sandbox2;
   vm.createContext(sandbox2);
@@ -257,11 +259,21 @@ function fakeRuntimeSmoke() {
     useCallback(fn) { return fn; },
   };
 
+  // 渲染树采集：a11y / 搜索 smoke 要断言「某个按钮/输入框/文本真的出现在输出里」，
+  // 但不引真的 DOM —— 只把每个元素的 type/props 与所有文本子节点记下来。
+  const captured = { nodes: [], text: [] };
+
   function renderEl(el) {
-    if (el == null || typeof el !== 'object') return el;
+    if (el == null) return el;
+    if (typeof el === 'string' || typeof el === 'number') {
+      captured.text.push(String(el));
+      return el;
+    }
+    if (typeof el !== 'object') return el;
     if (Array.isArray(el)) { el.forEach(renderEl); return el; }
     const type = el.type;
     const props = el.props || {};
+    captured.nodes.push({ type: type, props: props });
     if (typeof type === 'function') {
       const savedState = hookState;
       const savedIndex = hookIndex;
@@ -360,11 +372,13 @@ function fakeRuntimeSmoke() {
   renderEl(React.createElement(drawer.component, {}));
   if (!warned) throw new Error('降级时没有走 logger.warn');
 
-  return { opened, warned };
+  return { opened, warned, captured: captured };
 }
 
+let smokeResult = null;
 try {
   const r = fakeRuntimeSmoke();
+  smokeResult = r;
   await new Promise((resolve) => setTimeout(resolve, 600));
 
   // 演示模式：必须是 3 条泳道且覆盖规格要求的全部 glyph
@@ -434,5 +448,356 @@ try {
 } catch (err) {
   console.error('smoke FAIL - ' + (err && err.stack ? err.stack : err));
   process.exitCode = 1;
+}
+
+/* ================= 追加用例（i18n / 偏好 / 搜索 / 统计 / a11y） =================
+ * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
+ */
+const X = DEBUG;
+const EXTRA_TOTAL = 22;
+let extraPassed = 0;
+const extraFailures = [];
+
+function testExtra(name, fn) {
+  try {
+    fn();
+    extraPassed += 1;
+    console.log('ok extra ' + extraPassed + ' - ' + name);
+  } catch (err) {
+    extraFailures.push(name + ': ' + (err && err.message ? err.message : String(err)));
+    console.error('not ok extra - ' + name + ': ' + (err && err.stack ? err.stack : err));
+  }
+}
+
+/** 递归收集叶子键路径，用来断言 zh/en 的键集完全相等。 */
+function collectKeys(obj, prefix, out) {
+  const acc = out || [];
+  Object.keys(obj || {}).sort().forEach((k) => {
+    const path = prefix ? prefix + '.' + k : k;
+    const v = obj[k];
+    if (v && typeof v === 'object' && !Array.isArray(v)) collectKeys(v, path, acc);
+    else acc.push(path);
+  });
+  return acc;
+}
+
+const DEFAULT_PREFS = { lang: null, dense: false, follow: true, focusLane: null };
+
+/* 1. STRINGS zh/en 键集完全相等 */
+testExtra('STRINGS 中英键集完全相等', () => {
+  const zh = collectKeys(X.STRINGS.zh);
+  const en = collectKeys(X.STRINGS.en);
+  const missing = zh.filter((k) => en.indexOf(k) < 0);
+  const extra = en.filter((k) => zh.indexOf(k) < 0);
+  assert.deepEqual(missing, [], 'en 缺少键: ' + missing.join(','));
+  assert.deepEqual(extra, [], 'en 多出键: ' + extra.join(','));
+  assert.ok(zh.length >= 60, '文案键数应 >= 60，实际 ' + zh.length);
+  assert.ok(zh.indexOf('searchPlaceholder') >= 0, '缺少搜索文案键');
+  assert.ok(zh.indexOf('statsLine') >= 0, '缺少统计文案键');
+});
+
+/* 2. t() 插值：替换 / 缺变量原样保留 / 不抛错 */
+testExtra('t() 插值与缺变量容错', () => {
+  assert.equal(X.t('zh', 'countEvents', { events: 3, lanes: 2 }), '3 个事件 · 2 条泳道');
+  assert.equal(X.t('en', 'countEvents', { events: 3, lanes: 2 }), '3 events · 2 lanes');
+  assert.equal(X.t('zh', 'countEvents', { events: 3 }), '3 个事件 · {lanes} 条泳道');
+  assert.equal(X.t('zh', 'countEvents'), '{events} 个事件 · {lanes} 条泳道');
+  assert.equal(X.t('en', 'no-such-key'), 'no-such-key');
+  assert.doesNotThrow(() => X.t('zh', 'countEvents', { events: undefined, lanes: null }));
+  assert.equal(X.t('zh', 'countEvents', { events: undefined, lanes: null }), '{events} 个事件 · {lanes} 条泳道');
+});
+
+/* 3. resolveLang 六种组合 */
+testExtra('resolveLang 判定顺序', () => {
+  assert.equal(X.resolveLang('zh-CN', null), 'zh');
+  assert.equal(X.resolveLang('en-US', null), 'en');
+  assert.equal(X.resolveLang(undefined, null), 'en');
+  assert.equal(X.resolveLang('zh-CN', 'en'), 'en');
+  assert.equal(X.resolveLang('en', 'auto'), 'en');
+  assert.equal(X.resolveLang('zh', 'auto'), 'zh');
+});
+
+/* 4. matchEvent：空 query / 大小写 / detail / name / undefined 字段 */
+testExtra('matchEvent 过滤语义', () => {
+  const row = { title: 'git push origin main', detail: 'Detail-X', name: 'pwsh', callId: 'c-9' };
+  assert.equal(X.matchEvent(row, ''), true);
+  assert.equal(X.matchEvent(row, '   '), true);
+  assert.equal(X.matchEvent(row, 'PUSH'), true);
+  assert.equal(X.matchEvent(row, 'detail-x'), true);
+  assert.equal(X.matchEvent(row, 'PWSH'), true);
+  assert.equal(X.matchEvent(row, 'c-9'), true);
+  assert.equal(X.matchEvent(row, 'not-there'), false);
+  assert.equal(X.matchEvent(null, 'x'), false);
+  assert.doesNotThrow(() => X.matchEvent({ title: undefined, detail: undefined, name: undefined, callId: undefined }, 'x'));
+  assert.equal(X.matchEvent({}, 'x'), false);
+});
+
+/* 5. computeStats：固定 3 行 + 空数组 + top5 同数按 name 升序 */
+testExtra('computeStats 计数与排序', () => {
+  const rows = [
+    { glyph: 'tool', name: 'read', sortTime: 1000 },
+    { glyph: 'error', name: 'pwsh', sortTime: 5000 },
+    { glyph: 'tool', name: 'read', sortTime: 9000 },
+  ];
+  const s = X.computeStats(rows, [{}, {}]);
+  assert.equal(s.events, 3);
+  assert.equal(s.lanes, 2);
+  assert.equal(s.spanMs, 8000);
+  assert.equal(s.errors, 1);
+  assert.deepEqual(s.topTools, [{ name: 'read', count: 2 }, { name: 'pwsh', count: 1 }]);
+
+  assert.deepEqual(X.computeStats([], []), { events: 0, lanes: 0, spanMs: 0, errors: 0, topTools: [] });
+  // 倒序时间不能算出负跨度
+  assert.equal(X.computeStats([{ sortTime: 9000 }, { sortTime: 1000 }], []).spanMs, 0);
+  // top5 截断 + 同数按 name 升序
+  const many = ['b', 'a', 'c', 'd', 'e', 'f'].map((name, i) => ({ glyph: 'tool', name: name, sortTime: i }));
+  assert.deepEqual(X.computeStats(many, []).topTools.map((t) => t.name), ['a', 'b', 'c', 'd', 'e']);
+});
+
+/* 6. formatSpan 五个边界 */
+testExtra('formatSpan 边界', () => {
+  assert.equal(X.formatSpan(0), '0s');
+  assert.equal(X.formatSpan(999), '0s');
+  assert.equal(X.formatSpan(1000), '1s');
+  assert.equal(X.formatSpan(65000), '1m 05s');
+  assert.equal(X.formatSpan(3725000), '1h 02m');
+});
+
+/* 7. readPrefs 四种坏输入都不抛错 */
+testExtra('readPrefs 容错', () => {
+  assert.deepEqual(X.readPrefs(undefined), DEFAULT_PREFS);
+  assert.deepEqual(X.readPrefs(null), DEFAULT_PREFS);
+  const broken = { getItem: () => '{' };
+  assert.doesNotThrow(() => X.readPrefs(broken));
+  assert.deepEqual(X.readPrefs(broken), DEFAULT_PREFS);
+  const arr = { getItem: () => '[1,2]' };
+  assert.deepEqual(X.readPrefs(arr), DEFAULT_PREFS);
+  const normal = { getItem: () => JSON.stringify({ lang: 'en', dense: true, follow: false, focusLane: 2 }) };
+  assert.deepEqual(X.readPrefs(normal), { lang: 'en', dense: true, follow: false, focusLane: 2 });
+  const throwing = { getItem() { throw new Error('denied'); } };
+  assert.doesNotThrow(() => X.readPrefs(throwing));
+  assert.deepEqual(X.readPrefs(throwing), DEFAULT_PREFS);
+});
+
+/* 8. writePrefs → readPrefs 原样读回 */
+testExtra('writePrefs 往返', () => {
+  const map = new Map();
+  const storage = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+  };
+  const prefs = { lang: 'en', dense: true, follow: false, focusLane: 3 };
+  X.writePrefs(storage, prefs);
+  assert.deepEqual(X.readPrefs(storage), prefs);
+  assert.doesNotThrow(() => X.writePrefs(null, prefs));
+  assert.doesNotThrow(() => X.writePrefs(undefined, prefs));
+});
+
+/* 9. 渲染 smoke：语言按钮 / role=searchbox / footer 统计 / tree 语义 */
+testExtra('渲染 smoke 的 a11y 与统计', () => {
+  assert.ok(smokeResult, 'smoke 未产出渲染结果');
+  const nodes = smokeResult.captured.nodes;
+  const text = smokeResult.captured.text.join(' ');
+  assert.ok(nodes.some((n) => n.props && n.props['data-gt'] === 'lang'), '头部缺少 data-gt="lang" 语言按钮');
+  assert.ok(nodes.some((n) => n.type === 'input' && n.props.role === 'searchbox'), '缺少 role="searchbox" 的搜索框');
+  assert.ok(nodes.some((n) => n.props && n.props['data-gt'] === 'stats'), 'footer 缺少统计节点');
+  assert.ok(text.indexOf('个事件') >= 0, 'footer 未出现统计文案片段');
+  assert.ok(nodes.some((n) => n.props && n.props.role === 'tree'), '缺少 role="tree" 容器');
+  assert.ok(nodes.some((n) => n.props && n.props.role === 'treeitem'), '缺少 role="treeitem" 的行');
+  assert.ok(nodes.some((n) => n.props && n.props['data-gt'] === 'search'), '缺少搜索输入框 data-gt="search"');
+});
+
+/* 10. 搜索组合：matchEvent 过滤 + computeStats 精确对上 */
+testExtra('搜索过滤与统计组合', () => {
+  const demo = X.getDemoData();
+  const tree = X.buildRelayTree(demo.nodes, demo.runningCalls, demo.catalog, demo.outlines);
+  const rows = tree.rows;
+  const hit = rows.filter((r) => X.matchEvent(r, 'client.js'));
+  assert.ok(hit.length > 0, 'client.js 应有命中');
+  assert.ok(hit.length < rows.length, 'client.js 不应命中全部行');
+  const st = X.computeStats(hit, tree.lanes);
+  assert.equal(st.events, hit.length, '统计事件数应等于命中行数');
+  assert.ok(st.events < X.computeStats(rows, tree.lanes).events, '过滤后事件数应更少');
+  assert.equal(rows.filter((r) => X.matchEvent(r, 'zzz-not-exist')).length, 0, '无关键词应 0 命中');
+});
+
+/* 11. buildRelayTree en 模式：fork 行标题前缀 */
+testExtra('buildRelayTree en 模式 fork 前缀', () => {
+  const nodes = [toolResult(1, 5000, 'subagent', { prompt: 'x' }, { callTime: 1000 })];
+  const findFork = (tree) => tree.rows.find((row) => row.glyph === 'fork' || row.glyph === 'handoff');
+  const zhFork = findFork(X.buildRelayTree(nodes, [], [], null, [], 'zh'));
+  const enFork = findFork(X.buildRelayTree(nodes, [], [], null, [], 'en'));
+  assert.ok(zhFork, 'zh 缺少 fork 行');
+  assert.ok(enFork, 'en 缺少 fork 行');
+  assert.ok(zhFork.title.indexOf('子代理') === 0, 'zh fork 应以「子代理」开头，实际 ' + zhFork.title);
+  assert.ok(enFork.title.indexOf('Subagent') === 0, 'en fork 应以 Subagent 开头，实际 ' + enFork.title);
+});
+
+/* 12. en 模式：start detail / merge / task / result 标题 */
+testExtra('buildRelayTree en 模式行文案', () => {
+  const nodes = [{
+    kind: 'tool-result', seq: 1, time: 5000, callId: 'c1', name: 'subagent',
+    args: { prompt: 'do it' }, call: { name: 'subagent', argsRaw: '{"prompt":"do it"}' },
+    callTime: 1000, content: [{ type: 'text', text: 'done' }], isError: false,
+  }];
+  const tree = X.buildRelayTree(nodes, [], [], null, [], 'en');
+  const byName = (name) => tree.rows.find((row) => row.name === name);
+  const start = tree.rows.find((row) => row.glyph === 'start');
+  const merge = tree.rows.find((row) => row.glyph === 'merge');
+  assert.ok(start, 'en 缺少 start 行');
+  assert.equal(start.detail, 'spawn subagent');
+  assert.ok(merge && merge.title.indexOf('Merge ') === 0, 'merge 标题应含 Merge，实际 ' + (merge && merge.title));
+  assert.ok(byName('subagent-task') && byName('subagent-task').title.indexOf('Task ') === 0,
+    'task 标题应含 Task，实际 ' + (byName('subagent-task') || {}).title);
+  assert.ok(byName('subagent-output') && byName('subagent-output').title.indexOf('Result ') === 0,
+    'result 标题应含 Result，实际 ' + (byName('subagent-output') || {}).title);
+});
+
+/* 13. 主泳道 label 跟语言 */
+testExtra('lanes[0].label 跟语言', () => {
+  const nodes = [toolResult(1, 5000, 'subagent', { prompt: 'x' }, { callTime: 1000 })];
+  assert.equal(X.buildRelayTree(nodes, [], [], null, [], 'zh').lanes[0].label, '主会话');
+  assert.equal(X.buildRelayTree(nodes, [], [], null, [], 'en').lanes[0].label, 'Main session');
+});
+
+/* 14. 缺省 lang 与 'zh' 完全一致（回归保护）+ 未知语言按 zh */
+testExtra('缺省 lang 与 zh 一致', () => {
+  const demo = X.getDemoData();
+  const plain = X.buildRelayTree(demo.nodes, demo.runningCalls, demo.catalog, demo.outlines, []);
+  const zh = X.buildRelayTree(demo.nodes, demo.runningCalls, demo.catalog, demo.outlines, [], 'zh');
+  assert.deepEqual(plain.rows.map((row) => row.title), zh.rows.map((row) => row.title));
+  assert.deepEqual(plain.rows.map((row) => row.detail), zh.rows.map((row) => row.detail));
+  assert.deepEqual(plain.lanes.map((lane) => lane.label), zh.lanes.map((lane) => lane.label));
+  const other = X.buildRelayTree(demo.nodes, demo.runningCalls, demo.catalog, demo.outlines, [], 'fr');
+  assert.deepEqual(other.rows.map((row) => row.title), zh.rows.map((row) => row.title));
+});
+
+/* 15. buildMarkdownExport 标题行跟语言 */
+testExtra('导出 Markdown 标题行双语', () => {
+  assert.ok(X.buildMarkdownExport([], [], 'zh').startsWith('# GitTree 会话事件树'), 'zh 标题不对');
+  assert.ok(X.buildMarkdownExport([], [], 'en').startsWith('# GitTree session event tree'), 'en 标题不对');
+});
+
+/* 16. 泳道分组：顺序跟 lanes 一致，空泳道不出小节 */
+testExtra('导出 Markdown 泳道分组与顺序', () => {
+  const rows = [
+    { id: 'a', index: 0, lane: 0, glyph: 'tool', title: 'read a.js', detail: '', sortTime: 1000 },
+    { id: 'b', index: 1, lane: 1, glyph: 'tool', title: 'read b.js', detail: '', sortTime: 2000 },
+    { id: 'c', index: 2, lane: 1, glyph: 'tool', title: 'read c.js', detail: '', sortTime: 3000 },
+  ];
+  const lanes = [
+    { index: 0, label: '主会话', color: '#3B82F6' },
+    { index: 1, label: 'reviewer', color: '#8B5CF6' },
+    { index: 2, label: '空泳道', color: '#10B981' },
+  ];
+  const md = X.buildMarkdownExport(rows, lanes, 'zh');
+  const heads = md.split('\n').filter((l) => l.indexOf('## ') === 0);
+  assert.equal(heads.length, 2, '应只有 2 个泳道小节，实际 ' + heads.length);
+  assert.ok(heads[0].indexOf('主会话') >= 0 && heads[0].indexOf('1 个事件') >= 0, '第 1 节应是主会话: ' + heads[0]);
+  assert.ok(heads[1].indexOf('reviewer') >= 0 && heads[1].indexOf('2 个事件') >= 0, '第 2 节应是 reviewer: ' + heads[1]);
+  assert.ok(md.indexOf('空泳道') < 0, '空泳道不应输出小节');
+  const en = X.buildMarkdownExport(rows, lanes, 'en');
+  assert.ok(en.indexOf('## reviewer (2 events)') >= 0, 'en 小节标题不对: ' + en);
+  assert.ok(en.indexOf('## 主会话 (1 event)') >= 0, 'en 单行泳道应用单数');
+});
+
+/* 17. 行格式：- `HH:MM:SS` **title** — detail；detail 为空没有尾巴 */
+testExtra('导出 Markdown 行格式', () => {
+  const stamp = new Date(2026, 0, 2, 3, 4, 5).getTime();
+  const rows = [
+    { id: 'a', index: 0, lane: 0, glyph: 'tool', title: 'git push', detail: 'git push origin main', sortTime: stamp },
+    { id: 'b', index: 1, lane: 0, glyph: 'test', title: 'push done', detail: '', sortTime: stamp },
+  ];
+  const md = X.buildMarkdownExport(rows, [{ index: 0, label: '主会话' }], 'zh');
+  assert.ok(md.indexOf('- `03:04:05` **git push** — git push origin main') >= 0, '行格式不对:\n' + md);
+  assert.ok(md.indexOf('- `03:04:05` **push done**') >= 0, '无 detail 的行格式不对:\n' + md);
+  const tail = md.split('\n').filter((l) => l.indexOf('push done') >= 0)[0];
+  assert.equal(tail.indexOf(' — '), -1, 'detail 为空时不应有 " — " 尾巴');
+});
+
+/* 18. detail 里的换行与反引号被清理（不破坏 Markdown） */
+testExtra('导出 Markdown detail 单行化', () => {
+  const rows = [{
+    id: 'a', index: 0, lane: 0, glyph: 'error', title: '修复 build',
+    detail: '第一行\n第二行 `code`', sortTime: 1000,
+  }];
+  const md = X.buildMarkdownExport(rows, [{ index: 0, label: '主会话' }], 'zh');
+  const hit = md.split('\n').filter((l) => l.indexOf('修复 build') >= 0);
+  assert.equal(hit.length, 1, '该行应只出现一次（不应被换行拆开）');
+  const line = hit[0];
+  assert.equal((line.match(/\*\*/g) || []).length, 2, '每行只应有一对 **粗体**: ' + line);
+  assert.ok(line.indexOf('`code`') < 0, 'detail 里的反引号应被替换: ' + line);
+  assert.ok(line.indexOf('’code’') >= 0, '反引号应换成撇号: ' + line);
+  assert.ok(line.indexOf('第一行 第二行') >= 0, '换行应压成空格: ' + line);
+});
+
+/* 19. 空输入：中英文空态文案 */
+testExtra('导出 Markdown 空输入', () => {
+  assert.equal(X.buildMarkdownExport([], []), '# GitTree 会话事件树\n\n（没有事件）\n');
+  assert.ok(X.buildMarkdownExport([], [], 'en').indexOf('no events') >= 0, 'en 空态应含 no events');
+  assert.ok(
+    X.buildMarkdownExport([{ id: 'a', index: 0, lane: 0, title: 'x', detail: '', sortTime: 1 }], []).indexOf('没有事件') >= 0,
+    '只有 rows 没有 lanes 也应走空态',
+  );
+});
+
+/* 20. buildSvgExport：xmlns / 结尾 / XML 转义 / 空树 */
+testExtra('导出 SVG 结构合法且转义', () => {
+  const rows = [{
+    id: 'a', index: 0, lane: 0, glyph: 'tool',
+    title: 'a < b & c "d" \'e\'', detail: 'x', sortTime: 1000,
+  }];
+  const svg = X.buildSvgExport({ rows, lanes: [{ index: 0, label: '主会话', color: '#3B82F6' }], canvasW: 420, canvasH: 60 }, 'zh');
+  assert.equal(svg.indexOf('<svg'), 0, 'SVG 应以 <svg 开头');
+  assert.ok(svg.indexOf('xmlns="http://www.w3.org/2000/svg"') >= 0, '缺少 xmlns（独立打开会是空白）');
+  assert.ok(svg.trim().endsWith('</svg>'), 'SVG 应以 </svg> 结尾');
+  assert.ok(svg.indexOf('a &lt; b &amp; c &quot;d&quot; &#39;e&#39;') >= 0, '标题未按 XML 转义: ' + svg);
+  assert.ok(svg.indexOf('a < b') < 0, '不应出现未转义的 <');
+  assert.ok(!/&(?!(amp|lt|gt|quot|#39);)/.test(svg), '不应出现裸 &');
+  const empty = X.buildSvgExport({ rows: [], lanes: [], canvasW: 300, canvasH: 120 }, 'zh');
+  assert.equal(empty.indexOf('<svg'), 0, '空树也应是合法 SVG');
+  assert.ok(empty.trim().endsWith('</svg>'), '空树 SVG 应以 </svg> 结尾');
+});
+
+/* 21. 超过 400 行：截断 + 明确省略提示 */
+testExtra('导出 SVG 超 400 行给省略提示', () => {
+  const rows = [];
+  for (let i = 0; i < X.MAX_SVG_ROWS + 5; i += 1) {
+    rows.push({ id: 'r' + i, index: i, lane: 0, glyph: 'tool', title: 'step ' + i, detail: '', sortTime: 1000 + i });
+  }
+  const svg = X.buildSvgExport({ rows, lanes: [{ index: 0, label: '主会话' }], canvasW: 420, canvasH: 20000 }, 'zh');
+  assert.ok(svg.indexOf('已省略') >= 0, '缺少省略提示');
+  assert.ok(svg.indexOf('已省略 5 行') >= 0, '省略条数不对: ' + (svg.match(/已省略[^<]*/) || [''])[0]);
+  assert.ok(svg.indexOf('step 399') >= 0, '第 400 行应在导出里');
+  assert.equal(svg.indexOf('step 400'), -1, '第 401 行不应导出');
+  const en = X.buildSvgExport({ rows, lanes: [{ index: 0, label: 'main' }], canvasW: 420, canvasH: 20000 }, 'en');
+  assert.ok(en.indexOf('rows omitted') >= 0, 'en 省略提示缺失');
+});
+
+/* 22. 导出文案键齐备 + 顶栏导出按钮（a11y） */
+testExtra('导出文案键与顶栏按钮', () => {
+  const keys = ['btnExport', 'exportCopy', 'exportMd', 'exportSvg', 'exportCopied', 'exportFailed', 'exportDownloadFailed',
+    'mdTitle', 'mdEvents', 'mdLanes', 'mdSpan', 'mdErrors', 'mdEmpty', 'mdLaneHead', 'mdLaneHeadOne', 'svgOmitted'];
+  keys.forEach((k) => {
+    assert.equal(typeof X.STRINGS.zh[k], 'string', 'zh 缺少导出文案键 ' + k);
+    assert.equal(typeof X.STRINGS.en[k], 'string', 'en 缺少导出文案键 ' + k);
+  });
+  assert.equal(X.t('zh', 'btnExport'), '导出');
+  assert.equal(X.t('en', 'btnExport'), 'Export');
+  assert.equal(X.t('zh', 'exportCopied'), '已复制');
+  assert.equal(X.t('en', 'exportCopied'), 'Copied');
+  assert.ok(smokeResult, 'smoke 未产出渲染结果');
+  const btn = smokeResult.captured.nodes.find((n) => n.props && n.props['data-gt'] === 'export');
+  assert.ok(btn, '顶栏缺少 data-gt="export" 导出按钮');
+  assert.equal(btn.props['aria-haspopup'], 'menu', '导出按钮应有 aria-haspopup="menu"');
+  assert.ok(smokeResult.captured.text.join(' ').indexOf('导出') >= 0, '导出按钮文案缺失');
+});
+
+if (extraFailures.length) {
+  console.error('FAIL extras ' + extraPassed + '/' + EXTRA_TOTAL);
+  extraFailures.forEach((f) => console.error(' - ' + f));
+  process.exitCode = 1;
+} else {
+  console.log('PASS extras ' + EXTRA_TOTAL + '/' + EXTRA_TOTAL);
 }
 
