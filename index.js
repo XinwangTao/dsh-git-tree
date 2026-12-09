@@ -537,7 +537,13 @@ const NO_STATS = { title: null, records: null, compactions: null, toolCalls: nul
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
 async function measureSession(session, deadline) {
   if (!session.files.length) return { ...NO_STATS } // 空目录：没有可读文件，不伪造成 0
-  if (!zstdDecompress) return { ...NO_STATS } // 本机 Node 没有 zstd：不猜
+  /* 注意这里**不能**因为「本机没有 zstd」就一刀切返回 NO_STATS：
+   * 纯 .jsonl（未压缩）本来就不需要 zstd，放弃统计等于把一个能算的会话说成 null。
+   * 只有真正含 .zstd 且本机解不动时，才整体降级为不猜。 */
+  if (!zstdDecompress && session.files.some((f) => f.zstd)) {
+    // degraded：数据本身还在，只是这版 Node 解不动。调用方会据此把整体标成 partial
+    return { ...NO_STATS, degraded: true }
+  }
   const counter = makeCounter()
   for (const file of session.files) {
     if (Date.now() > deadline) return null
@@ -574,7 +580,9 @@ async function enrichSessions(list, budgetMs) {
         partial = true
         Object.assign(session, NO_STATS) // 超预算：绝不填 0
       } else {
-        Object.assign(session, measured)
+        if (measured.degraded) partial = true // 含 .zstd 但本机解不动：数据不完整，如实标 partial
+        const { degraded, ...rest } = measured
+        Object.assign(session, rest)
       }
     }
   }
@@ -601,8 +609,9 @@ async function scanSessions(root) {
   const total = list.length
   const truncated = total > SESSIONS_LIMIT
   const top = list.slice(0, SESSIONS_LIMIT)
-  // 没有 zstd 就整体降级：只给清单，统计字段全 null，并如实标 partial
-  const partial = zstdDecompress ? await enrichSessions(top, SESSIONS_BUDGET_MS) : true
+  /* 即使本机没有 zstd 也要跑 enrich：纯 .jsonl 会话本来就不需要解压，照样能统计。
+   * 含 .zstd 的会话由 measureSession 自己降级为 null，partial 仍会如实为 true。 */
+  const partial = await enrichSessions(top, SESSIONS_BUDGET_MS)
   return { root, missing, total, truncated, partial, all: list, sessions: top }
 }
 

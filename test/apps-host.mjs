@@ -365,7 +365,13 @@ const SESS_ROOT = join(FIXTURE_DIR, 'sessions')
 const SESS_PROJECT = join(SESS_ROOT, '--tmp-project--')
 const NOW = Date.now()
 
-const frameOf = (record) => zlib.zstdCompressSync(Buffer.from(JSON.stringify(record) + '\n'))
+/* zstd 是 Node 22.15+ 才有的 API：CI 矩阵跑 Node 20，那里 zstdCompressSync 不存在。
+ * 这不是实现缺陷 —— index.js 在缺少 zstd 时**整体降级**（统计字段全 null + partial:true），
+ * 所以测试也必须能跳过硬降级，而不是让 Node 20 直接红。 */
+const HAS_ZSTD = typeof zlib.zstdCompressSync === 'function'
+const frameOf = HAS_ZSTD
+  ? (record) => zlib.zstdCompressSync(Buffer.from(JSON.stringify(record) + '\n'))
+  : null
 
 /** 与真实布局一致：每次 append 各成一帧（多帧拼接；Node 的流式解压只吃第一帧）。 */
 function writeZstdSession(dir, records, at) {
@@ -404,7 +410,14 @@ const OLDEST = new Date(NOW - 3000)
 const DIR_ZSTD = join(SESS_PROJECT, 'sess-zstd')
 const DIR_EMPTY = join(SESS_PROJECT, 'sess-empty')
 const DIR_PLAIN = join(SESS_PROJECT, 'sess-plain')
-writeZstdSession(DIR_ZSTD, ZSTD_RECORDS, NEWEST)
+/* 无论有没有 zstd，目录都要建出来（清单要能列出它）；没有 zstd 时只建空目录，
+ * 这样「含 .zstd 但解不动 → 统计为 null」这条降级路径仍然被覆盖。 */
+if (HAS_ZSTD) writeZstdSession(DIR_ZSTD, ZSTD_RECORDS, NEWEST)
+else {
+  mkdirSync(DIR_ZSTD, { recursive: true })
+  writeFileSync(join(DIR_ZSTD, 'session.v4.jsonl.zstd'), Buffer.from('not-a-real-frame'))
+  utimesSync(DIR_ZSTD, NEWEST, NEWEST)
+}
 mkdirSync(DIR_EMPTY, { recursive: true })
 utimesSync(DIR_EMPTY, MID, MID)
 writePlainSession(DIR_PLAIN, PLAIN_RECORDS, OLDEST)
@@ -426,9 +439,18 @@ ok('sessions 列出 3 个会话（多帧 zstd / 空目录 / 无 .zstd 的 .jsonl
 ok('sessions 按 mtime 降序', listed.map(s => s.id).join(',') === 'sess-zstd,sess-empty,sess-plain',
   listed.map(s => s.id + '@' + s.mtime).join(' | '))
 const zrec = listed.find(s => s.id === 'sess-zstd') || {}
-ok('多帧 zstd 的统计对（6 条记录 / 1 次压缩 / 2 次 tool/call / 标题）',
-  zrec.records === 6 && zrec.compactions === 1 && zrec.toolCalls === 2 && zrec.title === '哪个会话烧得最凶？',
-  JSON.stringify(zrec))
+if (HAS_ZSTD) {
+  ok('多帧 zstd 的统计对（6 条记录 / 1 次压缩 / 2 次 tool/call / 标题）',
+    zrec.records === 6 && zrec.compactions === 1 && zrec.toolCalls === 2 && zrec.title === '哪个会话烧得最凶？',
+    JSON.stringify(zrec))
+} else {
+  // Node < 22.15：没有 zstd 就必须**如实降级**（全 null + partial），绝不能伪造成 0
+  ok('无 zstd 的 Node 上：zstd 会话统计为 null 且 partial=true（不伪造 0）  [SKIP 解压断言]',
+    zrec.records === null && zrec.compactions === null && zrec.toolCalls === null
+    && sessionsRes.body.partial === true,
+    JSON.stringify({ rec: zrec, partial: sessionsRes.body.partial }))
+  console.log('  [skip] 本机 Node ' + process.versions.node + ' 没有 zstd API，已改验降级路径')
+}
 const erec = listed.find(s => s.id === 'sess-empty') || {}
 ok('空会话目录 records=null 且 bytes=0（不伪造 0 条记录）',
   erec.records === null && erec.bytes === 0, JSON.stringify(erec))
