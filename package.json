@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-git-tree",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Lancer-style GitTree event graph in the DSH right sidebar: colored swim lanes, subagent fork beams, per-event glyphs, and a launchable app toolbar.",
+  "description": "Lancer-style GitTree event graph in the DSH right sidebar: colored swim lanes, subagent fork beams, per-event glyphs, a launchable app toolbar, keyboard error navigation, and JSON export of the captured events.",
   "license": "MIT",
   "author": "thewang <1716775457@qq.com>",
   "repository": {
@@ -15,14 +15,16 @@
     "url": "https://github.com/XinwangTao/dsh-git-tree/issues"
   },
   "keywords": [
-    "dsh",
-    "deepseek-harness",
-    "plugin",
-    "git-tree",
-    "event-tree",
     "agent-observability",
-    "visualization",
-    "swimlane"
+    "deepseek-harness",
+    "dsh",
+    "event-tree",
+    "git-tree",
+    "observability",
+    "plugin",
+    "session-replay",
+    "swimlane",
+    "visualization"
   ],
   "engines": {
     "node": ">=20"
@@ -51,8 +53,10 @@
     "test": "node --check client.js && node --check index.js && node --check scripts/verify-live.mjs && node --check test/examples.mjs && node test/logic.mjs && node test/apps-host.mjs && node test/examples.mjs",
     "test:logic": "node test/logic.mjs",
     "test:host": "node test/apps-host.mjs",
+    "test:examples": "node test/examples.mjs",
     "pii": "node scripts/pii-scan.mjs",
     "verify:live": "node scripts/verify-live.mjs",
+    "verify:live:json": "node scripts/verify-live.mjs --json",
     "install:plugin": "node scripts/install.mjs"
   },
   "dsh": {

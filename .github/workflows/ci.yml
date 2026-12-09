@@ -17,6 +17,7 @@ jobs:
   test:
     name: test (node ${{ matrix.node }} on ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +37,7 @@ jobs:
   verify-package:
     name: verify package metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -44,3 +46,19 @@ jobs:
       - name: Check package.json metadata
         run: |
           node -e "const p = require('./package.json'); const fail = (m) => { console.error('FAIL: ' + m); process.exit(1); }; if (!p.name) fail('missing name'); if (!/^[0-9]+\.[0-9]+\.[0-9]+/.test(String(p.version || ''))) fail('missing or invalid version'); if (!p.license) fail('missing license'); if (!p.repository || !p.repository.url) fail('missing repository.url'); if (p.private !== true) fail('private must stay true'); if (!Array.isArray(p.files)) fail('files must be an array'); if (p.files.includes('apps.json')) fail('files must not include apps.json'); if (!p.files.includes('apps.example.json')) fail('files must include apps.example.json'); console.log('package metadata ok: ' + p.name + '@' + p.version);"
+      - name: Assert version is valid semver
+        run: |
+          node -e "if (!/^\d+\.\d+\.\d+$/.test(String(require('./package.json').version))) { console.error('FAIL: version 不是合法 semver: ' + require('./package.json').version); process.exit(1); } console.log('semver ok: ' + require('./package.json').version)"
+      - name: Assert apps.json is not tracked
+        run: |
+          # apps.json 是本机个人配置（真实路径 + 启动参数），只能以 apps.example.json 的形式公开。
+          # 这条闸门断言它没有被 git 跟踪：跟踪了就必须失败。
+          if git ls-files --error-unmatch apps.json > /dev/null 2>&1; then
+            echo "FAIL: apps.json 被 git 跟踪了，会泄漏本机路径与启动参数"
+            git ls-files apps.json
+            exit 1
+          fi
+          echo "apps.json untracked: ok"
+      - name: Assert published files are listed
+        run: |
+          node -e "const p = require('./package.json'); const need = ['index.js', 'client.js', 'apps.example.json', 'LICENSE']; const miss = need.filter((f) => !p.files.includes(f)); if (miss.length) { console.error('FAIL: files 缺 ' + miss.join(', ')); process.exit(1); } console.log('files ok')"

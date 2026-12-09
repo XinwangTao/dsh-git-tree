@@ -39,19 +39,43 @@
 ## 本地怎么验 / Verify locally
 
 ```bash
-npm test          # node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs
-npm run test:logic  # 只跑纯函数测试（最快的反馈回路，~1s）
-npm run test:host   # 只跑 Host 路由测试（用假 ctx，不需要重启 DSH）
-npm run pii         # 发布前 PII 扫描：git 视角下的文件里不许有本机绝对路径/token/私钥
+npm test             # node --check ×4 + 三套单测（logic / apps-host / examples）
+npm run test:logic     # 只跑纯函数测试（最快的反馈回路，~1s）
+npm run test:host      # 只跑 Host 路由测试（用假 ctx，不需要重启 DSH）
+npm run test:examples  # 只跑 examples/ 三份预设的校验
+npm run pii            # 发布前 PII 扫描：git 视角下的文件里不许有本机绝对路径/token/私钥
 ```
 
 - `test/logic.mjs` 只读 `client.js`，不碰 DSH，改完立刻能跑。
 - `test/apps-host.mjs` 用假 `ctx` 把 `index.js` 的四条路由 handler 抓出来直接喂请求，所以**改 Host 也能不重启 DSH 就验证**（真实安装态仍要重启才能跑）。
 - 手动验一遍：刷新页面 → 右侧栏有 GitTree 标签 → 有事件时树在长 → 开关 `聚焦`/`总览`/`演示`/`跟随` → 工具条点一个 `url` 条目。改了搜索/导出/语言就顺手把这些也点一遍。
 
+## 跑一次真实验证 / Run a live verification
+
+三层从轻到重，**第三层才算「装上之后真的能用」**（前两层都不需要 DSH 在跑）：
+
+1. **`npm test`** —— 语法检查（`node --check` ×4）+ 三套单测（`test/logic.mjs` / `test/apps-host.mjs` / `test/examples.mjs`）。不碰运行中的 DSH。
+2. **`npm run pii`** —— 发布前扫描，按 git 视角扫「已跟踪 + 未忽略的新文件」；命中盘符路径 / 用户名 / token / 私钥即 exit 1。新写文档时把真实路径换成 [`docs/APPS.md`](docs/APPS.md) 的占位符写法。
+3. **`node scripts/verify-live.mjs --url http://127.0.0.1:<port>`** —— 对**正在运行**的 DSH 打 7 项 Host 路由检查：health 状态与形状、apps 状态、条数与 health 一致、响应不含命令/盘符/用户目录、health 与 apps 两条 `405 + Allow: GET` 方法栅栏。
+
+```bash
+node scripts/verify-live.mjs --url http://127.0.0.1:55683          # 人工看：逐项 ok/FAIL + 通过 N/7
+node scripts/verify-live.mjs --url http://127.0.0.1:55683 --json   # 机器看：单个 JSON，供脚本消费
+npm run verify:live:json                                           # 同上（用默认地址 127.0.0.1:55683）
+```
+
+- **401 是「测不了」，不是「测试失败」**：DSH 的 Web 载体要签名 cookie，从浏览器 DevTools → Application → Cookies 复制那条 `dsh-auth-*` 的 `name=value`（连等号），给 `--cookie` 或环境变量 `GITTREE_COOKIE`。
+- 退出码：`0` 全部通过 / `1` 有检查失败 / `2` 测不了（连不上、参数错、缺或过期 cookie）。`--help` 打印完整用法。
+
+**改动何时生效**：
+
+- **Host 半边（`index.js`）必须重启 DSH**。单测用假 `ctx`，只证明「代码对」，不证明「装上之后能用」。
+- 判断跑的是哪一版：`curl -s http://127.0.0.1:<port>/git-tree/health` 看 `version` 字段，它应等于 `package.json` 的 `version`。
+- **浏览器半边（`client.js`）刷新页面即可**，不用重启。
+
 ## 提 PR 前自查 / PR checklist
 
-- [ ] `npm test` 全绿（`node --check` + 两套测试）
+- [ ] `npm test` 全绿（`node --check` + 三套测试）
 - [ ] `npm run pii` exit 0（新增文档/示例里不要出现真实盘符路径，参考 [`docs/APPS.md`](docs/APPS.md) 的占位符写法）
 - [ ] 手动刷新页面看过一遍：标签在、树在长、没有新的 Console 报错；改了 Host 就重启 DSH 再看一次
 - [ ] 行为变化写进 [`CHANGELOG.md`](CHANGELOG.md) 的下一个版本段（`Added / Changed / Fixed`）
