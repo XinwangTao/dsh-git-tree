@@ -2,6 +2,44 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.2.0] - 2026-12-10
+
+v1.1.1 让长会话「说得清」，v1.2.0 让它「找得到、导得出」。
+
+### Added
+
+- **错误导航**：底部新增 `‹错误 k/n›`，`n`/`N`（或 `Shift+Enter`）在错误之间跳转，跳到的行会滚入视野并闪一下高亮（`.gt-row-flash`，1.2s）。长会话里 7 个错误散在 276 行中间，现在一次点击就能逐个过。
+- **搜索高亮**：命中的子串在行标题与详情里用 `<mark class="gt-hit">` 标出（琥珀底），不再只是「过滤出来了但看不出命中在哪」。
+- **命中导航**：搜索框里 `Enter` 跳下一个命中、`Shift+Enter` 跳上一个，越过两端循环。
+- **JSON 导出**：导出菜单新增「下载 JSON」，产出固定形状（`format/version/generatedAt/lang/session/stats/history/lanes/events`）的结构化快照 —— 每行都带 `index/lane/seq/time/glyph/kind/title/detail/tool/callId/isError`，没有的字段填 `null` 而不是省略，方便脚本无条件消费。
+- **`GET /git-tree/sessions`**（Host）：本机会话清单，带轻量统计（`records` / `compactions` / `toolCalls` / `mtime` / `bytes` / `title`）。最多扫 200 个、并发 4、总预算 8 秒、结果缓存 30 秒；解压不出来时字段为 `null` 并带 `partial:true`，**不伪造 0**。
+- **`GET /git-tree/stats?sessionId=<id>`**（Host）：单会话统计。`sessionId` 走白名单正则（`[A-Za-z0-9._-]+`）+ `resolve()` 前缀双保险，`../etc` 这类穿越一律 400。
+- **`/git-tree/health` 追加 `sessions: { scanned, total, partial }`**（原有 5 个键语义未动）。
+
+### Fixed
+
+- **图标 404 时是破图**：`hasIcon` 的条目在图标文件缺失/损坏时会渲染成一个破损的 `<img>`。现在 `onError` 记进 Set 并回落到 `glyph` 文字。
+- **`buildJsonExport` 顶层键断言的字典序**：`'lanes'` 排在 `'lang'` 前面（`lane` < `lang`），测试期望数组写反了。
+
+### Changed
+
+- **README 重排成 3 分钟入口**：一句话 + 主图 → 它解决什么（3 条）→ 快速开始（决策表 + 装完 30 秒自检）→ 其余章节。删掉一段与 bullet 重复的叙述。
+- **新增 `docs/TROUBLESHOOTING.md`**：8 个症状按「症状 → 原因 → 怎么办」写，每条带 `> 出处：` 指到代码符号。
+- **CI 补强**：两个 job 加 `timeout-minutes: 15`；`verify-package` 追加 semver 严格断言、`apps.json` 未被 git 跟踪（防 PII 最后一道闸）、`files` 必需清单断言。
+- `package.json` 升到 `1.2.0`；keywords 补 `observability` / `session-replay`。
+
+### Verified
+
+- 真机（运行中的 DSH）：错误导航 `‹错误 1/1›` 存在、点击后选中并闪 `!grep .claude`；搜索产生 141 处 `<mark>`、计数 `命中 151 / 共 276 个事件`；导出菜单有 JSON 项、`buildJsonExport` 形状正确；**零 pageerror、零破图**。
+- `npm test`：logic 7 + 64 条、host 61 条、examples 34 条，全绿。
+- `node scripts/pii-scan.mjs`：`PII clean`。
+
+### 已知限制
+
+- **`/git-tree/sessions` 与 `/git-tree/stats` 要重启 DSH 才生效**（Host 半边）。运行中的实例仍报 1.1.1。
+- 浏览器半边仍只读当前窗口（`legacy.nodes`）；能被 Host 解压出的完整历史（实测 25990 条记录 / 107 次压缩）**还没有**接进面板 —— 这是下一版的事。
+
+---
 ## [1.1.1] - 2026-12-09
 
 1.1.0 的收尾与兑现：把「面板会提示正在使用示例配置」真的做出来，补上 `package.json` 声明了却一直不存在的 `icons/`，并给「Host 半边在运行中的 DSH 里真的工作」这件事一个可复现的验证命令。

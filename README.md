@@ -1,46 +1,50 @@
 # GitTree · DSH 右侧栏的多泳道事件树
 
 [![CI](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml/badge.svg)](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml)
-![version](https://img.shields.io/badge/version-1.1.1-3B82F6)
+![version](https://img.shields.io/badge/version-1.2.0-3B82F6)
 ![license](https://img.shields.io/badge/license-MIT-10B981)
 ![node](https://img.shields.io/badge/node-%E2%89%A520-339933)
 ![platform](https://img.shields.io/badge/platform-DSH%20desktop-8B5CF6)
 
-一句话定位：把 DSH 桌面版里**一次会话**的 AI 执行过程画成多泳道事件树——主会话一条蓝线，每开一个子 Agent 就分叉出一条新泳道，派活、工具调用、审查、交付、合流各留各的痕。
+**把一次 AI 会话画成多泳道事件树——谁在做什么、何时合流，一眼看完。**
 
-> English: GitTree renders one DSH desktop session as a multi-lane event tree — the main session on the blue lane, each subagent forking into its own colored lane, so dispatch, tool calls, reviews, delivery and merge-back each leave their own trace.
+![GitTree 面板：泳道卡片、分叉光束与事件树](docs/shots/hero.png)
+
+> English: in one line — GitTree renders one DSH desktop session as a multi-lane event tree: the main session on the blue lane, each subagent forking into its own colored lane, so dispatch, tool calls, reviews, delivery and merge-back each leave their own trace. The hero shot above is a real panel (lane cards, fork beams, event tree); every screenshot in this README lives in `docs/shots/`.
 
 **English (what it is, in short).** GitTree is a plugin for the DSH (DeepSeek Harness) desktop app. It adds a *GitTree* tab to the session right sidebar and turns the session log into a swim-lane event graph: the main conversation is lane 0, every subagent gets its own colored lane, dispatch draws a dashed Bezier fork from the parent lane, delivery draws a merge back to the main lane, and every event is marked with a glyph (review, commit, push, test, error, artifact, waiting, cross-reference, handoff, merge…). The panel also has a configurable launcher bar that can start local programs from `apps.json`. The plugin never generates model traffic of its own: the browser half only reads state the session already holds, and all process launches happen in the Host half behind `/git-tree/*` routes.
 
-![GitTree 面板](docs/shots/hero.png)
-
-> English: The hero shot above shows a real panel: lane cards, fork beams and the event tree. Screenshots live in the `docs/shots` directory.
-
-## 这是什么 / What it is
-
-> English: One lane per subagent; dispatch, review and delivery each keep their own trace.
-
-GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会话右侧栏顶部出现 **GitTree** 标签页，每个会话第一次进来时会自动打开一次。
-
-- **一个泳道 = 一条时间线。** 泳道 0 恒为主会话（蓝 `#3B82F6`），每个子 Agent 一条新泳道（紫 `#8B5CF6` / 绿 `#10B981` / 粉 `#DB2777` 循环）。
-- **派的什么活、回来交付了什么，都在这条泳道上。** 子泳道里画「任务 …」（派发时给它的 brief）、它自己的工具调用、「结果 …」（它最终交付的文本），最后「合并 …」回到主泳道。
-- **并行派发收口成一个节点。** 同一个助手步里一口气开 N 个子 Agent 时，主泳道上只有一个「并行派发 N 个子代理」节点，从它扇形分出 N 条曲线。
-- **图形即语义。** 审查/提交/推送/测试/失败/错误/重试/产物/等待/交叉引用/派发/合流/起点/普通工具各有自己的形状（见下方「图形词典」一节）。
-- **顶部工具条能真的启动本机软件。** GitHub、SOLIDWORKS、立创EDA、终端、常用项目目录……条目在插件目录的 `apps.json` 里配；点一下会启动，并在树上记一个「调用 <名字>」节点、从图标飞一条光线过去。
-
-**English.** A lane is a timeline: lane 0 is always the main session (blue), each subagent gets a new colored lane (purple / green / pink, cycling). A child lane shows the task brief it was given, its own tool calls, the text it delivered, and finally a merge row back onto the main lane. When several subagents are dispatched in one assistant step, they collapse into a single "parallel dispatch N subagents" node that fans out into N curves. Every glyph carries meaning (review, commit, push, test, failure, error, retry, artifact, waiting, cross-reference, handoff, merge, start, plain tool). The launcher bar on top can actually start local programs configured on disk, and each click adds a "call" node plus a flying beam from the icon to that node.
-
-## 它解决什么问题 / Why you want it
+## 它解决什么 / Why you want it
 
 > English: In a long session with several concurrent subagents you only see "running" — not who is doing what, how far along it is, or when it merges back. GitTree lays that out as a map: one lane per executor, time flowing downward, explicit fork/merge curves, and errors that are red at a glance.
 
-长会话里 AI 并发开几个子 Agent 时，你只能看到「在跑」——谁在跑什么、跑到第几步、什么时候合流，全埋在滚动日志里。GitTree 把这段过程摊平成一张图：每条泳道是一个执行者，横向是时间，分叉与合流是明确的曲线，出错的行红得一眼可辨。回头复盘一次「6 个子 Agent 并行审代码」时，这张图就是这次任务的执行档案。
+- **多子代理并行时看不清顺序**：同一轮里开 5 个子 Agent，界面上只有「正在运行」——谁先派、谁还在跑、什么时候合流，全靠盯滚动日志。
+- **长会话翻不到关键节点**：几千条工具结果之后，那次派发、那次审查、那次报错早就滚出视野。
+- **想把执行过程导出去复盘**：逐条截图截不全，日志是流水账；GitTree 能导 Markdown 摘要、独立 SVG 蓝图，或**结构化 JSON**（给脚本消费）。
+
+回头复盘一次「6 个子 Agent 并行审代码」时，这张图就是这次任务的执行档案。
 
 ## 快速开始 / Quick start
 
-> English: Three install paths — the GUI plugin manager, a manual `link:` dependency (most reliable), or `node scripts/install.mjs`. All three end in the same place: a `link:` dependency plus a directory link in your DSH profile, then restart DSH.
+> English: pick one row in the table below, then run the 30-second self-check. If the tab never appears or the panel is empty, the troubleshooting handbook lists each symptom with a code reference.
 
-三条路径，按推荐顺序。都装完后效果一样：profile 里多一条 `link:` 依赖 + 一个目录链接，重启 DSH 生效。
+先按「你的情况」挑一行，再看「装完 30 秒自检」。
+
+| 你的情况 | 怎么做 |
+| --- | --- |
+| 只想看看 | 先看 [`docs/shots/demo.png`](docs/shots/demo.png)（演示模式的实拍样例，无需安装）；装好后点顶栏「演示」看同一个样例 |
+| 已装 DSH 桌面版 | `node scripts/install.mjs --profile desktop`（先加 `--dry-run` 看它打算改什么，一个字节都不写） |
+| 手动 / 其他 profile | 三步：改 `<profile>/package.json` 的 `link:` 依赖与 `bundles` → 在 `node_modules/@local/` 建目录链接 → 重启 DSH，见下方 **B** |
+
+**装完 30 秒自检**（重启 DSH 之后）：
+
+1. 打开任意会话，右侧栏顶部应有 **GitTree** 标签，且第一次会自动打开；
+2. 命令行核一遍 Host 路由：`npm run verify:live -- --url http://127.0.0.1:<port>`（返回 401 时按提示补 `--cookie`；exit 0 = 全过，1 = 有检查失败，2 = 测不了 / 认证不上）。
+3. 没有标签、或标签在但面板是空的：先看 `~/.dsh/logs/` 里最近的启动日志，再在 Console 里找 `[git-tree]` 前缀的行（`apply` / `tab type registered` / `autoopen installed` 是正常顺序）；工具条空白时，下方提示条会明说是不是「回退示例配置」或「配置解析失败」，都不是就直接打开 `GET /git-tree/health` 看 `source` / `error`；树空时画布给「还没有事件」的空态说明。逐条症状见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+
+**English (quick start, short).** Install with the GUI plugin manager if your DSH version has one, otherwise edit `~/.dsh/profiles/<profile>/package.json` to add `"@local/dsh-git-tree": "link:/abs/path/to/dsh-git-tree"` to `dependencies` and `"@local/dsh-git-tree"` to `dsh.profile.bundles`, then create a junction (Windows) or symlink (macOS/Linux) at `<profile>/node_modules/@local/dsh-git-tree` pointing at the repo, and restart DSH. `node scripts/install.mjs --profile desktop` does all of that for you, with `--dry-run` and `--uninstall` included. After restart, a GitTree tab appears in the right sidebar and opens once per session; `[git-tree]`-prefixed lines in the DevTools console are the fastest way to diagnose a missing tab.
+
+三条安装路径的细节在下面：**A** 图形界面、**B** 手动 link（最稳）、**C** 脚本安装；装完效果一样——profile 里多一条 `link:` 依赖 + 一个目录链接，重启 DSH 生效。
 
 ### A. DSH 插件管理器（图形界面）
 
@@ -114,17 +118,25 @@ node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 
 
 脚本会自动备份 `package.json`，任何一步失败都用备份还原；`--force` 用于覆盖指向别处的同名链接，`--dsh-home` 用于非默认的 DSH 主目录。
 
-### 装完怎么确认
+## 这是什么 / What it is
 
-1. 打开任意会话，右侧栏顶部应有 **GitTree** 标签，且第一次会自动打开；
-2. 没有标签：先看 `~/.dsh/logs/` 里最近的启动日志，再在页面开发者工具 Console 里找 `[git-tree]` 前缀的行（`apply` / `tab type registered` / `autoopen installed` 是正常顺序）；
-3. 标签在、但工具条空白或树是空的：看 `[git-tree]` 日志定位加载链路；工具条空白时，下方提示条会明说是不是「回退示例配置」或「配置解析失败」，都不是就直接打开 `/git-tree/health` 看 `source` / `error`；树空时画布给「还没有事件」的空态说明。
+> English: One lane per subagent; dispatch, review and delivery each keep their own trace.
 
-**English (quick start, short).** Install with the GUI plugin manager if your DSH version has one, otherwise edit `~/.dsh/profiles/<profile>/package.json` to add `"@local/dsh-git-tree": "link:/abs/path/to/dsh-git-tree"` to `dependencies` and `"@local/dsh-git-tree"` to `dsh.profile.bundles`, then create a junction (Windows) or symlink (macOS/Linux) at `<profile>/node_modules/@local/dsh-git-tree` pointing at the repo, and restart DSH. `node scripts/install.mjs --profile desktop` does all of that for you, with `--dry-run` and `--uninstall` included. After restart, a GitTree tab appears in the right sidebar and opens once per session; `[git-tree]`-prefixed lines in the DevTools console are the fastest way to diagnose a missing tab.
+GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会话右侧栏顶部出现 **GitTree** 标签页，每个会话第一次进来时会自动打开一次。
+
+- **一个泳道 = 一条时间线。** 泳道 0 恒为主会话（蓝 `#3B82F6`），每个子 Agent 一条新泳道（紫 `#8B5CF6` / 绿 `#10B981` / 粉 `#DB2777` 循环）。
+- **派的什么活、回来交付了什么，都在这条泳道上。** 子泳道里画「任务 …」（派发时给它的 brief）、它自己的工具调用、「结果 …」（它最终交付的文本），最后「合并 …」回到主泳道。
+- **并行派发收口成一个节点。** 同一个助手步里一口气开 N 个子 Agent 时，主泳道上只有一个「并行派发 N 个子代理」节点，从它扇形分出 N 条曲线。
+- **图形即语义。** 审查/提交/推送/测试/失败/错误/重试/产物/等待/交叉引用/派发/合流/起点/普通工具各有自己的形状（见下方「图形词典」一节）。
+- **顶部工具条能真的启动本机软件。** GitHub、SOLIDWORKS、立创EDA、终端、常用项目目录……条目在插件目录的 `apps.json` 里配；点一下会启动，并在树上记一个「调用 <名字>」节点、从图标飞一条光线过去。
+
+**English.** A lane is a timeline: lane 0 is always the main session (blue), each subagent gets a new colored lane (purple / green / pink, cycling). A child lane shows the task brief it was given, its own tool calls, the text it delivered, and finally a merge row back onto the main lane. When several subagents are dispatched in one assistant step, they collapse into a single "parallel dispatch N subagents" node that fans out into N curves. Every glyph carries meaning (review, commit, push, test, failure, error, retry, artifact, waiting, cross-reference, handoff, merge, start, plain tool). The launcher bar on top can actually start local programs configured on disk, and each click adds a "call" node plus a flying beam from the icon to that node.
 
 ## 界面 / What you see
 
 > English: Top bar (language, counter, search, four view buttons, export) → launcher bar → lane cards → the event canvas with the bottom statistics/legend; long sessions keep a tail window and can page history backwards.
+
+下面几张实拍截图各讲一件事，按从上到下的面板顺序排：整体面板、示例配置提示条、演示模式、搜索、导出、英文界面；`docs/shots/` 里另有两张长会话的实拍（压缩后只剩几十行、以及能翻回去的那次），放在「已知限制」一节。
 
 ![真实会话的面板](docs/shots/panel-real.png)
 
@@ -242,6 +254,12 @@ node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 
 - **工具条项目要手配**：`projects[]` 不会从磁盘扫描生成，模型/工程路径得自己写。
 - **没有构建与发布链**：插件零构建、以 `link:` 方式加载；`package.json` 里 `private: true`，暂不作为 npm 包分发。
 
+![长会话被压缩后：只画几十行，底部如实说明缺的是被修剪掉的记录](docs/shots/compacted.png)
+
+![能翻回去的会话：点一次「加载更早的事件」，339 行 → 443 行](docs/shots/paged.png)
+
+> 遇到问题先看 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)——按「症状 → 原因 → 怎么办」写，每节末尾的 `> 出处：` 指到仓库里的真实代码或文档。
+
 ## 开发 / Development
 
 > English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` plus both test suites, `npm run pii` runs the PII scan, and `npm run verify:live` probes the Host routes on a running DSH. The `examples/` directory ships three ready-to-copy `apps.json` presets (desktop apps, web links, mixed).
@@ -270,9 +288,10 @@ dsh-git-tree/
 │  ├─ ARCHITECTURE.md    两个半边、加载链路、折叠算法、关键不变量
 │  ├─ SECURITY.md        威胁模型与残余风险
 │  ├─ APPS.md            工具条配置完整参考
+│  ├─ TROUBLESHOOTING.md 排障手册：症状 → 原因 → 怎么办（每条带代码出处）
 │  ├─ DETAIL.md / DETAIL.zh.md   插件指南详情页（界面导览/图形词典/排障）
 │  ├─ preview.svg        指南页旧占位图（已被 shots/ 截图取代）
-│  └─ shots/             截图 7 张：hero / panel-real / demo / search / export / lang-en / apps-notice
+│  └─ shots/             截图 9 张：hero / panel-real / demo / search / export / lang-en / apps-notice / compacted / paged
 ├─ scripts/
 │  ├─ install.mjs        link 安装 / 卸载（--dry-run / --force / --uninstall）
 │  ├─ pii-scan.mjs       发布前 PII 扫描
