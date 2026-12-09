@@ -11,6 +11,9 @@ package-lock.json
 *.bak-*
 *.bak
 
+# Host 单测的临时固定装置（跑完自己删；崩溃时兜底忽略）
+test/.tmp-*
+
 # 运行时/证据产物
 docs/shots/*.webm
 docs/shots/*.mp4
