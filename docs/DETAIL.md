@@ -58,6 +58,12 @@ If no `apps.json` exists, the panel says so itself: the bar falls back to `apps.
 
 ![Notice under the launcher bar: the bundled example config is in use](shots/apps-notice.png)
 
+After a session gets compacted repeatedly, DSH prunes old records from the session store and the panel can only draw the current window. A note at the bottom then says where the tree starts, how many records are missing, and **whether those gaps can be paged back**:
+
+![Records pruned by compaction cannot be recovered](shots/compacted.png)
+
+![When the window starts late, earlier records really can be loaded](shots/paged.png)
+
 The browser only ever sends an entry `id` (plus an optional project id and workspace path) to `POST /git-tree/launch`; the command itself stays on disk in the Host half and never reaches the page. Full field reference, five `kind` rules and three copy-paste examples: [APPS.md](APPS.md).
 
 ## Keyboard and accessibility

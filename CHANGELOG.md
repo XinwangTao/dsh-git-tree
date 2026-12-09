@@ -12,11 +12,13 @@
 
 会话被多次上下文压缩后，DSH 会把旧记录从会话存储里修剪掉，插件只读得到当前窗口 —— 之前面板只画几十行、**不给任何解释**，看起来像「GitTree 坏了」。现在：
 
-- `buildRelayTree` 额外返回 `history = { firstSeq, lastSeq, missing }`（由节点 `seq` 推出来；实测 DSH 的 chat store 里**不含** compaction 节点，所以这是真实环境唯一可观测的证据）。
+- `buildRelayTree` 额外返回 `history = { firstSeq, lastSeq, missing }`（由节点 `seq` 推出来）。为什么不全靠 compaction 行：有些会话的 chat store 里**根本没有** compaction 节点（107 次压缩的那个就没有），seq 才是普遍可观测的证据；两条判据都保留，谁有就用谁。
 - 新增纯函数 `missingKind(history)` → `none | paged | pruned | both`：`paged`（窗口起点靠后，还能往回翻）与 `pruned`（记录在窗口中间被修剪，翻页补不回来）处置完全不同。
 - 面板底部出现说明条（`data-gt="history-hint"`，`role="status"`），如实写清「从第 N 条开始画、缺了多少条、缺的是被压缩修剪掉的」，并给出「加载更早的事件」按钮（复用既有 `session.loadOlder()`，**一次点击只翻一页、绝不自动翻页**）。
 - 点了确实翻不动的会话：**只探测一次 3 秒**，然后把按钮置为终态「没有更早的可加载页」（`disabled` + `aria-disabled` + `aria-label` 同步），并在说明条里补一句「缺的记录是被压缩修剪掉的，补不回来」—— 不留死按钮、不反复轮询。
-- 实测（107 次压缩 / 3990 条 tool-result 的真实会话）：修复前 `77 行、无任何提示`；修复后 `276 行 + 说明条 + 可点按钮`，点击后如实进终态。
+- 实测（107 次压缩 / 3990 条 tool-result 的真实会话）：修复前 `77 行、无任何提示`；修复后 `276 行 + 说明条`，点击后如实进终态（截图 `docs/shots/compacted.png`）。
+- 实测「能真翻回去」的路径（另一条 `firstSeq=7647` 的会话）：点一次按钮 **339 行 → 443 行，0.6 秒**（截图 `docs/shots/paged.png`）。
+- 两条路径都验证过：`paged` 真能翻、`pruned/both` 翻不动时如实说「补不回来」，不留死按钮。
 
 #### 降档减负
 
@@ -50,6 +52,7 @@
 
 ### Verified
 
+- **重启 DSH 后复验**（Host 半边只有重启才生效）：`/git-tree/health` 的 `version` 从 `1.1.0` 变成 **`1.1.1`**；`npm run verify:live` 7/7；图标越界实测 `../icons-evil/leak.svg → 404`、正常 `.gitkeep → 200`，且探针跑完后 `apps.json` sha256 未变。
 - **对运行中的 DSH 实测**：`npm run verify:live` 在真实实例上 7/7 通过（`RESULT=ok`）——`/git-tree/health` 200 且形状正确、`/git-tree/apps` 条数与 health 一致、响应无 `target`/`args`/`cwd` 与盘符/用户目录、两条 POST 都是 405 且 `allow: GET`。
 - **面板在实际会话里渲染**：真实会话里工具条、搜索框、导出、语言按钮、底部统计全部在位；把 `apps.json` 临时改名后，工具条下方出现示例配置提示条——即 `docs/shots/apps-notice.png`。
 - **本仓库自检全绿**：`npm test` 77 条 ok；`node scripts/pii-scan.mjs` 输出 `PII clean`、exit 0。
