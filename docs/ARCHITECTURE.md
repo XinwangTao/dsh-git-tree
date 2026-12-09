@@ -1,0 +1,170 @@
+# GitTree 架构 / Architecture
+
+> 本文写给要改这个插件的人。源码里符号名比行号可靠，所以下文一律用**符号名**定位（在文件里搜即可），不给会随版本漂移的行号。
+
+## 1. 两个半边 / Two halves
+
+插件被刻意切成两个进程边界上的半边：
+
+| | 浏览器半边 `client.js` | Host 半边 `index.js` |
+| --- | --- | --- |
+| 运行在 | DSH 渲染进程（页面里，经典脚本） | DSH 主进程（Cordis 插件，Node ESM） |
+| 能做什么 | 读会话状态、画图、写 localStorage、发同源请求 | 读写插件目录文件、`spawn` 本机进程、注册 HTTP 路由 |
+| 不能做什么 | **不能启动本机程序**、不碰文件系统 | 不能读浏览器的会话 store |
+| 关键入口 | `loadModule()` → `window.__ModuleLoader__.load({ id, factory })` → `inject` + `apply(ctx)` | `export const inject = ['webServer','connection']` + `export function apply(ctx)` |
+
+**为什么这样切**：浏览器沙箱里没有也不该有「拉起一个 exe」的能力；反过来，Host 进程看不到页面上那份会话 store（`state.legacy.nodes` 之类）。于是画图留在浏览器、执行留在 Host，中间只留四条窄路由。这条边界同时是安全边界：浏览器能送的只有条目 id，路径与命令行永远不出 Host（见 `docs/SECURITY.md`）。
+
+## 2. 加载链路 / Load path
+
+```text
+profile/package.json
+  ├─ dependencies["@local/dsh-git-tree"] = "link:<仓库绝对路径>"
+  └─ dsh.profile.bundles = [ ... , "@local/dsh-git-tree" ]
+         │
+         ▼  Cordis 读插件 package.json
+    "dsh": {
+      "bundle": { "patch": "./cordis.patch.yml" },      ← Host：把插件 insert 进 profile 的插件表
+      "client": { "platform": "web", "immediately": true,
+                  "inject": ["@deepseek-ai/dsh-client-ui-sidebar-right"] }  ← 浏览器：把 client.js 注入页面
+    }
+         │
+         ├─ cordis.patch.yml:  - insert: [{ id: dsh-git-tree, name: "@local/dsh-git-tree" }]
+         │        └─ Host 进程 import index.js → apply(ctx) → 注册 4 条 /git-tree/* 路由
+         │
+         └─ dsh.client → 页面加载 client.js（经典脚本）→
+              __ModuleLoader__.load → factory(require) → require('react') →
+              返回 { inject: [...], apply(ctx) } → 注册 tab 类型 / tab 正文 / tab 标题 / 自动打开
+```
+
+要点：
+
+- `client.js` 是**经典脚本**（IIFE，无 import/export/JSX，只能 `require('react')`），因为它被原样拼进页面执行，没有构建步骤。
+- `package.json` 的 `exports` 同时给出 `.`（Host 入口 `index.js`）与 `./client`（浏览器入口），`files` 白名单保证发布时不漏文件。
+- `locale/{zh,en}.json` 只服务插件指南页的元数据文案，和面板 UI 的 `STRINGS` 是两套东西（后者在 `client.js` 里）。
+
+## 3. 数据流 / Data flow
+
+```text
+              会话 store（DSH 已持有，插件只读）
+   state.legacy.nodes ──────────────┐
+   state.legacy.runningCalls ───────┤
+   projection('subagentCatalog') ───┤
+                                    │   props.__ctx.sessions.retain(child)  ─┐
+                                    │   uiConversation.binding(...).target('chat').getSnapshot()
+                                    │        → 子会话真实节点（首选）          ├─ outlines
+                                    │   读不到时退回 turnOutline / subagentTiming ┘
+   localStorage `dsh.gittree.calls.v1.<sid>`（工具条调用记录）──────────────┐
+                                    ▼                                      │
+                    buildRelayTree(nodes, runningCalls, catalog, outlines, localCalls)
+                          │ classify(node) 选择 glyph
+                          ▼
+                    { rows: Row[], lanes: Lane[], truncated: number }
+                          │
+              ┌───────────┴─────────────┐
+              ▼                         ▼
+   useMemo(view)                 useMemo(rowEls)
+   单张 SVG：泳道竖线 /         绝对定位的 DOM 行：
+   fork & merge 贝塞尔 /        top = index × rowH，
+   运行中泳道的流动光带 /       glyph + 标题 + 悬停 tooltip
+   节点处 mask 挖洞
+              └───────────┬─────────────┘
+                          ▼
+   交互：聚焦泳道 / 搜索过滤 / 导出 Markdown·SVG / 点击行滚到对话位置
+```
+
+几个容易踩的点，代码里已经处理：
+
+- **`node.args` 是惰性视图**：真实 Chat 节点的 `args` 只有 `field()/text()`，直接读 `.command` 全是 `undefined`。所有取参都走 `rawArgsText` → `safeParse`（`parsedArgs`），否则 `git push` / `git commit` / 派发 brief 在真实会话里一个都识别不到。
+- **子会话数据是异步到达的**：`retain` 之后要轮询读；薄数据（只有 `turnOutline`）先渲染但不记为「已取」，拿到更丰富的 Chat 快照再替换；连续 45s 没变长才算收工，收工后仍每 8s 回看一眼（子 Agent 跑到一半安静一会儿很常见）。
+- **`useChat` / `useProjection` 是条件调用的**：这几个 hook 要么一直存在（装了对应服务），要么一直不存在（演示兜底），不会中途变化，所以 `useChat ? useChat(SEL) : EMPTY` 是安全的。
+
+## 4. 折叠算法 / Folding algorithm
+
+`buildRelayTree` 是纯函数（不碰 DOM、不读时间），输入五份数据、输出 `{ rows, lanes, truncated }`。顺序如下：
+
+1. **收 launch**：`tool-result` 里工具名是派发类（`subagent` / `subagent_fork` / `workflow` / `team_dispatch`，以及任意 `subagent*`）的，和在飞 `runningCalls` 里的派发调用（按 `callId` 去重，已经出过结果行的不再算在飞），一起进 `launches`，按 `callTime`（没有就用 `time`）稳定排序。
+2. **分配泳道**：失败的派发（`isError`）**不开泳道**（子会话根本没起来，开了会让后面所有泳道标签错位一位），只作为主泳道上的错误行。其余每个 launch 依次拿一条新泳道，颜色按 `LANE_COLORS` 循环（主会话恒定第 0 号蓝）。泳道 id 优先用 `subagentCatalog` 投影里的 `childSessionId`，否则用 `callId`。
+3. **生成三类行**：
+   - **fork 行**（主泳道，glyph `fork`；`team_dispatch` 用 `handoff`）：记录派发参数；
+   - **start 行 + 任务行 + 结果行**（子泳道）：任务来自派发参数里的 `brief/prompt/description/task`，结果来自工具结果的正文——**这两条永远拿得到**，不依赖子会话是否还活着；
+   - **merge 行**（主泳道，glyph `merge`）：子 Agent 结束合流，拿到真实 `callTime` 时才显示耗时（窗口裁掉调用头时两者相等，不显示 `0s`）。
+4. **其它事件成行**：普通工具结果、用户发言、插话/上下文、助手正文（一轮最后一条算「交付点」= `push`）、重试、错误、压缩、命令、在飞工具调用，各按 `classify` 落 glyph。
+5. **排序**：`sortTime → seq → order → 原始下标` 四段稳定排序。子泳道内部行的 `seq` 用负数占位，只为和同 `sortTime` 的行排先后。
+6. **并行扇出收口**：见下一节。
+7. **补子代理明细**：优先子会话真实聊天节点（每个子会话最多 60 行，孙代理不展开）；只有 `turnOutline` 时按泳道时间区间均分铺「任务/产出」；有更细的 `turnOutline` 时删掉父日志那份笼统的「任务」行，避免同一件事写两遍。
+8. **交叉引用落泳道**：`send_message` / `wait_agent` / `list_agents` 的参数里提到了某条子泳道的名字或 id，且时间落在该泳道区间内，就把这一行挪到那条泳道上（glyph `xref`）。
+9. **只读折叠**：同一泳道上连续 ≥3 个只读工具（`read` / `grep` / `glob`、glyph 仍是 `tool`、且不在跑）折叠成一行「审查 N 处」。
+10. **截断**：超过 `MAX_ROWS`（1200）只留尾部；窗口起点如果落在一次派发内部（按 `callId` 分组，扇出节点同时属于它分出的所有子代理的组），把起点前移到组首——**宁可多留，也不把一次派发切成两半**。
+11. **定稿端点**：给每行发稳定 id（`r0…`），把泳道的 `forkRowId` / `startRowId` / `endRowId` / `lastRowId` 接上，`active` = 还没有结果。
+
+## 5. 分类器 / Classifier
+
+`classify(node, ctx)` 是一条优先级链，先按事件 `kind`，再按工具名/命令：
+
+```text
+kind = 'turn-error'  → error        kind = 'user'         → start
+kind = 'model-retry' → retry        kind = 'compaction'   → wait
+kind = 'command'     → xref         kind = 'assistant'    → 有正文且是本轮最后一条 ? push : tool
+                                              （只有 tool-call 的助手步不出行，结果行承载）
+然后（工具类）：
+isTest ? → test   ── 注意：测试优先于 isError
+isError ? → error
+REVIEW_NAMES / 名字含 review|inspect|check → review
+COMMIT_NAMES / office_* / git commit       → commit
+PUSH_NAMES / git push|npm publish|gh release → push
+ARTIFACT_NAMES → artifact   WAIT_NAMES → wait
+XREF_NAMES → xref           HANDOFF_NAMES → handoff
+其余 → tool
+```
+
+**为什么 test 排在 error 前面**：测试失败和测试通过是同一类事件的两面，渲染成「红 ✕」比渲染成通用「错误」信息量大得多（一眼知道是测试红了，不是整个流程崩了）。所以 `isTest` 先判，失败只把 test 图形染红，不改变分类。
+
+## 6. 并行扇出收口 / Fan-out collapse
+
+同一个助手步里的多个 tool-call 是并行派发。算法用 `turn:step` 作为锚点（`stepOfCall`）：同一个锚点下所有 launch 共用一个 fork 行——第一个建行，后面几个把子 Agent 名字与 brief 追加进 `__children` 并标记 `__fanout`，最终标题改成「并行派发 N 个子代理」，从这一个节点扇形分出 N 条曲线。
+
+在飞的派发也并进同一个节点（`seq` 用 `nodeList.length + i` 排在真实事件之后），所以「2 个已完工 + 1 个在跑」不会先显示成 2、跑完再跳成 3。
+
+## 7. 渲染与性能 / Rendering and performance
+
+- **单张 SVG 画所有线，行用绝对定位的 div**。若每行一个 SVG，1200 行就是 1200 个 SVG 根节点，每次更新都要各自解析/布局；现在只有一张 SVG（每泳道一条竖线 + 每条 fork/merge 一条 `path` + 少量流动光带 + 每个节点一个 mask 圆），行是普通 DOM，文字省略号、悬停、点击都走浏览器原生能力。
+- **泳道列距自适应**：理想 `LANE_W`=112px（顶部要放得下泳道卡片），面板窄了就等比压缩到最小 34px，并且始终给右侧文字列留 `TEXT_MIN`=148px，保证标题不被挤没。
+- **三级 `useMemo`**：`tree`（输入变了才重算折叠）、`view`（几何变了才重算 SVG 路径）、`rowEls`（行数组/选中/聚焦/行高变了才重建行）。会话每来一条事件只重算一次 `tree`，不会连锁重排 1200 行。
+- **1200 行窗口**：既是内存与 DOM 上限，也是滚动性能上限；按派发组保留保证「最近一次任务」在视觉上永远完整。
+- **流动光带**：运行中的泳道才有，SVG `stroke-dasharray` + CSS keyframes 驱动（`prefers-reduced-motion` 下关闭）；`MAX_BEAMS`=128 是**同时存在的流动光带**上限，超出的运行中泳道只保留普通虚线分叉。
+- **飞行光线层**：单独一层 `<svg class="gt-beam-layer">` 铺满面板，`createBeamLayer` 用 rAF 只改 SVG 属性（不进 React state），同时最多 8 条，结束自动移除；面板宽度用 `ResizeObserver` 读，窄到一定宽度自动隐藏右侧 meta。
+
+## 8. 关键不变量 / Invariants
+
+改代码时下面任何一条被破坏，测试或运行时会立刻出问题：
+
+1. **`client.js` 必须是经典脚本**：整文件一个 IIFE，禁止 `import` / `export` / JSX，`require` 只能出现 `require('react')` 一处。
+2. **`window.__DSH_GITTREE_DEBUG__` 是测试出口**：纯函数（`buildRelayTree`、`classify`、`GLYPHS`、`getDemoData` 等）挂在它上面，`test/logic.mjs` 靠它做断言。改导出名/签名必须同步测试。
+3. **泳道 0 恒为主会话**，颜色恒为蓝；子泳道从颜色表第 1 项开始循环。
+4. **截断不切派发组**：`callId` 相同、或扇出节点 `__groupCallIds` 里的任一 id，都属于同一组。
+5. **`STRINGS.zh` 与 `STRINGS.en` 键集必须完全相等**（测试递归断言）；新文案两套一起加。
+6. **浏览器半边不向外部网络发请求**：只有同源 `/git-tree/*`；新增任何外部域名请求都算破坏隐私承诺。
+7. **Host 不把 `target` / `args` / `cwd` / 项目路径发给浏览器**：`publicApp` 只回展示字段。
+8. **`apps.json` 永不进仓库**：本机路径只在磁盘上，仓库只留 `apps.example.json`。
+9. **`apply` 里每一步都用 `runEffect` 包住**：某一步注册失败只降级（`shell.overlay` 抽屉），不能把异常抛到 slot 外导致整个入口白屏。
+
+## 9. 代码地图 / Code map
+
+| 位置 | 内容 |
+| --- | --- |
+| `client.js` 头部注释 | 为什么是经典脚本、为什么纯函数挂 DEBUG |
+| `client.js` `STRINGS` / `t()` / `resolveLang()` / `normalizePrefs()` / `readPrefs()` / `writePrefs()` | i18n 与偏好持久化 |
+| `GLYPHS` / `FALLBACK_APPS` / `createBeamLayer` / `readCalls` / `saveCalls` | 图形词典、兜底工具条、飞行光线、本机调用记录 |
+| `classify` / `summarize` / `fmtDuration` / `laneX` / `rowY` | 分类与展示小工具 |
+| `buildRelayTree` | 折叠算法全部（launch → 泳道 → 行 → 排序 → 合并 → 截断） |
+| `CSS` | 全部样式（几何/配色照 Lancer，主题 token 都带 fallback） |
+| `getDemoData` | 演示模式静态样例（覆盖全部 glyph、含一次并行派发） |
+| `loadModule` → `factory` | 面板组件（`GitTreeInner`）、ErrorBoundary、工具条与项目菜单、导出、注册三件套 |
+| `installAutoOpen` | 每个会话首次自动打开（三来源 + 轮询 + `mounted.subscribe`） |
+| `window.__DSH_GITTREE_DEBUG__` | 纯函数测试出口 |
+| `index.js` `resolveAppsFile` / `readAppsFrom` / `readApps` / `appsSnapshot` / `publicApp` | 工具条配置读取、缓存与对外投影 |
+| `index.js` `readProjects` / `runApp` / `openUrl` / `openPath` / `launchDetached` | 启动规则与参数校验 |
+| `index.js` `apply` | 四条路由 + 信任栅栏 + 请求体上限 |
+
+Host 侧的字段与安全细节见 [`SECURITY.md`](SECURITY.md)；配置字段逐项说明见 [`APPS.md`](APPS.md)。

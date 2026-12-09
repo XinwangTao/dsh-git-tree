@@ -1,41 +1,285 @@
-# GitTree · DSH 右侧栏事件树
+# GitTree · DSH 右侧栏的多泳道事件树
 
-纯客户端皮肤插件：安装后桌面版会话右侧栏顶部出现 **GitTree** 标签页，把一次会话的 AI 执行过程画成多泳道事件树；开子代理时父泳道分叉出一条虚线/光线接入新泳道，子代理结束再合流回主泳道。每个会话首次自动打开一次，关掉后可从右侧栏添加按钮或插件指南页重开。
-A pure-client skin plugin: after install a **GitTree** tab appears at the top of the desktop session right sidebar and renders the run as a multi-lane event tree; dispatching a subagent forks a dashed beam into a new lane, and finishing it merges back. It opens by itself once per session; reopen it from the sidebar add button or the plugin guide page.
+[![CI](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml/badge.svg)](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml)
+![version](https://img.shields.io/badge/version-1.1.0-3B82F6)
+![license](https://img.shields.io/badge/license-MIT-10B981)
+![node](https://img.shields.io/badge/node-%E2%89%A520-339933)
+![platform](https://img.shields.io/badge/platform-DSH%20desktop-8B5CF6)
 
-## 面板 / The panel
+一句话定位：把 DSH 桌面版里**一次会话**的 AI 执行过程画成多泳道事件树——主会话一条蓝线，每开一个子 Agent 就分叉出一条新泳道，派活、工具调用、审查、交付、合流各留各的痕。
 
-- 最上面是**工具条**：GitHub / SOLIDWORKS / 立创EDA Pro / forma / 常用项目 / 终端 … 点一下**真的启动那个程序**，树上立刻多一个 `调用 <名字>` 节点，并且一条光线从那个图标飞到这个节点（曲线 + 头部亮点 + 落点脉冲，约 1 秒）。
-  图标清单来自插件目录的 `apps.json`，改完刷新页面即生效；字段与官方适配写法见 [`docs/APPS.md`](docs/APPS.md)。
-- 顶部一排**泳道卡片**：主会话 + 每条子代理一列，左边框是泳道色，下面写「运行中 / 已结束」。点卡片 = 聚焦该泳道（其它变暗），再点回到全部。
-- **同一节点并发派发多个子代理**：同一个助手步里一次派出 N 个（parallel tool calls）时，主泳道上只有**一个** `并行派发 N 个子代理` 节点，从它扇形分出 N 条曲线；每条子泳道各自独立（起点 / 任务 / 结果 / 合并），不会串台。子代理还在跑时也会先并进这个节点，不会先显示成两个、跑完再跳成三个。
-- **子代理泳道里画的是它做了什么**：`任务 …`（派发时给它的 brief）与 `结果 …`（它最终交付的文本）**直接来自父会话自己的日志，所以一定拿得到**；`产出 …` 与它自己跑的工具行需要能读到该子会话（运行中的子代理会去取，读不到就只少这几行）。最后 `合并 X`（拿到真实 dispatch 时间时带 `· 时长`）回到主泳道。
-- 长会话只加载了尾部一页时，泳道可能只剩主会话，页脚会给 `加载更早的子代理` 按钮往回翻一页。
-- `聚焦` `总览` `演示` `跟随` 四个按钮：总览把行高压成点阵概览；演示用静态样例展示全部图形（**含 4 条子代理泳道，其中一次是并行派发两个**）；跟随自动滚到最新事件，向上翻会暂停并出现「↓ 最新事件」。
-- 每行左侧是事件图形，右侧是动作摘要；悬停看完整参数与时间，点行会尝试在对话里滚到对应位置。
+> English: GitTree renders one DSH desktop session as a multi-lane event tree — the main session on the blue lane, each subagent forking into its own colored lane, so dispatch, tool calls, reviews, delivery and merge-back each leave their own trace.
 
-Lane cards on top (main session + one column per subagent, with running/finished status); click a card to focus that lane. `总览` compresses rows into a dot matrix, `演示` shows static sample data, `跟随` follows the newest event.
+**English (what it is, in short).** GitTree is a plugin for the DSH (DeepSeek Harness) desktop app. It adds a *GitTree* tab to the session right sidebar and turns the session log into a swim-lane event graph: the main conversation is lane 0, every subagent gets its own colored lane, dispatch draws a dashed Bezier fork from the parent lane, delivery draws a merge back to the main lane, and every event is marked with a glyph (review, commit, push, test, error, artifact, waiting, cross-reference, handoff, merge…). The panel also has a configurable launcher bar that can start local programs from `apps.json`. The plugin never generates model traffic of its own: the browser half only reads state the session already holds, and all process launches happen in the Host half behind `/git-tree/*` routes.
+
+![GitTree 面板](docs/shots/hero.png)
+
+> English: The hero shot above shows a real panel: lane cards, fork beams and the event tree. Screenshots live in the `docs/shots` directory.
+
+## 这是什么 / What it is
+
+> English: One lane per subagent; dispatch, review and delivery each keep their own trace.
+
+GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会话右侧栏顶部出现 **GitTree** 标签页，每个会话第一次进来时会自动打开一次。
+
+- **一个泳道 = 一条时间线。** 泳道 0 恒为主会话（蓝 `#3B82F6`），每个子 Agent 一条新泳道（紫 `#8B5CF6` / 绿 `#10B981` / 粉 `#DB2777` 循环）。
+- **派的什么活、回来交付了什么，都在这条泳道上。** 子泳道里画「任务 …」（派发时给它的 brief）、它自己的工具调用、「结果 …」（它最终交付的文本），最后「合并 …」回到主泳道。
+- **并行派发收口成一个节点。** 同一个助手步里一口气开 N 个子 Agent 时，主泳道上只有一个「并行派发 N 个子代理」节点，从它扇形分出 N 条曲线。
+- **图形即语义。** 审查/提交/推送/测试/失败/错误/重试/产物/等待/交叉引用/派发/合流/起点/普通工具各有自己的形状（见下方「图形词典」一节）。
+- **顶部工具条能真的启动本机软件。** GitHub、SOLIDWORKS、立创EDA、终端、常用项目目录……条目在插件目录的 `apps.json` 里配；点一下会启动，并在树上记一个「调用 <名字>」节点、从图标飞一条光线过去。
+
+**English.** A lane is a timeline: lane 0 is always the main session (blue), each subagent gets a new colored lane (purple / green / pink, cycling). A child lane shows the task brief it was given, its own tool calls, the text it delivered, and finally a merge row back onto the main lane. When several subagents are dispatched in one assistant step, they collapse into a single "parallel dispatch N subagents" node that fans out into N curves. Every glyph carries meaning (review, commit, push, test, failure, error, retry, artifact, waiting, cross-reference, handoff, merge, start, plain tool). The launcher bar on top can actually start local programs configured on disk, and each click adds a "call" node plus a flying beam from the icon to that node.
+
+## 它解决什么问题 / Why you want it
+
+> English: In a long session with several concurrent subagents you only see "running" — not who is doing what, how far along it is, or when it merges back. GitTree lays that out as a map: one lane per executor, time flowing downward, explicit fork/merge curves, and errors that are red at a glance.
+
+长会话里 AI 并发开几个子 Agent 时，你只能看到「在跑」——谁在跑什么、跑到第几步、什么时候合流，全埋在滚动日志里。GitTree 把这段过程摊平成一张图：每条泳道是一个执行者，横向是时间，分叉与合流是明确的曲线，出错的行红得一眼可辨。回头复盘一次「6 个子 Agent 并行审代码」时，这张图就是这次任务的执行档案。
+
+## 快速开始 / Quick start
+
+> English: Three install paths — the GUI plugin manager, a manual `link:` dependency (most reliable), or `node scripts/install.mjs`. All three end in the same place: a `link:` dependency plus a directory link in your DSH profile, then restart DSH.
+
+三条路径，按推荐顺序。都装完后效果一样：profile 里多一条 `link:` 依赖 + 一个目录链接，重启 DSH 生效。
+
+### A. DSH 插件管理器（图形界面）
+
+1. 打开 DSH → **设置 → 插件**；
+2. 选「从本地目录安装」，指到本仓库目录；或按你那个版本的入口填 git 地址 `https://github.com/XinwangTao/dsh-git-tree.git`；
+3. 重启 DSH。
+
+> 不同 DSH 版本的插件设置入口文案可能不一样（「插件」「扩展」「插件管理」都见过）。找不到入口、或装完右侧栏没有 GitTree 标签，直接走 B，B 不依赖任何 GUI。
+
+### B. 手动 link（最稳，任何版本都能用）
+
+**第 1 步：把仓库放到任意目录**（路径里别带空格最省事）：
+
+```powershell
+git clone https://github.com/XinwangTao/dsh-git-tree.git C:\path\to\dsh-git-tree
+```
+
+```bash
+git clone https://github.com/XinwangTao/dsh-git-tree.git ~/dsh-git-tree
+```
+
+**第 2 步：找到你的 profile**。默认是 `desktop`；不确定就列一下：
+
+```powershell
+Get-ChildItem "$env:USERPROFILE\.dsh\profiles"
+```
+
+**第 3 步：编辑 `<profile>/package.json`**，做两件事（保留文件里已有的其它字段）：
+
+```json
+{
+  "dependencies": {
+    "@local/dsh-git-tree": "link:C:/path/to/dsh-git-tree"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": ["...原有条目...", "@local/dsh-git-tree"]
+    }
+  }
+}
+```
+
+- `link:` 后面写**仓库的绝对路径**。Windows 上 JSON 里可以用正斜杠 `C:/path/to/dsh-git-tree`，也可以用转义反斜杠 `C:\\path\\to\\dsh-git-tree`。
+- `dsh.profile.bundles` 是数组：把 `"@local/dsh-git-tree"` 加到**末尾**，别覆盖已有条目。
+
+**第 4 步：在 `node_modules/@local/` 下建指向仓库的链接**（这步最容易漏，漏了就是「装了但加载不到」）：
+
+```powershell
+# Windows：junction 不需要管理员权限
+New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\@local" | Out-Null
+New-Item -ItemType Junction `
+  -Path   "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\@local\dsh-git-tree" `
+  -Target "C:\path\to\dsh-git-tree"
+```
+
+```bash
+# macOS / Linux
+mkdir -p ~/.dsh/profiles/desktop/node_modules/@local
+ln -s ~/dsh-git-tree ~/.dsh/profiles/desktop/node_modules/@local/dsh-git-tree
+```
+
+**第 5 步：重启 DSH**（Host 半边是 Node 模块，只在启动时加载）。
+
+### C. 脚本安装 / 卸载
+
+```powershell
+node scripts/install.mjs --profile desktop --dry-run   # 先看它打算改什么，一个字节都不写
+node scripts/install.mjs --profile desktop             # 真装：备份 profile/package.json → 写 link 依赖 + bundles → 建目录链接 → 回读校验
+node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 条目与目录链接
+```
+
+脚本会自动备份 `package.json`，任何一步失败都用备份还原；`--force` 用于覆盖指向别处的同名链接，`--dsh-home` 用于非默认的 DSH 主目录。
+
+### 装完怎么确认
+
+1. 打开任意会话，右侧栏顶部应有 **GitTree** 标签，且第一次会自动打开；
+2. 没有标签：先看 `~/.dsh/logs/` 里最近的启动日志，再在页面开发者工具 Console 里找 `[git-tree]` 前缀的行（`apply` / `tab type registered` / `autoopen installed` 是正常顺序）；
+3. 标签在、但工具条空白或树是空的：`[git-tree]` 日志 + 面板顶部提示会说明是「没配 `apps.json`（回退示例配置）」还是「这个会话还没有事件」。
+
+**English (quick start, short).** Install with the GUI plugin manager if your DSH version has one, otherwise edit `~/.dsh/profiles/<profile>/package.json` to add `"@local/dsh-git-tree": "link:/abs/path/to/dsh-git-tree"` to `dependencies` and `"@local/dsh-git-tree"` to `dsh.profile.bundles`, then create a junction (Windows) or symlink (macOS/Linux) at `<profile>/node_modules/@local/dsh-git-tree` pointing at the repo, and restart DSH. `node scripts/install.mjs --profile desktop` does all of that for you, with `--dry-run` and `--uninstall` included. After restart, a GitTree tab appears in the right sidebar and opens once per session; `[git-tree]`-prefixed lines in the DevTools console are the fastest way to diagnose a missing tab.
+
+## 界面 / What you see
+
+> English: Top bar (language, counter, search, four view buttons, export) → launcher bar → lane cards → the event canvas with the bottom statistics/legend; long sessions keep a tail window and can page history backwards.
+
+![真实会话的面板](docs/shots/panel-real.png)
+
+从上到下的结构：
+
+1. **顶栏**：`GitTree` 名字、事件/泳道计数（有搜索时显示「命中 N / 共 M 个事件」）、语言切换（中/EN）、四个视图按钮 `聚焦`（对某条泳道，再点变 `全部`）、`总览`（行高压成点阵概览）、`演示`（静态样例）、`跟随`（自动滚到最新；向上翻会暂停并出现「↓ 最新事件」胶囊），以及导出入口。
+2. **搜索**：搜索框对行标题、详情、工具名、调用 id 做大小写不敏感的子串匹配；`Esc` 清空；0 命中时给说明和「清除搜索」按钮；搜索期间自动暂停跟随。
+3. **工具条**：来自 `apps.json`，点图标启动本机软件/打开链接（见下方「配置工具条」一节）。条目下有 `projects[]` 时先弹项目菜单，最后一行是「只打开应用（不带项目）」。
+4. **泳道卡片**：主会话 + 每条子 Agent 一张，左边框是泳道色，标注「运行中/已结束」。点卡片聚焦该泳道（其它变暗），再点回到全部。
+5. **事件画布**：SVG 画泳道竖线与分叉/合流曲线，行是绝对定位的 DOM。悬停看 tooltip（图形名 / 泳道名+色条 / 时间 / 标题 / 详情 / 错误摘要），点行尝试在对话里滚到对应位置。
+6. **底部**：事件数 · 泳道数 · 时间跨度 · 错误数 · 最常用工具 Top5，加图形图例；只加载了尾部一页时，还有「加载更早的子代理」按钮往回翻。
+
+![演示模式（静态样例，含并行派发）](docs/shots/demo.png)
+
+![搜索事件](docs/shots/search.png)
+
+![导出 Markdown / SVG](docs/shots/export.png)
+
+**导出**：把当前树导成 **Markdown 摘要**（标题 + 时间跨度 + 按泳道分组的事件列表，可复制到剪贴板或下载 `git-tree-<yyyyMMdd-HHmm>.md`）；或导成**独立 SVG 蓝图**（内联样式，能单独用浏览器/设计工具打开，但不含动画与 hover）。
+
+![英文界面（默认跟随浏览器语言，顶栏可切换）](docs/shots/lang-en.png)
+
+**中英双语**：界面默认跟随浏览器语言（`navigator.language` 以 `zh` 开头用中文，否则英文），顶栏 `EN` / `中` 按钮可即时切换并记住；所有文案集中在 `client.js` 顶部的 `STRINGS` 表，测试保证两套键集完全相等——**连树行标题也是双语的**（`Subagent reviewer` / `Task …` / `Merge …` / `reviewed 4 items`）。
+
+**English.** The panel stacks a top bar (counter, search, language switch, Focus/Overview/Demo/Follow, export), the launcher bar, lane cards, and the event canvas. Click a lane card to focus that lane; click again to clear. Hover a row for a tooltip, click it to try to scroll the conversation to that event. The footer shows event/lane counts, time span, error count and the top-5 tools. Long sessions keep only a tail window, and a "load earlier subagents" button pages history backwards. Export produces either a Markdown digest (copy or download) or a standalone SVG blueprint.
 
 ## 图形词典 / Glyph dictionary
 
-| Glyph | Event |
-| --- | --- |
-| 带勾圆圈 circled check | 审查 review |
-| 空心圆 hollow circle | 提交 commit |
-| 实心圆 solid circle | 推送 push |
-| 绿勾 / 红叉 green ✓ / red ✕ | 测试 / 失败 test / failure |
-| 折角方块 folded square | 产物 artifact |
-| 琥珀圈 / 小圆点 amber ring / small dot | 等待 / 普通工具 waiting / tool |
-| 双环 double ring | 子代理合流 subagent merge |
+> English: 15 glyphs, one per event family; the shape (not the color) carries the meaning, and the test glyph turns red on failure.
 
-## 数据 / Data
-浏览器端读取当前会话已有的聊天事件与子代理目录投影，不发模型请求、不写文件、不联网。上方工具条的「启动本机软件」由 Host 半边执行（三条 `/git-tree/*` 路由），浏览器只提交条目 id。
-Browser-side reads of the session's existing chat events and subagent catalog; no model requests, no file writes, no network. Launching local apps is done by the Host half (three `/git-tree/*` routes); the browser only submits an entry id.
+| 图形 | 含义 | 何时出现 |
+| --- | --- | --- |
+| 带勾圆圈 | 审查 | `team_status_check` / `team_board` / `team_task_*` / `cordis_inspect_*`，或工具名含 `review` / `inspect` / `check`；连续 ≥3 个只读工具也会折叠成「审查 N 处」 |
+| 空心圆 | 提交 | `write` / `edit` / `apply_patch` / `office_*`，或命令含 `git commit` |
+| 实心圆 | 推送 | `present` / `matrix_publish` / `video_ship` / `plugin_manager`，或命令含 `git push` / `npm publish` / `gh release`；一轮里最后一条带正文的助手回复也算「交付点」 |
+| 绿 ✓ / 红 ✕ | 测试 / 失败 | 命令或工具名匹配测试类（`pytest` / `vitest` / `jest` / `npm test` / `cargo test` / `tsc` / `eslint`）；失败时同一个图形变红 ✕ |
+| 红实心圆 + `!` | 错误 | `turn-error` 事件，或工具结果 `isError` |
+| 红描边 ↻ | 重试 | `model-retry` 事件 |
+| 折角方块 | 产物 | `mcp__forma__export` / `pcb_build` / `video_from_run` / `video_idea_to_film` |
+| 琥珀圆环 | 等待 | `wait_agent` / `ask_user_question`；上下文压缩（compaction）也用它 |
+| 虚线圆环 | 交叉引用 | `send_message` / `list_agents`（能对上是哪条子泳道时会落到那条泳道上） |
+| 菱形 | 派发 | `team_dispatch` / `team_task_create` / `team_task_update` / `skill`，以及子泳道里的「任务 …」行 |
+| 空心圆环 | 分叉 | 开子代理的节点（`subagent` 等） |
+| 双环 | 合流 | 子 Agent 结束后的「合并 …」行 |
+| 小空心圆环 | 起点 | 用户开始一轮；子泳道的第一行 |
+| 小圆点 | 普通工具 | 其它工具调用 |
+| 方形品牌徽标 | 调用 | 点了顶部工具条里的某个软件（图标底色是它配的 `color`，文字是 `glyph`） |
 
-## 限制 / Limits
-- 单会话行数上限 1200（更早的折叠成一行提示，但**永远不会把一次派发切成两半**）。 Only the latest 1200 rows per session; older ones collapse into one hint line, and a dispatch group is never cut in half.
-- 演示模式展示静态示例数据。 Demo mode shows static sample data.
-- 工具条的配置在 `apps.json`（Host 端读），**浏览器只能提交条目 id**，命令永不出 Host；`url` 只接受 http(s)。
-- 光线层在上方图标和树上节点之间飞行约 1 秒；`prefers-reduced-motion` 时直接显示落点、不做动画。
+> 图形与泳道线的交点会被挖一个洞（SVG mask），所以空心圆是干净的「空」，不会被泳道竖线穿过去。
 
-文件 / Files: `package.json` · `cordis.patch.yml` · `index.js`（Host：`/git-tree/apps|launch|icon`）· `client.js`（浏览器半边）· `apps.json`（工具条配置）· `docs/APPS.md`（配置说明）· `icon.svg` · `locale/{zh,en}.json` · `docs/DETAIL*.md` · `docs/preview.svg`
+## 配置工具条 / The launcher bar
+
+> English: Entries live in `apps.json` next to `index.js`; edit it and refresh the page (the Host re-reads by mtime). Only editing `index.js` needs a DSH restart. Full reference: `docs/APPS.md`.
+
+工具条的条目来自**插件目录下的 `apps.json`**（和 `index.js` 同级）。最小可用配置：
+
+```json
+{
+  "apps": [
+    {
+      "id": "workspace",
+      "label": "工作区",
+      "kind": "dir",
+      "target": "{cwd}",
+      "color": "#F59E0B",
+      "glyph": "⌂"
+    },
+    {
+      "id": "repo",
+      "label": "仓库",
+      "kind": "url",
+      "target": "https://github.com/<your-name>/<your-repo>"
+    }
+  ]
+}
+```
+
+- 仓库自带脱敏的 `apps.example.json`：**没有 `apps.json` 时 Host 自动回退到它**，面板会提示「正在使用示例配置」。复制一份改名成 `apps.json` 再改就行。
+- `apps.json` 被 `.gitignore` 排除：里面是每个人自己的本机路径，不进公开仓库。
+- **改完刷新页面即生效**（Host 按文件 mtime 自动重读）；只有改 `index.js` 才需要重启 DSH。
+- 字段、五种 `kind` 的启动规则、`projects[]` 项目菜单、`{cwd}` 占位符、图标与常见问题，全在 [`docs/APPS.md`](docs/APPS.md)。
+
+## 隐私与安全 / Privacy & security
+
+> English: GitTree reads state the session already holds, sends no model requests and no external network traffic, and only writes small localStorage keys (auto-open flag, launcher call log, UI prefs).
+
+- **读什么**：当前会话已有的聊天事件（`nodes` / `runningCalls`）、子 Agent 目录投影（`subagentCatalog`）、以及子会话自己的聊天轨迹或 `turnOutline`（能读到时，用来补子泳道里的工具行）。
+- **不做什么**：不发模型请求、不写业务文件、不向外部网络发请求。浏览器端唯一的网络请求是**同源**的本机 DSH Host 路由：`GET /git-tree/apps`、`GET /git-tree/icon/<id>`、`POST /git-tree/launch`。
+- **写什么**：localStorage 三个键——`dsh.gittree.autoOpened.v1.<会话id>`（本会话已自动打开）、`dsh.gittree.calls.v1.<会话id>`（本会话的工具条调用记录，最多 120 条）、`dsh-git-tree:prefs`（语言/总览/跟随/聚焦偏好）。
+- **工具条为什么有风险**：它**能启动本机程序**（含可选 `shell` 条目）。所以「能启动什么」只存在于磁盘上的 `apps.json`，浏览器只能送条目 id 和项目 id，路径与命令永远不出 Host。
+- **数据出网面**：插件自身零外部网络请求；`/git-tree/icon/<id>` 只从插件目录的 `icons/` 读文件（拒绝目录穿越）。
+- 完整威胁模型、每条缓解措施对应的代码位置、以及**明确的残余风险**，见 [`docs/SECURITY.md`](docs/SECURITY.md)。
+
+**English (privacy).** GitTree only reads state the session already holds: existing chat events, the `subagentCatalog` projection, and — when reachable — a child session's own chat nodes or `turnOutline`. It sends no model requests and no traffic to external networks; the only network calls the browser half makes are same-origin requests to the local DSH Host (`/git-tree/apps`, `/git-tree/icon/<id>`, `/git-tree/launch`). It writes exactly three localStorage keys: a per-session auto-open flag, a per-session launcher call log, and UI preferences. The launcher bar is the sharp edge — it can start local programs — which is why executable targets and arguments exist only in `apps.json` on disk and the browser can submit nothing but entry ids. The plugin itself never opens an outbound network connection, and the icon route reads only from the plugin's `icons/` directory. See `docs/SECURITY.md` for the full threat model and residual risks.
+
+## 已知限制 / Known limits
+
+> English: Honest list — tail window of 1200 rows, static SVG export, two languages, unverified Host fallback in a live install, and an `inject`-gated registration risk on future DSH versions.
+
+- **单会话最多 1200 行**：超出只保留尾部窗口，页首提示「已折叠更早的 N 个事件」；窗口边界不会把一次派发（fork → 任务 → 结果 → merge）切成两半。
+- **早先的子 Agent 需要手动往回翻**：长会话只加载尾部一页时，更早的子 Agent 不在窗口里，页脚的「加载更早的子代理」按钮才把它们带回来。
+- **SVG 导出是静态快照**：不含流动光线、悬停 tooltip 与滚动跟随，只是这张树的定格图。
+- **界面语言只有中英**：`STRINGS` 表目前 zh/en 两套，键集由测试保证相等；加第三种语言要同时改实现与测试。
+- **Host 回退路径只在单测里覆盖**：`apps.json` 缺失 → 回退 `apps.example.json` 的行为由 `test/apps-host.mjs` 用假 ctx 验证；真实安装态要改变这个分支只能删/建文件并重启 DSH，所以没有端到端回归。
+- **`inject` 是服务门控，降级兜不到「服务不存在」**：`client.js` 的 `inject` 里有 `sidebarRightTabs` 等五个服务。若某个 DSH 版本缺 `sidebarRightTabs`，Cordis 根本不会执行 `apply`，于是 `shell.overlay` 降级抽屉也永远跑不到——它只覆盖「register 抛错」，不覆盖「服务缺失」。当前版本五个服务都在，属未来升级风险。
+- **演示模式是静态样例数据**：`演示` 按钮展示的是内置样例（含一次并行派发），不读真实会话。
+- **子会话轨迹可能读不到**：子 Agent 已删除、或轨迹还没落盘时，子泳道只显示「任务 / 结果 / 合并」，不会补它自己的工具行。
+- **工具条项目要手配**：`projects[]` 不会从磁盘扫描生成，模型/工程路径得自己写。
+- **没有构建与发布链**：插件零构建、以 `link:` 方式加载；`package.json` 里 `private: true`，暂不作为 npm 包分发。
+
+## 开发 / Development
+
+> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` plus both test suites, `npm run pii` runs the PII scan.
+
+- **零构建**：`client.js` 是被 DSH 原样拼接进浏览器的经典脚本，改完**刷新页面**即可；`index.js` 是 Host 模块，改完要**重启 DSH**。
+- **跑测试**（Node ≥ 20）：`npm test` = `node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs`；也可以分开跑 `npm run test:logic` / `npm run test:host`。
+- **PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
+- **安装器**：`node scripts/install.mjs --profile desktop --dry-run` 先看计划，去掉 `--dry-run` 真装。
+- **目录结构**：
+
+```text
+dsh-git-tree/
+├─ index.js              Host 半边：/git-tree/apps|health|launch|icon 四条路由
+├─ client.js             浏览器半边：经典脚本，泳道树 + 工具条 + 交互
+├─ cordis.patch.yml      Cordis bundle 补丁（把插件插进 profile）
+├─ package.json          dsh.bundle / dsh.client 声明 + npm scripts
+├─ apps.example.json     脱敏的工具条示例（缺 apps.json 时回退到它）
+├─ apps.json             本机个人配置（.gitignore 排除，不随仓库分发）
+├─ icon.svg              插件图标
+├─ locale/{zh,en}.json   插件指南页元数据文案
+├─ docs/
+│  ├─ ARCHITECTURE.md    两个半边、加载链路、折叠算法、关键不变量
+│  ├─ SECURITY.md        威胁模型与残余风险
+│  ├─ APPS.md            工具条配置完整参考
+│  ├─ DETAIL.md / DETAIL.zh.md   指南页详情（各一张图）
+│  ├─ preview.svg        指南页预览图
+│  └─ shots/             README 截图（hero / panel-real / demo / search / export）
+├─ scripts/
+│  ├─ install.mjs        link 安装 / 卸载（--dry-run / --force / --uninstall）
+│  └─ pii-scan.mjs       发布前 PII 扫描
+└─ test/
+   ├─ logic.mjs          纯函数测试（node:vm 里跑 client.js）
+   └─ apps-host.mjs      Host 路由测试（假 ctx，不用重启 DSH）
+```
+
+架构细节（两个半边怎么切、数据怎么流、折叠/分类/并行收口算法、为什么单 SVG + 绝对定位）见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+
+## 贡献 / Contributing
+
+> English: Read `CONTRIBUTING.md` first — three hard rules (classic script, keep the DEBUG seam and tests in sync, always add both zh and en strings), then `npm test` + `npm run pii` before a PR.
+
+开发环境、三条铁律、提 PR 前的自查清单、提交信息格式与代码风格，见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。改动涉及新 UI 文案时，记得同时改 `STRINGS.zh` 与 `STRINGS.en`（键集相等由测试保证）。
+
+## 许可 / License
+
+> English: MIT — see `LICENSE`.
+
+[MIT](LICENSE) © 2026 thewang
