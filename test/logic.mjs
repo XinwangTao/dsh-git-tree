@@ -482,10 +482,31 @@ function fakeRuntimeSmoke() {
   }));
   const bothCapture = { nodes: captured.nodes, text: captured.text };
 
+  // (j) 含 2 个错误行的会话：底部错误导航条必须出现，计数器从 1/2 起（未选中时）
+  const errNodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'tool-result', seq: 2, time: 2000, callId: 'e2', name: 'pwsh', args: { command: 'npm test' },
+      call: { name: 'pwsh', argsRaw: '{"command":"npm test"}' }, callTime: 1900, isError: true, content: '', subCalls: [] },
+    { kind: 'tool-result', seq: 3, time: 3000, callId: 'e3', name: 'edit', args: { path: 'a.js' },
+      call: { name: 'edit', argsRaw: '{"path":"a.js"}' }, callTime: 2900, isError: false, content: '', subCalls: [] },
+    { kind: 'tool-result', seq: 4, time: 4000, callId: 'e4', name: 'pwsh', args: { command: 'node build.mjs' },
+      call: { name: 'pwsh', argsRaw: '{"command":"node build.mjs"}' }, callTime: 3900, isError: true, content: '', subCalls: [] },
+  ];
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-errors',
+    useChat: (selector) => selector({ legacy: { nodes: errNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const errorCapture = { nodes: captured.nodes, text: captured.text };
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
   return {
+    errorCapture: errorCapture,
     opened, warned, captured: captured, heavyCapture: heavyCapture, compactCapture: compactCapture,
     trimmedCapture: trimmedCapture, plainCapture: plainCapture, bothCapture: bothCapture, trimmedDiag: trimmedDiag,
   };
@@ -570,7 +591,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 52;
+const EXTRA_TOTAL = 64;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -1292,6 +1313,150 @@ testExtra('渲染 smoke 普通会话说明条与按钮都不出现', () => {
     '普通会话不该有 load-earlier 按钮');
   const text = plain.text.join(' ');
   assert.equal(text.indexOf('补不回来'), -1, '普通会话不该出现「补不回来」');
+});
+
+/* ================= 53–64：错误导航 / 搜索高亮 / JSON 导出 ================= */
+
+/* 53. navRows('error') 取下标升序（isError 与 glyph 两种标记都算） */
+testExtra('navRows 错误下标', () => {
+  const rows = [
+    { glyph: 'tool' },
+    { glyph: 'error' },
+    { glyph: 'tool' },
+    { glyph: 'tool', isError: true },
+  ];
+  assert.deepEqual(X.navRows(rows, 'error'), [1, 3]);
+});
+
+/* 54. 没有错误 → 空数组（含空输入 / 坏输入） */
+testExtra('navRows 无错误返回空数组', () => {
+  assert.deepEqual(X.navRows([{ glyph: 'tool' }, { glyph: 'merge' }], 'error'), []);
+  assert.deepEqual(X.navRows([], 'error'), []);
+  assert.deepEqual(X.navRows(null, 'error'), []);
+  assert.deepEqual(X.navRows([{ glyph: 'error' }], 'nope'), [], '未知类别应返回空数组');
+});
+
+/* 55. 向下循环：最后一个 → 第一个 */
+testExtra('nextNavIndex 向下循环', () => {
+  assert.equal(X.nextNavIndex([1, 3], 1, 1), 3);
+  assert.equal(X.nextNavIndex([1, 3], 3, 1), 1);
+});
+
+/* 56. 向上循环：第一个 → 最后一个 */
+testExtra('nextNavIndex 向上循环', () => {
+  assert.equal(X.nextNavIndex([1, 3], 3, -1), 1);
+  assert.equal(X.nextNavIndex([1, 3], 1, -1), 3);
+});
+
+/* 57. 空列表 → -1 */
+testExtra('nextNavIndex 空列表', () => {
+  assert.equal(X.nextNavIndex([], 0, 1), -1);
+  assert.equal(X.nextNavIndex([], 5, -1), -1);
+  assert.equal(X.nextNavIndex(null, 0, 1), -1);
+});
+
+/* 58. currentIndex 不在 list 里、向后：取第一个更大的 */
+testExtra('nextNavIndex 未命中向后取最近', () => {
+  assert.equal(X.nextNavIndex([5, 9], 0, 1), 5);
+  assert.equal(X.nextNavIndex([5, 9], 9, 1), 5, '正好在末尾也要循环');
+});
+
+/* 59. currentIndex 不在 list 里、向前：取最后一个更小的 */
+testExtra('nextNavIndex 未命中向前取最近', () => {
+  assert.equal(X.nextNavIndex([5, 9], 7, -1), 5);
+  assert.equal(X.nextNavIndex([5, 9], 0, -1), 9, '没有更小的就绕到末尾');
+});
+
+/* 60. buildJsonExport 顶层键完整 */
+testExtra('buildJsonExport 顶层键完整', () => {
+  const demo = X.getDemoData();
+  const tree = X.buildRelayTree(demo.nodes, demo.runningCalls, demo.catalog);
+  const out = X.buildJsonExport({
+    rows: tree.rows, lanes: tree.lanes, stats: X.computeStats(tree.rows, tree.lanes),
+    history: tree.history, lang: 'zh', demo: true, sessionId: 's-1', sessionTitle: '标题',
+  });
+  // 注意 sort() 是字典序：'lanes' 排在 'lang' 前面（lane < lang）
+  assert.deepEqual(Object.keys(out).sort(), [
+    'events', 'format', 'generatedAt', 'history', 'lanes', 'lang', 'session', 'stats', 'version',
+  ]);
+  assert.equal(out.format, 'dsh-git-tree/export');
+  assert.equal(out.version, 1);
+  assert.equal(typeof out.generatedAt, 'string');
+  assert.ok(!isNaN(Date.parse(out.generatedAt)), 'generatedAt 应是可解析的 ISO 时间');
+  assert.equal(out.lang, 'zh');
+  assert.deepEqual(out.session, { id: 's-1', title: '标题', demo: true });
+  assert.deepEqual(Object.keys(out.history).sort(), ['firstSeq', 'lastSeq', 'missing', 'noMore', 'truncated']);
+  assert.deepEqual(Object.keys(out.stats).sort(), ['errors', 'events', 'lanes', 'spanMs', 'topTools']);
+  out.stats.topTools.forEach((tp) => assert.deepEqual(Object.keys(tp).sort(), ['count', 'name']));
+});
+
+/* 61. events 每项都有全部约定键，且 isError 是布尔 */
+testExtra('buildJsonExport 事件形状固定', () => {
+  const demo = X.getDemoData();
+  const tree = X.buildRelayTree(demo.nodes, demo.runningCalls, demo.catalog, demo.outlines);
+  const out = X.buildJsonExport({ rows: tree.rows, lanes: tree.lanes, lang: 'en' });
+  assert.ok(out.events.length > 0, '事件不应为空');
+  const want = 'callId,detail,glyph,index,isError,kind,lane,seq,time,title,tool';
+  out.events.forEach((ev, i) => {
+    assert.equal(Object.keys(ev).sort().join(), want, '第 ' + i + ' 个事件键不对: ' + Object.keys(ev).sort().join());
+    assert.equal(typeof ev.isError, 'boolean', 'isError 必须是布尔');
+  });
+  assert.deepEqual(Object.keys(out.lanes[0]).sort(),
+    ['color', 'endMs', 'events', 'index', 'label', 'running', 'startMs']);
+  const errCount = tree.rows.filter((r) => r.isError === true).length;
+  assert.equal(out.stats.errors, errCount, 'stats.errors 应与行上的 isError 对上');
+});
+
+/* 62. stats.events 等于 rows.length、lanes 长度等于 lanes.length */
+testExtra('buildJsonExport 统计与行数一致', () => {
+  const rows = [
+    { id: 'a', index: 0, lane: 0, glyph: 'tool', title: 't', detail: '', name: 'read', sortTime: 1000 },
+    { id: 'b', index: 1, lane: 1, glyph: 'error', title: 'e', detail: 'd', name: 'pwsh', sortTime: 2000, isError: true },
+  ];
+  const lanes = [
+    { index: 0, label: '主会话', color: '#3B82F6', active: false, startMs: 1000, endMs: 1000 },
+    { index: 1, label: 'reviewer', color: '#8B5CF6', active: true, startMs: 2000, endMs: 2000 },
+  ];
+  const out = X.buildJsonExport({ rows: rows, lanes: lanes, history: null, lang: 'zh' });
+  assert.equal(out.stats.events, rows.length);
+  assert.equal(out.stats.lanes, lanes.length);
+  assert.equal(out.lanes.length, lanes.length);
+  assert.equal(out.lanes[1].running, true, 'active → running');
+  assert.equal(out.lanes[0].running, false);
+  assert.equal(out.lanes[1].events, 1, '每条泳道的事件数应只数自己那条');
+  assert.equal(out.stats.spanMs, 1000);
+  assert.equal(out.stats.errors, 1);
+});
+
+/* 63. history 为 null → 全 0 / noMore false，不抛错 */
+testExtra('buildJsonExport 无 history 兜底', () => {
+  assert.doesNotThrow(() => X.buildJsonExport({}));
+  const out = X.buildJsonExport({ rows: [], lanes: [], history: null });
+  assert.deepEqual(out.history, { firstSeq: 0, lastSeq: 0, missing: 0, truncated: 0, noMore: false });
+  assert.deepEqual(out.events, []);
+  assert.deepEqual(out.lanes, []);
+  assert.equal(out.stats.events, 0);
+  assert.equal(out.session.id, null, '没有会话时 id 是 null（键不能省）');
+  assert.equal(out.session.title, null);
+  assert.equal(out.session.demo, false);
+  assert.equal(out.lang, 'zh', '非法语言按 zh 兜底');
+  const lp = X.hitParts('abcdef', 'CD');
+  assert.deepEqual(lp, ['ab', 'cd', 'ef'], '高亮要保留原文大小写: ' + JSON.stringify(lp));
+});
+
+/* 64. 渲染 smoke：2 个错误行 → 出现 nav-error 条，计数器显示 1/2 */
+testExtra('渲染 smoke 错误导航条 1/2', () => {
+  const cap = smokeResult && smokeResult.errorCapture;
+  assert.ok(cap, 'smoke 未渲染含错误行的会话');
+  const box = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'nav-error');
+  assert.ok(box, '缺少 data-gt="nav-error" 导航容器');
+  const prev = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'nav-error-prev');
+  const next = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'nav-error-next');
+  assert.ok(prev && next, '缺少上一个/下一个错误按钮');
+  assert.equal(prev.props.disabled, false, '有错误时按钮不该 disabled');
+  assert.equal(typeof next.props.onClick, 'function', '下一个错误按钮必须有 onClick');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('1/2') >= 0, '计数器应显示 1/2，实际: ' + text.slice(-200));
 });
 
 if (extraFailures.length) {

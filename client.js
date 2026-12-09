@@ -51,6 +51,7 @@
       exportCopy: '复制 Markdown',
       exportMd: '下载 Markdown',
       exportSvg: '下载 SVG',
+      exportJson: '下载 JSON',
       exportCopied: '已复制',
       exportFailed: '复制不可用，已改为下载 Markdown',
       exportDownloadFailed: '下载失败（当前环境不支持）',
@@ -63,6 +64,12 @@
       mdLaneHead: '{label}（{count} 个事件）',
       mdLaneHeadOne: '{label}（1 个事件）',
       svgOmitted: '… 已省略 {count} 行',
+      // 错误导航（底部图例上方那一条）：按钮无障碍名 + 计数器
+      navErrorLabel: '错误导航',
+      navErrorPrev: '上一个错误',
+      navErrorNext: '下一个错误',
+      navErrorCount: '错误 {k}/{n}',
+      navErrorNone: '无错误',
       btnOlder: '加载更早的子代理',
       capsuleLatest: '↓ 最新事件',
       langSwitchToEn: 'EN',
@@ -193,6 +200,7 @@
       exportCopy: 'Copy Markdown',
       exportMd: 'Download Markdown',
       exportSvg: 'Download SVG',
+      exportJson: 'Download JSON',
       exportCopied: 'Copied',
       exportFailed: 'Copy unavailable — downloaded Markdown instead',
       exportDownloadFailed: 'Download failed (not supported here)',
@@ -205,6 +213,12 @@
       mdLaneHead: '{label} ({count} events)',
       mdLaneHeadOne: '{label} (1 event)',
       svgOmitted: '… {count} rows omitted',
+      // error navigation (the strip above the legend)
+      navErrorLabel: 'Error navigation',
+      navErrorPrev: 'Previous error',
+      navErrorNext: 'Next error',
+      navErrorCount: 'Error {k}/{n}',
+      navErrorNone: 'No errors',
       btnOlder: 'Load earlier subagents',
       capsuleLatest: '↓ Latest',
       langSwitchToEn: 'EN',
@@ -420,6 +434,83 @@
     return false;
   }
 
+  /* ===== 错误 / 派发 / 产物导航（纯函数，UI 与自测共用） =====
+   * 为什么需要：一次 107 次压缩的会话有 276 行、其中 7 个错误散落各处，用户没法快速找到
+   * 「下一个错误」——只能从头滚。这里把「命中的行下标」算成数组，导航只做数组上的 +1/-1。
+   * 判据一律用 buildRelayTree 真的产出的字段（isError / glyph），不新造状态。 */
+  const NAV_KINDS = { error: 1, handoff: 1, artifact: 1 };
+
+  function navRows(rows, kind) {
+    const list = Array.isArray(rows) ? rows : EMPTY;
+    const k = typeof kind === 'string' ? kind : '';
+    if (!NAV_KINDS[k]) return [];
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const row = list[i];
+      if (!row || typeof row !== 'object') continue;
+      if (k === 'error') {
+        // turn-error 两种标记都打（isError + glyph）；普通工具失败只打 isError。取并集。
+        if (row.isError === true || row.glyph === 'error') out.push(i);
+      } else if (row.glyph === k) {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  /** 在升序索引数组里取下一个/上一个，两端循环。空数组返回 -1。
+   * currentIndex 不在 list 里时按「就近方向」取：dir=1 取第一个更大的（没有就回到 list[0]），
+   * dir=-1 取最后一个更小的（没有就绕到 list 末尾）。 */
+  function nextNavIndex(list, currentIndex, dir) {
+    const arr = Array.isArray(list) ? list : EMPTY;
+    if (!arr.length) return -1;
+    const back = dir === -1 || dir < 0;
+    const cur = typeof currentIndex === 'number' && isFinite(currentIndex) ? currentIndex : null;
+    if (cur !== null) {
+      const at = arr.indexOf(cur);
+      if (at >= 0) return arr[back ? (at - 1 + arr.length) % arr.length : (at + 1) % arr.length];
+      if (back) {
+        for (let i = arr.length - 1; i >= 0; i -= 1) {
+          if (arr[i] < cur) return arr[i];
+        }
+        return arr[arr.length - 1];
+      }
+      for (let i = 0; i < arr.length; i += 1) {
+        if (arr[i] > cur) return arr[i];
+      }
+      return arr[0];
+    }
+    return back ? arr[arr.length - 1] : arr[0];
+  }
+
+  /* ===== 搜索命中的高亮切分 =====
+   * 只在前 HIT_LIMIT 个字符里找第一处：详情可能有几千字，全文替换会生成成百上千个 <mark>，
+   * 每次输入都重排一遍。超出窗口就不高亮（搜索判定仍然用 matchEvent 的全文匹配）。 */
+  const HIT_LIMIT = 200;
+
+  /** → [未命中前缀, 命中段, 剩余]；没命中返回 null。大小写不敏感但**保留原文大小写**。 */
+  function hitParts(text, query) {
+    const s = String(text == null ? '' : text);
+    const q = String(query == null ? '' : query).trim();
+    if (!q || !s) return null;
+    const head = s.slice(0, HIT_LIMIT);
+    const at = head.toLowerCase().indexOf(q.toLowerCase());
+    if (at < 0) return null;
+    return [s.slice(0, at), s.slice(at, at + q.length), s.slice(at + q.length)];
+  }
+
+  /** 把命中的第一处包成 <mark class="gt-hit">；没命中就原样返回字符串（不动 DOM）。 */
+  function renderHit(h, text, query, key) {
+    const s = String(text == null ? '' : text);
+    const parts = hitParts(s, query);
+    if (!parts) return s;
+    return h('span', { className: 'gt-hit-wrap', key: key },
+      parts[0],
+      h('mark', { className: 'gt-hit', key: key + '-m' }, parts[1]),
+      parts[2]);
+  }
+
+
   /** 底部统计：事件数 / 泳道数 / 时间跨度 / 错误数 / 常用工具 top5。 */
   function computeStats(rows, lanes) {
     const list = Array.isArray(rows) ? rows : EMPTY;
@@ -576,6 +667,114 @@
       }).join('\n') + '\n';
     });
     return text;
+  }
+
+  /* ===== JSON 导出（结构化契约，给别人写脚本消费） =====
+   * 与 Markdown / SVG 的区别：那两份是给人看的，字段随版式走；这一份是**冻结契约**
+   * （format/version 固定，每个键都必须在，没有的填 null），下游脚本靠它取数。
+   * 事件字段名一律取 buildRelayTree 实际产出的名字（sortTime→time，name→tool）。 */
+  const JSON_EXPORT_FORMAT = 'dsh-git-tree/export';
+  const JSON_EXPORT_VERSION = 1;
+
+  function buildJsonExport(state) {
+    const s = state && typeof state === 'object' ? state : {};
+    const rows = Array.isArray(s.rows) ? s.rows : EMPTY;
+    const lanes = lanesSafe(s.lanes);
+    const langKey = isLang(s.lang) ? s.lang : 'zh';
+    // 统计：调用方算过就直接用（它拿的是未过滤的全量），形状不对就自己算一遍，绝不抛错
+    const given = s.stats && typeof s.stats === 'object' && Array.isArray(s.stats.topTools)
+      && isFinite(num(s.stats.events, NaN)) && isFinite(num(s.stats.lanes, NaN))
+      && isFinite(num(s.stats.spanMs, NaN)) && isFinite(num(s.stats.errors, NaN))
+      ? s.stats : null;
+    const st = given || computeStats(rows, lanes);
+    const topTools = (Array.isArray(st.topTools) ? st.topTools : EMPTY)
+      .map(function (x) {
+        return { name: String(x && x.name != null ? x.name : ''), count: num(x && x.count, 0) };
+      });
+    const hist = s.history && typeof s.history === 'object' && !Array.isArray(s.history) ? s.history : null;
+    const eventsByLane = new Map();
+    rows.forEach(function (row) {
+      const idx = num(row && row.lane, 0);
+      eventsByLane.set(idx, (eventsByLane.get(idx) || 0) + 1);
+    });
+    return {
+      format: JSON_EXPORT_FORMAT,
+      version: JSON_EXPORT_VERSION,
+      generatedAt: typeof s.generatedAt === 'string' && s.generatedAt ? s.generatedAt : new Date().toISOString(),
+      lang: langKey,
+      session: {
+        id: typeof s.sessionId === 'string' && s.sessionId ? s.sessionId : null,
+        title: typeof s.sessionTitle === 'string' && s.sessionTitle ? s.sessionTitle : null,
+        demo: s.demo === true,
+      },
+      stats: {
+        events: num(st.events, rows.length),
+        lanes: num(st.lanes, lanes.length),
+        spanMs: num(st.spanMs, 0),
+        errors: num(st.errors, 0),
+        topTools: topTools,
+      },
+      // 没有 history 时全 0 / noMore false：下游可以无条件读 history.firstSeq，不用先判空
+      history: {
+        firstSeq: num(hist && hist.firstSeq, 0),
+        lastSeq: num(hist && hist.lastSeq, 0),
+        missing: num(hist && hist.missing, 0),
+        truncated: num(hist && hist.truncated, num(s.truncated, 0)),
+        noMore: (hist && hist.noMore === true) || s.noMore === true,
+      },
+      lanes: lanes.map(function (lane, pos) {
+        const item = lane && typeof lane === 'object' ? lane : {};
+        const laneIndex = num(item.index, pos);
+        let startMs = num(item.startMs, NaN);
+        let endMs = num(item.endMs, NaN);
+        if (!isFinite(startMs) || !isFinite(endMs)) {
+          // 调用方没给（或给的是旧版 lanes）就按本泳道事件的真实时间自己算
+          let lo = Infinity;
+          let hi = -Infinity;
+          rows.forEach(function (row) {
+            if (!row || num(row.lane, 0) !== laneIndex) return;
+            const t = num(row.sortTime, NaN);
+            if (!isFinite(t)) return;
+            if (t < lo) lo = t;
+            if (t > hi) hi = t;
+          });
+          startMs = lo === Infinity ? null : lo;
+          endMs = hi === -Infinity ? null : hi;
+        }
+        return {
+          index: laneIndex,
+          label: typeof item.label === 'string' && item.label ? item.label : null,
+          color: typeof item.color === 'string' && item.color ? item.color : null,
+          running: item.active === true || item.running === true,
+          events: eventsByLane.get(laneIndex) || 0,
+          startMs: isFinite(startMs) ? startMs : null,
+          endMs: isFinite(endMs) ? endMs : null,
+        };
+      }),
+      events: rows.map(function (row, i) {
+        const r = row && typeof row === 'object' ? row : {};
+        return {
+          index: num(r.index, i),
+          lane: num(r.lane, 0),
+          seq: isFinite(num(r.seq, NaN)) ? r.seq : null,
+          // time 用毫秒时间戳原样透传（面板内部排序用的就是 sortTime）
+          time: isFinite(num(r.sortTime, NaN)) ? r.sortTime : null,
+          glyph: typeof r.glyph === 'string' && r.glyph ? r.glyph : null,
+          // 行对象里没有 kind（那是 chat 节点的字段），按契约填 null 而不是省略键
+          kind: typeof r.kind === 'string' && r.kind ? r.kind : null,
+          title: typeof r.title === 'string' ? r.title : null,
+          detail: typeof r.detail === 'string' ? r.detail : null,
+          tool: typeof r.name === 'string' && r.name ? r.name : null,
+          callId: typeof r.callId === 'string' && r.callId ? r.callId : null,
+          isError: r.isError === true,
+        };
+      }),
+    };
+  }
+
+  /** lanes 归一化成数组（buildJsonExport 内部用；坏输入给空数组，绝不抛）。 */
+  function lanesSafe(v) {
+    return Array.isArray(v) ? v : EMPTY;
   }
 
   /** 独立 SVG 里每行圆点的半径分档（只要看得出轻重，不必和面板 1:1）。 */
@@ -1905,6 +2104,23 @@
       }
     }
 
+    /* ---- 10) 泳道耗时条需要的时间跨度（纯新增字段，不动既有的 startTime/endTime） ----
+     * startMs/endMs 取「该泳道留在树上的行」的真实时间（sortTime），而不是派发参数里的
+     * callTime —— 行可能被截断、子会话可能没铺满，行上的时间才是用户真看到的那一段。 */
+    lanes.forEach(function (lane) {
+      let lo = Infinity;
+      let hi = -Infinity;
+      out.forEach(function (row) {
+        if (row.lane !== lane.index) return;
+        const t = row.sortTime;
+        if (typeof t !== 'number' || !isFinite(t)) return;
+        if (t < lo) lo = t;
+        if (t > hi) hi = t;
+      });
+      lane.startMs = lo === Infinity ? null : lo;
+      lane.endMs = hi === -Infinity ? null : hi;
+    });
+
     return { rows: out, lanes: lanes, truncated: truncated, compactions: compactions, history: history };
   }
 
@@ -2008,6 +2224,11 @@
     '.gt-row.sel { background: var(--dsw-alias-interactive-bg-active,rgba(59,130,246,.16)); }',
     '.gt-row.dim { opacity:.3; }',
     '.gt-row:focus-visible { outline:1px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-2px; }',
+    /* 跳转后闪一下：1.2s 一次性动画（定时器到点摘 class，不靠 animationend —— 面板可能被隐藏） */
+    '.gt-row-flash { animation: gt-row-flash 1.2s ease-out 1; }',
+    '@keyframes gt-row-flash { 0% { background: rgba(245,158,11,.42); box-shadow: inset 0 0 0 1px rgba(245,158,11,.85); } 100% { background: transparent; box-shadow: none; } }',
+    /* 搜索命中高亮：琥珀底 + 继承文字色（别改字色，暗色主题下会看不见） */
+    '.gt-hit { background: rgba(245,158,11,.32); color: inherit; border-radius:3px; padding:0 1px; }',
     '.gt-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
     '.gt-meta { margin-left:auto; flex:0 0 auto; }',
     /* 顶部泳道卡片：参考 Lancer 的「会话列头」 */
@@ -2019,6 +2240,8 @@
     '.gt-lane-state { display:flex; align-items:center; gap:4px; font-size:10px; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-lane-dot { width:5px; height:5px; border-radius:50%; background:#22c55e; flex:0 0 auto; }',
     '.gt-lane-dot.idle { background: var(--dsw-alias-label-tertiary,#8b919c); }',
+    /* 泳道耗时条：宽度百分比内联，颜色取泳道色，只加一个 inline span，不加嵌套层 */
+    '.gt-lane-bar { display:block; height:2px; border-radius:1px; margin-top:1px; opacity:.85; }',
     /* 总览：压扁成点阵，只留图形 */
     '.gt-root.dense .gt-title, .gt-root.dense .gt-meta { display:none; }',
     '.gt-root.dense .gt-g-holder { transform: scale(.62); transform-origin: center; }',
@@ -2036,6 +2259,12 @@
     '.gt-stats { white-space:nowrap; }',
     '.gt-legend { flex:0 0 auto; display:flex; flex-wrap:wrap; gap:2px 10px; padding:5px 10px; font-size:10.5px; line-height:1.5; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-legend-hint { color: var(--dsw-alias-label-tertiary,#8b919c); opacity:.8; }',
+    /* 错误导航条：紧贴图例上方一条独立行（顶栏已经排了 8 个按钮 + 搜索框，再挤会压扁搜索框） */
+    '.gt-nav { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:3px 10px; font-size:10.5px; border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); color: var(--dsw-alias-label-tertiary,#8b919c); }',
+    '.gt-nav-count { font-variant-numeric: tabular-nums; }',
+    '.gt-nav-count[data-on="1"] { color:#f59e0b; }',
+    '.gt-nav-btn { padding:0 6px; line-height:1.7; }',
+    '.gt-nav-btn:disabled { opacity:.45; cursor:default; }',
     '@media (max-width: 240px) { .gt-meta, .gt-count { display:none !important; } }',
     /* 图形：14×14 容器内居中（.gt-g 的 absolute 保持规格原样，居中由 holder 负责） */
     '.gt-g-holder { position:absolute; width:14px; height:14px; display:flex; align-items:center; justify-content:center; pointer-events:none; }',
@@ -2100,7 +2329,7 @@
     /* 流动光线 */
     '.gt-beam { animation: gt-beam-dash 2.2s cubic-bezier(.4,0,.2,1) infinite; }',
     '@keyframes gt-beam-dash { from { stroke-dashoffset: 134; } to { stroke-dashoffset: 0; } }',
-    '@media (prefers-reduced-motion: reduce) { .gt-beam { animation: none !important; } }',
+    '@media (prefers-reduced-motion: reduce) { .gt-beam { animation: none !important; } .gt-row-flash { animation: none !important; } }',
     /* 空态 */
     '.gt-empty { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; padding:0 16px; text-align:center; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:11.5px; }',
     '.gt-empty b { color: var(--dsw-alias-label-secondary,#a8aeb8); font-weight:600; font-size:12px; }',
@@ -2395,6 +2624,16 @@
           const selState = React.useState(null);
           const selected = selState[0];
           const setSelected = selState[1];
+          /* 跳转后闪一下的行 id（1.2s 后由定时器清空，见 flashRow） */
+          const flashState = React.useState(null);
+          const flashId = flashState[0];
+          const setFlashId = flashState[1];
+          const flashTimerRef = React.useRef(0);
+          /* 图标 404 / 文件损坏过的 app id。用 Set 存在 state 里（不是每帧新建），
+           * 更新走函数式 setState；命中就回落成 glyph 文字，别让破图占着格子。 */
+          const iconBrokenState = React.useState(function () { return new Set(); });
+          const iconBroken = iconBrokenState[0];
+          const setIconBroken = iconBrokenState[1];
           const tipState = React.useState(null);
           const tip = tipState[0];
           const setTip = tipState[1];
@@ -2452,6 +2691,13 @@
           React.useEffect(function () {
             return function () {
               try { if (exportCopyTimer.current) clearTimeout(exportCopyTimer.current); } catch (err) { /* ignore */ }
+            };
+          }, []);
+
+          // 卸载时也清掉「闪一下」的定时器（否则回调会打到已卸载的组件上）
+          React.useEffect(function () {
+            return function () {
+              try { if (flashTimerRef.current) clearTimeout(flashTimerRef.current); } catch (err) { /* ignore */ }
             };
           }, []);
 
@@ -2661,6 +2907,20 @@
             return hit.map(function (row, i) { return Object.assign({}, row, { index: i }); });
           }, [rows, query, searchActive]);
           const stats = React.useMemo(function () { return computeStats(rows, lanes); }, [rows, lanes]);
+
+          /* 错误导航的候选下标：按**当前可见行**算（搜索过滤后就只导航过滤结果）。
+           * 计数器与跳转必须同源 —— 否则「错误 3/7」可能跳到一条已经被过滤掉的行上。 */
+          const errorNav = React.useMemo(function () { return navRows(visibleRows, 'error'); }, [visibleRows]);
+          /* 选中行在可见行里的位置（-1 = 没有选中 / 选中行被过滤掉了） */
+          const selectedAt = (function () {
+            if (selected == null) return -1;
+            for (let i = 0; i < visibleRows.length; i += 1) {
+              if (visibleRows[i] && visibleRows[i].id === selected) return i;
+            }
+            return -1;
+          })();
+          // 选中行本身是第几个错误（-1 = 不是错误行）；显示时 +1，从 1 起
+          const errorPos = errorNav.indexOf(selectedAt);
 
           /* 聚焦泳道读回：只认当前 lanes 里存在的 index ——
            * 历史里那条泳道没了就忽略，否则整棵树会被压暗成一片。 */
@@ -3053,6 +3313,27 @@
             setExportMenu(false);
             saveExport(svgOf(), 'svg', 'image/svg+xml;charset=utf-8');
           };
+          /* 结构化导出：整份对象 JSON.stringify 后走同一条 triggerDownload，
+           * 文件名带本地时间戳（git-tree-<yyyyMMdd-HHmm>.json），与 Markdown/SVG 一致。 */
+          const jsonOf = function () {
+            return JSON.stringify(buildJsonExport({
+              rows: rows,
+              lanes: lanes,
+              stats: stats,
+              history: history,
+              truncated: truncated,
+              noMore: olderDead === true,
+              lang: lang,
+              demo: demo === true,
+              sessionId: props.sessionId || null,
+              sessionTitle: props.sessionTitle || null,
+            }), null, 2);
+          };
+          const onExportJson = function () {
+            setExportMenu(false);
+            saveExport(jsonOf(), 'json', 'application/json;charset=utf-8');
+          };
+
           const onExportCopy = function () {
             const md = markdownOf();
             const fallback = function () {
@@ -3413,6 +3694,90 @@
             }
           };
 
+          /* 跳转后闪一下：加 class 让 CSS 动画跑 1.2s，定时器到点摘掉。
+           * 为什么用定时器而不是 animationend：面板可能切走/被隐藏，animationend 未必来，
+           * 残留的 class 会让下一次跳转不触发动画。 */
+          const flashRow = function (rowId) {
+            if (!rowId) return;
+            setFlashId(rowId);
+            try {
+              if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+              flashTimerRef.current = setTimeout(function () {
+                flashTimerRef.current = 0;
+                setFlashId(null);
+              }, 1200);
+            } catch (err) { /* 定时器不可用就只是不闪，不影响跳转 */ }
+          };
+
+          /* 把树里的这一行滚进可视区：只改 .gt-scroll 的 scrollTop，不碰宿主 DOM。
+           * onRowClick 滚的是「对话区」（找 [data-seq]），那是另一件事，两个都要。 */
+          const scrollTreeRow = function (row) {
+            try {
+              const box = scrollRef.current;
+              if (!box || !row || typeof row.index !== 'number') return;
+              const view = num(box.clientHeight, 0);
+              const cur = num(box.scrollTop, 0);
+              const top = row.index * rowH;
+              let next = cur;
+              if (view > 0 && top >= cur + rowH && top + rowH <= cur + view) return; // 已经在可视区
+              if (view > 0) {
+                // 目标在视口上下各留一行余量，滚完还能看到邻居上下文
+                next = top < cur ? Math.max(0, top - rowH * 2) : Math.max(0, top - view + rowH * 3);
+              } else {
+                next = Math.max(0, top - rowH * 2);
+              }
+              if (next === cur) return;
+              if (typeof box.scrollTo === 'function') box.scrollTo({ top: next, behavior: 'smooth' });
+              else box.scrollTop = next;
+            } catch (err) { /* 滚动失败只影响体感 */ }
+          };
+
+          /* 导航/搜索跳转的统一入口：选中 + 闪 + 滚到对话 + 滚进树。 */
+          const jumpToRow = function (row) {
+            if (!row) return;
+            onRowClick(row); // 复用既有的「选中 + 滚到对话」行为
+            scrollTreeRow(row);
+            flashRow(row.id);
+          };
+
+          /* 在某个类别的候选行之间前后跳（n/N 键与底部控件共用）。
+           * dir=1 下一个、dir=-1 上一个；两端循环，空列表直接不动。 */
+          const gotoNav = function (kind, dir) {
+            const list = navRows(visibleRows, kind);
+            if (!list.length) return;
+            const next = nextNavIndex(list, selectedAt, dir);
+            if (next < 0) return;
+            jumpToRow(visibleRows[next]);
+          };
+
+          /* 搜索命中之间跳：搜索框里 Enter = 下一个命中，Shift+Enter = 上一个。 */
+          const gotoHit = function (dir) {
+            if (!searchActive) return;
+            const list = [];
+            for (let i = 0; i < visibleRows.length; i += 1) {
+              if (matchEvent(visibleRows[i], query)) list.push(i);
+            }
+            if (!list.length) return;
+            const next = nextNavIndex(list, selectedAt, dir);
+            if (next < 0) return;
+            jumpToRow(visibleRows[next]);
+          };
+
+          /* 图标加载失败（404 / 文件损坏）→ 记住这个 id，下一帧改渲染 glyph 文字。 */
+          const markIconBroken = function (id) {
+            if (!id) return;
+            setIconBroken(function (prev) {
+              if (prev && typeof prev.has === 'function' && prev.has(id)) return prev;
+              const next = new Set();
+              if (prev && typeof prev.forEach === 'function') prev.forEach(function (v) { next.add(v); });
+              next.add(id);
+              return next;
+            });
+          };
+          const iconIsBroken = function (id) {
+            return !!id && !!iconBroken && typeof iconBroken.has === 'function' && iconBroken.has(id);
+          };
+
           /* 树容器键盘：↑/↓ 与 j/k 移动选中行，Enter = 该行的点击（滚到对话），
            * Esc 清搜索并退出聚焦。输入框里的按键不吞 —— Esc 由 input 自己处理。 */
           const onTreeKeyDown = function (ev) {
@@ -3438,6 +3803,12 @@
               if (prev) setSelected(prev.id);
               return;
             }
+            // n / N：在错误行之间前后跳（上面已经按 tag 挡掉 input/textarea，输入框不吞键）
+            if (key === 'n' || key === 'N') {
+              ev.preventDefault();
+              gotoNav('error', key === 'N' ? -1 : 1);
+              return;
+            }
             if (key === 'Enter') {
               if (cur >= 0) { ev.preventDefault(); onRowClick(list[cur]); }
               return;
@@ -3461,7 +3832,8 @@
                 'aria-level': 1,
                 'aria-selected': isSel ? 'true' : 'false',
                 tabIndex: isSel ? 0 : -1,
-                className: 'gt-row' + (isSel ? ' sel' : '') + (dim ? ' dim' : ''),
+                className: 'gt-row' + (isSel ? ' sel' : '') + (dim ? ' dim' : '')
+                  + (flashId === row.id ? ' gt-row-flash' : ''),
                 style: { top: row.index * rowH, height: rowH, paddingLeft: lanesWidth + 6 },
                 onMouseEnter: function (ev) {
                   lastTipPos.current = { x: ev.clientX, y: ev.clientY };
@@ -3476,11 +3848,12 @@
               },
                 h('span', { className: 'gt-g-holder', style: { left: xOf(row.lane) - 7, top: rowH / 2 - 7 } },
                   renderGlyph(row, color)),
-                h('span', { className: 'gt-title' }, row.title),
+                // 搜索命中的第一处在标题里高亮（无效 query 时 renderHit 原样返回字符串）
+                h('span', { className: 'gt-title' }, renderHit(h, row.title, searchActive ? query : '', row.id + '-t')),
                 h('span', { className: 'gt-meta' }, row.running ? '⋯' : '')
               );
             });
-          }, [visibleRows, lanes, lanesWidth, rowH, selected, focusLane, dense]);
+          }, [visibleRows, lanes, lanesWidth, rowH, selected, focusLane, dense, flashId, query, searchActive]);
 
           /* 每长出一行就拉一根光线：上一行的图形 → 新行的图形。
            * 为什么放在 DOM 之后：落点必须量**渲染后**的坐标（行会被压缩/换列/滚动），
@@ -3529,8 +3902,11 @@
                 h('span', null, tipLane.label),
                 h('span', null, timeStr(tip.row.sortTime, lang))
               ),
-              h('div', { className: 'gt-tip-t' }, tip.row.title),
-              tip.row.detail ? h('div', { className: 'gt-tip-d' }, tip.row.detail) : null,
+              // 详情只在 tooltip 里出现，所以「标题 + 详情」的高亮都落在这里
+              h('div', { className: 'gt-tip-t' }, renderHit(h, tip.row.title, searchActive ? query : '', 'tip-t')),
+              tip.row.detail
+                ? h('div', { className: 'gt-tip-d' }, renderHit(h, tip.row.detail, searchActive ? query : '', 'tip-d'))
+                : null,
               tip.row.isError ? h('div', { className: 'gt-tip-e' }, tt('tipErrorPrefix') + (tip.row.detail || tt('tipErrorFallback'))) : null
             );
           }
@@ -3542,9 +3918,32 @@
           const appsNoticeInfo = appsNotice(appsPayload, lang);
           const showAppsNotice = !!appsNoticeInfo && !appsNoticeDismissed;
 
+          /* 全会话时间跨度：给泳道卡片上的耗时条当分母。
+           * 分母用 rows 的真实时间（和 computeStats 的 spanMs 同源），为 0 时干脆不画条。 */
+          const sessionSpan = stats && stats.spanMs > 0 ? stats.spanMs : 0;
+
           // 顶部每条泳道一张卡片：这是「哪个会话 / 哪个子代理」的唯一身份来源
           const laneCards = lanes.map(function (lane) {
             const on = focusLane === lane.index;
+            /* 泳道耗时条：起止都按**当前可见时间轴**算（会话起点 → 会话终点），
+             * 这样所有卡片的分母一致，条长之间可以直接比。null 跨度 = 不画。 */
+            const barW = (function () {
+              if (!sessionSpan) return 0;
+              const s0 = num(lane.startMs, NaN);
+              const s1 = num(lane.endMs, NaN);
+              if (!isFinite(s0)) return 0;
+              const end = isFinite(s1) && s1 > s0 ? s1 : s0;
+              const w = Math.round(((end - s0) / sessionSpan) * 100);
+              return Math.max(3, Math.min(100, w));
+            })();
+            const laneBar = barW > 0
+              ? h('span', {
+                key: 'bar-' + lane.index,
+                className: 'gt-lane-bar',
+                'aria-hidden': 'true',
+                style: { width: barW + '%', background: lane.color },
+              })
+              : null;
             return h('button', {
               key: 'card-' + lane.index,
               className: 'gt-lane',
@@ -3558,7 +3957,9 @@
               h('span', { className: 'gt-lane-name' }, lane.label),
               h('span', { className: 'gt-lane-state' },
                 h('span', { className: 'gt-lane-dot' + (lane.active ? '' : ' idle') }),
-                tt(lane.active ? 'laneRunning' : 'laneDone'))
+                tt(lane.active ? 'laneRunning' : 'laneDone')),
+              // 耗时条：宽度 = 本泳道事件跨度 / 全会话跨度；没跨度（空/单行泳道）就不画
+              laneBar
             );
           });
 
@@ -3585,7 +3986,9 @@
                 onChange: function (ev) { setQuery(ev.target.value); setFollow(false); },
                 onKeyDown: function (ev) {
                   // 输入框里的 Esc 只清搜索，不冒泡去动树
-                  if (ev.key === 'Escape') { ev.preventDefault(); setQuery(''); }
+                  if (ev.key === 'Escape') { ev.preventDefault(); setQuery(''); return; }
+                  // Enter = 下一个命中，Shift+Enter = 上一个（同样滚动 + 选中 + 闪一下）
+                  if (ev.key === 'Enter') { ev.preventDefault(); gotoHit(ev.shiftKey ? -1 : 1); }
                 },
               }),
               query
@@ -3660,7 +4063,12 @@
                       className: 'gt-app-menu-item', type: 'button', role: 'menuitem',
                       'data-gt': 'export-svg',
                       onClick: onExportSvg,
-                    }, tt('exportSvg')))
+                    }, tt('exportSvg')),
+                    h('button', {
+                      className: 'gt-app-menu-item', type: 'button', role: 'menuitem',
+                      'data-gt': 'export-json',
+                      onClick: onExportJson,
+                    }, tt('exportJson')))
                   : null)
             ),
             // 上方工具条：点一下 → 启动 + 树上记一个节点 + 一条光线飞过去。
@@ -3678,8 +4086,13 @@
                   onClick: function (ev) { onLaunch(app, ev, idx); },
                 },
                   h('span', { className: 'gt-app-ico', style: { background: app.color || '#3B82F6' } },
-                    app.hasIcon
-                      ? h('img', { src: '/git-tree/icon/' + encodeURIComponent(app.id), alt: '' })
+                    // 图标文件可能缺失/损坏：onError 记进 iconBroken，下一帧回落成 glyph 文字
+                    app.hasIcon && !iconIsBroken(app.id)
+                      ? h('img', {
+                        src: '/git-tree/icon/' + encodeURIComponent(app.id),
+                        alt: '',
+                        onError: function () { markIconBroken(app.id); },
+                      })
                       : (app.glyph || String(app.label || '').slice(0, 2))),
                   h('span', { className: 'gt-app-name' }, app.label),
                   app.projectCount > 0
@@ -3822,6 +4235,38 @@
                   }, olderLoading ? tt('btnLoading') : (olderDead ? tt('btnNoMore') : tt('btnLoadEarlier')))
                   : null)
               : null,
+            /* 错误导航条：放在底部图例**上方**一行。
+             * 为什么选这里而不是顶栏：顶栏已经挤了 8 个按钮 + 搜索框（窄面板时搜索框只剩 48px），
+             * 再加两个按钮会把它压没；底部图例上方是一条空带（提示条本来就在这里），
+             * 视线在「树为什么这么短」的疑问区附近，顺手就能点「下一个错误」。
+             * 计数器按当前可见行算，和跳转同源（搜索过滤后 n 也跟着变）。 */
+            h('div', {
+              className: 'gt-nav',
+              'data-gt': 'nav-error',
+              role: 'group',
+              'aria-label': tt('navErrorLabel'),
+            },
+              h('button', {
+                className: 'gt-btn gt-nav-btn', type: 'button',
+                'data-gt': 'nav-error-prev',
+                'aria-label': tt('navErrorPrev'), title: tt('navErrorPrev'),
+                disabled: errorNav.length === 0,
+                onClick: function () { gotoNav('error', -1); },
+              }, '‹'),
+              h('span', {
+                className: 'gt-nav-count',
+                'data-on': errorNav.length ? '1' : '0',
+                'aria-live': 'polite',
+              }, errorNav.length
+                ? tt('navErrorCount', { k: errorPos >= 0 ? errorPos + 1 : 1, n: errorNav.length })
+                : tt('navErrorNone')),
+              h('button', {
+                className: 'gt-btn gt-nav-btn', type: 'button',
+                'data-gt': 'nav-error-next',
+                'aria-label': tt('navErrorNext'), title: tt('navErrorNext'),
+                disabled: errorNav.length === 0,
+                onClick: function () { gotoNav('error', 1); },
+              }, '›')),
             h('footer', { className: 'gt-legend' },
               h('span', null, tt('legendLine1')),
               h('span', null, tt('legendLine2')),
@@ -4179,6 +4624,11 @@
       formatSpan: formatSpan,
       buildMarkdownExport: buildMarkdownExport,
       buildSvgExport: buildSvgExport,
+      buildJsonExport: buildJsonExport,
+      navRows: navRows,
+      nextNavIndex: nextNavIndex,
+      hitParts: hitParts,
+      HIT_LIMIT: HIT_LIMIT,
       MAX_SVG_ROWS: MAX_SVG_ROWS,
       clockHms: clockHms,
       readPrefs: readPrefs,
