@@ -17,6 +17,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { Writable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -122,10 +123,18 @@ ok('注册了 4 条路由', routes.length === 4, routes.map(r => r.kind + ' ' + 
 
 const byPath = Object.fromEntries(routes.map(r => [r.path, r]))
 
+/** 按 URL 找路由：先精确匹配，再按 prefix 路由做「路径等于前缀或以 前缀/ 开头」匹配，
+ *  与 index.js 注册时用的 kind 语义一致（图标路由就是 prefix）。 */
+function findRoute(url) {
+  if (byPath[url]) return byPath[url]
+  return routes.find(r => r.kind === 'prefix'
+    && (url === r.path || url.startsWith(r.path + '/')))
+}
+
 /** 造一个最小 req/res，跑一个 handler，返回 {status, headers, body}。
  *  req 必须是**异步可迭代**的：index.js 的 readBody 用 `for await (const chunk of req)`。 */
 async function call(path, { method = 'GET', body = null, json = true } = {}) {
-  const handler = byPath[path]
+  const handler = findRoute(path)
   if (!handler) throw new Error('没有这条路由：' + path)
   const payload = body === null ? [] : [Buffer.from(JSON.stringify(body))]
   const req = {
@@ -138,13 +147,22 @@ async function call(path, { method = 'GET', body = null, json = true } = {}) {
     resume() {},
   }
   const chunks = []
-  const res = {
-    statusCode: 0,
-    headers: {},
-    setHeader(k, v) { this.headers[k.toLowerCase()] = v },
-    end(buf) { if (buf) chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf))) },
-  }
+  // 必须是真正的 Writable：图标路由是 createReadStream(file).pipe(res)，
+  // 一个只有 end() 的普通对象会让 pipe 抛 "dest.on is not a function"。
+  const res = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      cb()
+    },
+  })
+  res.statusCode = 0
+  res.headers = {}
+  res.setHeader = function (k, v) { this.headers[String(k).toLowerCase()] = v }
+  const finished = new Promise((resolve) => res.on('finish', resolve))
   await handler.handler(req, res)
+  // JSON 路由自己调 end()；文件路由靠 pipe 结束流。两种都要等写完。
+  if (!res.writableEnded) res.end()
+  await finished
   const text = Buffer.concat(chunks).toString('utf8')
   let parsed = null
   try { parsed = JSON.parse(text) } catch { parsed = text }
@@ -213,6 +231,45 @@ ok('health 带 source/count 且 count 等于 apps 条数',
   'source=' + health.body.source + ' count=' + health.body.count + ' apps=' + apps.length)
 ok('health 带 version（读自 package.json）',
   typeof health.body.version === 'string' && health.body.version.length > 0, 'version=' + health.body.version)
+
+// ── 图标路由：路径穿越必须真的被挡住（含「同级同前缀目录」这个坑） ──
+// 只在 icons/ 外造一个 icons-evil/，验证字符串前缀比较不会把它放进来。
+const ICONS_DIR = join(ROOT, 'icons')
+const EVIL_DIR = join(ROOT, 'icons-evil')
+const GOOD_ICON = join(ICONS_DIR, '.gitkeep')
+mkdirSync(ICONS_DIR, { recursive: true })
+mkdirSync(EVIL_DIR, { recursive: true })
+writeFileSync(join(EVIL_DIR, 'leak.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>')
+try {
+  // 把 fixture 扩出一条指向 icons-evil 的条目（模拟被篡改/抄来的 apps.json）
+  const tampered = JSON.parse(readFileSync(CONFIG, 'utf8'))
+  tampered.apps.push({
+    id: 'evil-icon', label: 'Evil', kind: 'url', target: 'https://example.com/',
+    color: '#000000', glyph: 'EV', icon: '../icons-evil/leak.svg',
+  })
+  writeFileSync(CONFIG, JSON.stringify(tampered, null, 2) + '\n', 'utf8')
+
+  const evil = await call('/git-tree/icon/evil-icon')
+  ok('图标 icon: ../icons-evil/leak.svg → 404（同级同前缀目录也不许读）',
+    evil.status === 404, 'status=' + evil.status)
+
+  // 正常图标仍然 200（.gitkeep 存在且是文件）
+  const okIcon = JSON.parse(readFileSync(CONFIG, 'utf8'))
+  okIcon.apps.push({
+    id: 'good-icon', label: 'Good', kind: 'url', target: 'https://example.com/',
+    color: '#000000', glyph: 'GD', icon: '.gitkeep',
+  })
+  writeFileSync(CONFIG, JSON.stringify(okIcon, null, 2) + '\n', 'utf8')
+  const good = await call('/git-tree/icon/good-icon')
+  ok('图标 icon: .gitkeep（icons/ 内真实文件）→ 200', good.status === 200, 'status=' + good.status)
+
+  const nope = await call('/git-tree/icon/no-such-app')
+  ok('图标：未知条目 → 404', nope.status === 404, 'status=' + nope.status)
+} finally {
+  // 还原被改写的 fixture（后续断言依赖它还是 8 条）
+  writeFileSync(CONFIG, JSON.stringify(FIXTURE, null, 2) + '\n', 'utf8')
+  rmSync(EVIL_DIR, { recursive: true, force: true })
+}
 
 // 4) 示例文件自身做 PII 扫描：这是要进公开仓库的文件
 const exampleText = readFileSync(EXAMPLE, 'utf8')

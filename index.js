@@ -12,7 +12,7 @@
 
 import { spawn } from 'node:child_process'
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** Cordis 插件名。 */
@@ -27,6 +27,9 @@ const CONFIG_PATH = join(HERE, 'apps.json')
 const EXAMPLE_PATH = join(HERE, 'apps.example.json')
 const PACKAGE_PATH = join(HERE, 'package.json')
 const ICON_DIR = join(HERE, 'icons')
+// 带尾分隔符的根：字符串前缀比较会把同级的 icons-evil/ 也放进来，
+// 必须比到分隔符才算「在目录内」（见 test/apps-host.mjs 的穿越用例）。
+const ICON_ROOT = resolve(ICON_DIR) + sep
 const ROUTE = '/git-tree'
 const MAX_BODY = 16 * 1024
 
@@ -361,8 +364,9 @@ export function apply(ctx) {
       const app = readApps().find(entry => entry.id === id)
       if (!app || !app.icon) return sendJson(res, 404, { code: 'not-found' })
       const file = resolve(ICON_DIR, app.icon)
-      // 图标只能来自 icons/ 目录，防止 ../ 读到别处
-      if (!file.startsWith(resolve(ICON_DIR)) || !existsSync(file)) return sendJson(res, 404, { code: 'not-found' })
+      // 图标只能来自 icons/ 目录。比到「目录 + 分隔符」而不是裸目录名：
+      // 裸前缀会把同级的 icons-evil/ 判成合法路径，等于开了个绕过口子。
+      if (!file.startsWith(ICON_ROOT) || !existsSync(file)) return sendJson(res, 404, { code: 'not-found' })
       res.statusCode = 200
       res.setHeader('content-type', file.endsWith('.svg') ? 'image/svg+xml' : 'image/png')
       res.setHeader('cache-control', 'public, max-age=300')
