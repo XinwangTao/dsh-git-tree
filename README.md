@@ -1,7 +1,7 @@
 # GitTree · DSH 右侧栏的多泳道事件树
 
 [![CI](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml/badge.svg)](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml)
-![version](https://img.shields.io/badge/version-1.1.0-3B82F6)
+![version](https://img.shields.io/badge/version-1.1.1-3B82F6)
 ![license](https://img.shields.io/badge/license-MIT-10B981)
 ![node](https://img.shields.io/badge/node-%E2%89%A520-339933)
 ![platform](https://img.shields.io/badge/platform-DSH%20desktop-8B5CF6)
@@ -118,7 +118,7 @@ node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 
 
 1. 打开任意会话，右侧栏顶部应有 **GitTree** 标签，且第一次会自动打开；
 2. 没有标签：先看 `~/.dsh/logs/` 里最近的启动日志，再在页面开发者工具 Console 里找 `[git-tree]` 前缀的行（`apply` / `tab type registered` / `autoopen installed` 是正常顺序）；
-3. 标签在、但工具条空白或树是空的：`[git-tree]` 日志 + 面板顶部提示会说明是「没配 `apps.json`（回退示例配置）」还是「这个会话还没有事件」。
+3. 标签在、但工具条空白或树是空的：看 `[git-tree]` 日志定位加载链路；工具条空白时，下方提示条会明说是不是「回退示例配置」或「配置解析失败」，都不是就直接打开 `/git-tree/health` 看 `source` / `error`；树空时画布给「还没有事件」的空态说明。
 
 **English (quick start, short).** Install with the GUI plugin manager if your DSH version has one, otherwise edit `~/.dsh/profiles/<profile>/package.json` to add `"@local/dsh-git-tree": "link:/abs/path/to/dsh-git-tree"` to `dependencies` and `"@local/dsh-git-tree"` to `dsh.profile.bundles`, then create a junction (Windows) or symlink (macOS/Linux) at `<profile>/node_modules/@local/dsh-git-tree` pointing at the repo, and restart DSH. `node scripts/install.mjs --profile desktop` does all of that for you, with `--dry-run` and `--uninstall` included. After restart, a GitTree tab appears in the right sidebar and opens once per session; `[git-tree]`-prefixed lines in the DevTools console are the fastest way to diagnose a missing tab.
 
@@ -137,6 +137,10 @@ node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 
 5. **事件画布**：SVG 画泳道竖线与分叉/合流曲线，行是绝对定位的 DOM。悬停看 tooltip（图形名 / 泳道名+色条 / 时间 / 标题 / 详情 / 错误摘要），点行尝试在对话里滚到对应位置。
 6. **底部**：事件数 · 泳道数 · 时间跨度 · 错误数 · 最常用工具 Top5，加图形图例；只加载了尾部一页时，还有「加载更早的子代理」按钮往回翻。
 
+**工具条配置提示条**：没有 `apps.json`（回退示例配置）或配置解析失败时，工具条下方会出现一条提示条（`role="status"`，右侧「知道了」关闭）：info 说明当前用的是插件自带的示例配置、怎么改成自己的；解析失败时变成 warn 并带上错误原文。它只解释「工具条为什么是这样」，不会替你创建或修改配置文件。
+
+![回退到示例配置时，工具条下方出现提示条](docs/shots/apps-notice.png)
+
 ![演示模式（静态样例，含并行派发）](docs/shots/demo.png)
 
 ![搜索事件](docs/shots/search.png)
@@ -149,7 +153,7 @@ node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 
 
 **中英双语**：界面默认跟随浏览器语言（`navigator.language` 以 `zh` 开头用中文，否则英文），顶栏 `EN` / `中` 按钮可即时切换并记住；所有文案集中在 `client.js` 顶部的 `STRINGS` 表，测试保证两套键集完全相等——**连树行标题也是双语的**（`Subagent reviewer` / `Task …` / `Merge …` / `reviewed 4 items`）。
 
-**English.** The panel stacks a top bar (counter, search, language switch, Focus/Overview/Demo/Follow, export), the launcher bar, lane cards, and the event canvas. Click a lane card to focus that lane; click again to clear. Hover a row for a tooltip, click it to try to scroll the conversation to that event. The footer shows event/lane counts, time span, error count and the top-5 tools. Long sessions keep only a tail window, and a "load earlier subagents" button pages history backwards. Export produces either a Markdown digest (copy or download) or a standalone SVG blueprint.
+**English.** The panel stacks a top bar (counter, search, language switch, Focus/Overview/Demo/Follow, export), the launcher bar, lane cards, and the event canvas. Click a lane card to focus that lane; click again to clear. Hover a row for a tooltip, click it to try to scroll the conversation to that event. The footer shows event/lane counts, time span, error count and the top-5 tools. Long sessions keep only a tail window, and a "load earlier subagents" button pages history backwards. Export produces either a Markdown digest (copy or download) or a standalone SVG blueprint. When the launcher bar falls back to the bundled example config, or the config fails to parse, an inline notice bar under the launcher says so (info for the example config, warn carrying the parse error) and can be dismissed.
 
 ## 图形词典 / Glyph dictionary
 
@@ -202,9 +206,10 @@ node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 
 }
 ```
 
-- 仓库自带脱敏的 `apps.example.json`：**没有 `apps.json` 时 Host 自动回退到它**，面板会提示「正在使用示例配置」。复制一份改名成 `apps.json` 再改就行。
+- 仓库自带脱敏的 `apps.example.json`：**没有 `apps.json` 时 Host 自动回退到它**，工具条下方会出现一条 info 提示条说明「正在使用示例配置」（见「界面」一节的截图）；`apps.json` 写坏时同一位置换成 warn 并带解析错误。复制一份改名成 `apps.json` 再改就行，想直接抄配置看 `examples/` 的三份预设。
 - `apps.json` 被 `.gitignore` 排除：里面是每个人自己的本机路径，不进公开仓库。
 - **改完刷新页面即生效**（Host 按文件 mtime 自动重读）；只有改 `index.js` 才需要重启 DSH。
+- **条目可以自带图标**：把 `.svg` / `.png` 放进插件目录的 `icons/`，条目里写 `"icon": "foo.svg"`；没配就退回 `glyph` 文字。尺寸、格式与目录穿越限制见 [`icons/README.md`](icons/README.md)。
 - 字段、五种 `kind` 的启动规则、`projects[]` 项目菜单、`{cwd}` 占位符、图标与常见问题，全在 [`docs/APPS.md`](docs/APPS.md)。
 
 ## 隐私与安全 / Privacy & security
@@ -222,13 +227,15 @@ node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 
 
 ## 已知限制 / Known limits
 
-> English: Honest list — tail window of 1200 rows, static SVG export, two languages, unverified Host fallback in a live install, and an `inject`-gated registration risk on future DSH versions.
+> English: Honest list — tail window of 1200 rows, static SVG export, two languages, no end-to-end regression for the `apps.json` fallback branch, restart-required Host edits, no per-package URL for plugin files, and an `inject`-gated registration risk on future DSH versions.
 
 - **单会话最多 1200 行**：超出只保留尾部窗口，页首提示「已折叠更早的 N 个事件」；窗口边界不会把一次派发（fork → 任务 → 结果 → merge）切成两半。
 - **早先的子 Agent 需要手动往回翻**：长会话只加载尾部一页时，更早的子 Agent 不在窗口里，页脚的「加载更早的子代理」按钮才把它们带回来。
 - **SVG 导出是静态快照**：不含流动光线、悬停 tooltip 与滚动跟随，只是这张树的定格图。
 - **界面语言只有中英**：`STRINGS` 表目前 zh/en 两套，键集由测试保证相等；加第三种语言要同时改实现与测试。
-- **Host 回退路径只在单测里覆盖**：`apps.json` 缺失 → 回退 `apps.example.json` 的行为由 `test/apps-host.mjs` 用假 ctx 验证；真实安装态要改变这个分支只能删/建文件并重启 DSH，所以没有端到端回归。
+- **Host 回退分支只在单测里覆盖**：四条路由在真实安装态已有探测（见「验证」一节的 `npm run verify:live`），但「`apps.json` 缺失 → 回退 `apps.example.json`」这条分支仍只在 `test/apps-host.mjs` 里用假 ctx 验证——真机上要制造它只能删/建文件再重启 DSH，没有端到端回归。
+- **改 Host 半边必须重启 DSH**：`index.js` 在 DSH 主进程启动时被 import，改完刷新页面不会生效；浏览器半边 `client.js` 刷新页面即可。
+- **插件文件没有「按包名单独取」的 URL**：客户端插件被拼进一条聚合请求（`/plugins/??...`）发给页面，所以 `GET /plugins/??@local/dsh-git-tree/client.js` 这种单取写法会 404，属正常现象；要确认装没装成，看聚合响应里有没有该包，或直接看右侧栏有没有 GitTree 标签。
 - **`inject` 是服务门控，降级兜不到「服务不存在」**：`client.js` 的 `inject` 里有 `sidebarRightTabs` 等五个服务。若某个 DSH 版本缺 `sidebarRightTabs`，Cordis 根本不会执行 `apply`，于是 `shell.overlay` 降级抽屉也永远跑不到——它只覆盖「register 抛错」，不覆盖「服务缺失」。当前版本五个服务都在，属未来升级风险。
 - **演示模式是静态样例数据**：`演示` 按钮展示的是内置样例（含一次并行派发），不读真实会话。
 - **子会话轨迹可能读不到**：子 Agent 已删除、或轨迹还没落盘时，子泳道只显示「任务 / 结果 / 合并」，不会补它自己的工具行。
@@ -237,12 +244,14 @@ node scripts/install.mjs --profile desktop --uninstall # 摘掉依赖、bundles 
 
 ## 开发 / Development
 
-> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` plus both test suites, `npm run pii` runs the PII scan.
+> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` plus both test suites, `npm run pii` runs the PII scan, and `npm run verify:live` probes the Host routes on a running DSH. The `examples/` directory ships three ready-to-copy `apps.json` presets (desktop apps, web links, mixed).
 
 - **零构建**：`client.js` 是被 DSH 原样拼接进浏览器的经典脚本，改完**刷新页面**即可；`index.js` 是 Host 模块，改完要**重启 DSH**。
 - **跑测试**（Node ≥ 20）：`npm test` = `node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs`；也可以分开跑 `npm run test:logic` / `npm run test:host`。
 - **PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
+- **活体验证**：`npm run verify:live`（= `node scripts/verify-live.mjs`）对运行中的 DSH 打一遍 Host 路由，需要 `--url` 指到端口、401 时再补 Cookie；完整用法见下方「验证」一节。
 - **安装器**：`node scripts/install.mjs --profile desktop --dry-run` 先看计划，去掉 `--dry-run` 真装。
+- **工具条配置预设**：`examples/` 有三份可直接抄的 `apps.json`——`desktop-apps.json`（4 条桌面软件）、`web-links.json`（3 条纯链接）、`mixed.json`（1 条程序 + 带 2 个项目的 `projects[]` 菜单）；字段速查、`{cwd}` 与 `shell` 的安全提醒见 `examples/README.md`。复制成插件目录的 `apps.json` 后刷新页面即生效。
 - **目录结构**：
 
 ```text
@@ -254,23 +263,36 @@ dsh-git-tree/
 ├─ apps.example.json     脱敏的工具条示例（缺 apps.json 时回退到它）
 ├─ apps.json             本机个人配置（.gitignore 排除，不随仓库分发）
 ├─ icon.svg              插件图标
+├─ icons/                条目自定义图标（.gitkeep + README：尺寸/格式/穿越限制）
+├─ examples/             工具条配置示例：三份可照抄的 apps.json + 说明
 ├─ locale/{zh,en}.json   插件指南页元数据文案
 ├─ docs/
 │  ├─ ARCHITECTURE.md    两个半边、加载链路、折叠算法、关键不变量
 │  ├─ SECURITY.md        威胁模型与残余风险
 │  ├─ APPS.md            工具条配置完整参考
-│  ├─ DETAIL.md / DETAIL.zh.md   指南页详情（各一张图）
-│  ├─ preview.svg        指南页预览图
-│  └─ shots/             README 截图（hero / panel-real / demo / search / export）
+│  ├─ DETAIL.md / DETAIL.zh.md   插件指南详情页（界面导览/图形词典/排障）
+│  ├─ preview.svg        指南页旧占位图（已被 shots/ 截图取代）
+│  └─ shots/             截图 7 张：hero / panel-real / demo / search / export / lang-en / apps-notice
 ├─ scripts/
 │  ├─ install.mjs        link 安装 / 卸载（--dry-run / --force / --uninstall）
-│  └─ pii-scan.mjs       发布前 PII 扫描
+│  ├─ pii-scan.mjs       发布前 PII 扫描
+│  └─ verify-live.mjs    对运行中的 DSH 验 Host 路由（--url / --cookie / --json）
 └─ test/
    ├─ logic.mjs          纯函数测试（node:vm 里跑 client.js）
    └─ apps-host.mjs      Host 路由测试（假 ctx，不用重启 DSH）
 ```
 
 架构细节（两个半边怎么切、数据怎么流、折叠/分类/并行收口算法、为什么单 SVG + 绝对定位）见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+
+## 验证 / Verification
+
+> English: Three layers, fastest first — `npm test` (syntax plus both suites), `npm run pii` (pre-publish scan), and `npm run verify:live`, which probes the Host routes on a running DSH.
+
+由快到慢三层，前两层进 CI，第三层要一台真的开着 DSH 的机器：
+
+1. **语法 + 单测**：`npm test` = `node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs`。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把四条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
+2. **发布前 PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
+3. **对运行中的 DSH 验真实路由**：`npm run verify:live`（= `node scripts/verify-live.mjs`），用 `--url http://127.0.0.1:<端口>` 指向正在运行的实例，验三组判据——`/git-tree/health` 返回 200 且 `{ok, source, count, error, version}` 形状对；`/git-tree/apps` 返回 200、条数与 health 的 `count` 一致、响应里没有 `target` / `args` / `cwd` 与盘符路径、用户目录；对 `health` / `apps` 发 POST 要 405 且 `allow` 含 GET。DSH 的 Web 载体要签名 cookie，裸打是 401，脚本会按提示让你从 DevTools 复制一条 `dsh-auth-*`，用 `--cookie` 或环境变量 `GITTREE_COOKIE` 传进去（脚本不自造签名）；拿不到 cookie 时 exit 2 = 「测不了」，与「检查失败」的 exit 1 分开。`node scripts/verify-live.mjs --help` 有完整用法。
 
 ## 贡献 / Contributing
 

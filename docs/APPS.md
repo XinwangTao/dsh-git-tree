@@ -1,16 +1,28 @@
 # 工具条配置参考（apps.json）/ Launcher configuration
 
-> 这份文档是 GitTree 顶部工具条的**完整字段参考**，内容按 `index.js` 的真实解析逻辑反向核对得出（不是凭印象）。想跑通一条条目，照抄下方「三个完整示例」里的占位符，把路径换成你自己的即可。
+> 这份文档是 GitTree 顶部工具条的**完整字段参考**，内容按 `index.js` 的真实解析逻辑逐条核对得出（路由、字段、错误码都不是凭印象）。想跑通一条条目，照抄下方「三个完整示例」里的占位符，把路径换成你自己的即可。
 
 ## 文件在哪、什么时候生效
 
 | | |
 | --- | --- |
 | 位置 | **插件目录**，和 `index.js` 同级：`<插件目录>/apps.json` |
-| 缺省回退 | 没有 `apps.json` 时读同目录的 `apps.example.json`（脱敏示例），`/git-tree/apps` 响应带 `source: "example"`，面板提示「正在使用示例配置」 |
-| 都没有 | `source: "none"`，工具条为空，面板不报错 |
+| 缺省回退 | 没有 `apps.json` 时读同目录的 `apps.example.json`（脱敏示例），`/git-tree/apps` 与 `/git-tree/health` 的 `source` 为 `"example"` |
+| 都没有 | `source: "none"`：Host 返回空 `apps` 数组、不报错；**面板不会变空**，会退回内置兜底清单（GitHub / SOLIDWORKS / 立创EDA Pro / forma 四条只有展示信息的图标） |
 | 什么时候重读 | Host 每次取配置都比对**文件路径 + mtime**，变了就重读。**改完保存，刷新页面即生效** |
 | 什么时候要重启 DSH | 只改 `apps.json` / `client.js` → 刷新页面；改 `index.js`（Host 后半边）→ 重启 DSH |
+
+> 面板只在**页面加载时取一次** `/git-tree/apps`，之后不再请求：改完 `apps.json` 要**刷新页面**才看到新条目（Host 每次取配置都按 mtime 重读，但面板没有第二次请求）。
+>
+> 面板**会**在工具条下方显示一条配置来源提示条（`data-gt="apps-notice"`、`role="status"`），内容由 `/git-tree/apps` 的 `source` / `error` 决定：
+>
+> - `error` 非空 → **warn**（黄）：`工具条配置解析失败：<error>`（`error` 压成一行、最多 160 字符）；此时即使 `source` 是 `example` 也只显示这一条（**warn 优先**）；
+> - `source` 为 `example` → **info**（灰）：说明当前用的是插件自带示例配置，把 `apps.example.json` 复制成 `apps.json` 后再改成自己的；
+> - `source` 为 `user` / `none` 且没有 `error` → 不提示（`none` 时工具条退回内置兜底图标，见上表）。
+>
+> 提示条右侧的「知道了」按钮只隐藏**本次渲染**：状态存在组件内存里、不写 `localStorage`，**刷新页面后会重新出现**。真机效果（工具条下方的 info 提示 + 三条示例条目）：
+>
+> ![没配 apps.json 时，工具条下方出现示例配置提示条](shots/apps-notice.png)
 
 > `apps.json` 被 `.gitignore` 排除：里面是每个人自己的本机路径，**不进公开仓库**，也**不随插件分发**。仓库只带脱敏的 `apps.example.json`。发布前 PII 扫描（`npm run pii`）会检查它没有被 git 跟踪。
 
@@ -27,41 +39,45 @@
 ```
 
 - `$comment` 只是一个普通字段，解析时忽略。
-- `apps` 里任何一条写坏（缺 `id` / 缺 `target` / `id` 重复 / 不是对象）会被**跳过**，不影响其它条目；但整个文件 JSON 坏掉时工具条会整体为空，并在 `/git-tree/apps` 的 `error` 与 `/git-tree/health` 里给出解析错误。
+- `apps` 里任何一条写坏（缺 `id` / 缺 `target` / `id` 重复 / 不是对象）会被**跳过**，不影响其它条目；整个文件 JSON 坏掉（或顶层既不是数组也不是 `{ "apps": [...] }`）时 Host 返回空 `apps`，并在 `/git-tree/apps` 与 `/git-tree/health` 的 `error` 里给出解析错误（HTTP 仍是 200，不会 500）；面板此时退回内置兜底清单。
 
 ## 条目字段（`apps[]`）
 
 | 字段 | 必填 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `id` | ✅ | string | — | 唯一标识。浏览器只送这个 id，**命令永远不经过浏览器** |
-| `target` | ✅ | string | — | 启动目标，含义由 `kind` 决定（见下表）；支持 `{cwd}` 占位符 |
+| `id` | ✅ | string | — | 唯一标识（`trim` 后不能为空）。浏览器只送这个 id，**命令永远不经过浏览器**；`id` 重复时只保留第一条 |
+| `target` | ✅ | string | — | 启动目标（`trim` 后不能为空），含义由 `kind` 决定（见下表）；支持 `{cwd}` 占位符 |
 | `label` | | string | `id` | 图标下方与 tooltip 显示的名字 |
 | `kind` | | string | `"exe"` | `url` / `exe` / `dir` / `file` / `shell`；写错或未知值一律按 `"exe"` 处理 |
-| `args` | | string[] | `[]` | 仅 `exe` 生效：逐个参数的字符串数组（**不拼 shell**）；非字符串项被丢弃；支持 `{cwd}` |
-| `cwd` | | string | `""` | 启动时的子进程工作目录；空则用调用方给的当前工作区，再空则用继承目录。**用它来固定「在哪个目录打开」** |
+| `args` | | string[] | `[]` | **只有 `exe` 分支会用到**：逐个参数的字符串数组（**不拼 shell**）；非字符串项被丢弃；支持 `{cwd}` |
+| `cwd` | | string | `""` | 子进程工作目录，**只有 `exe` / `shell` 会用到**（`dir` / `file` 走系统打开器，没有 cwd 概念）；这个字段本身**不**展开 `{cwd}`；空则用调用方给的工作区，再空则继承父进程 |
 | `color` | | string | `"#3B82F6"` | 图标底色（`#RRGGBB`） |
 | `glyph` | | string | `""` | 图标里的文字/符号（`GH` / `SW` / `>_` / emoji 都行）；没有 `icon` 时显示 |
-| `icon` | | string | `""` | `icons/` 目录下的文件名（`.svg` / `.png`）；优先于 `glyph` |
-| `note` | | string | `""` | 说明，悬停 tooltip 显示 |
+| `icon` | | string | `""` | `icons/` 目录内的**文件名**（不要写路径）；`.svg` 按 `image/svg+xml` 发，其余扩展名一律按 `image/png` 发；配了就只显示图标、不回退 `glyph` |
+| `note` | | string | `""` | 说明，悬停 tooltip 显示；也是 `/git-tree/apps` 会发给浏览器的字段之一 |
 | `projects` | | object[] | `[]` | 项目级条目：一条软件挂多个工程/模型，见下节 |
 
 ## 五种 `kind` 的启动规则
 
+下面是**不带项目**的普通点击（带 `projectId` 的调用另有一套规则，见下节）：
+
 | kind | `target` 是 | 怎么启动 | 校验/失败 |
 | --- | --- | --- | --- |
-| `url` | `http(s)://…` 链接 | 交给系统默认浏览器（Windows `cmd /c start`，macOS `open`，Linux `xdg-open`） | 非 `http(s)` 一律 `bad-target` 400（`file:` / `javascript:` 被挡） |
-| `exe` | 可执行文件绝对路径，或 PATH 里的名字 | 直接 `spawn(target, args)`，**不经过 shell** | 绝对路径但文件不存在 → `missing-exe` 400；没有 `args` 时会把当前工作区作为第一个参数传给它（很多编辑器/终端吃这个） |
-| `dir` | 目录绝对路径 | 用资源管理器 / 访达 / 文件管理器打开 | 非绝对路径 → `bad-target` 400；路径不存在时退化为打开当前工作区 |
-| `file` | 文件绝对路径 | 用系统默认程序打开 | 非绝对路径 → `bad-target` 400；文件不存在则由系统默认程序报错 |
-| `shell` | **一整条命令行** | Windows `cmd /c <target>`，其它平台 `/bin/sh -c <target>` | 见下方「shell 的风险」 |
+| `url` | `http(s)://…` 链接 | 交给系统默认浏览器（Windows `cmd /c start`，macOS `open`，Linux `xdg-open`） | 非 `http(s)` 一律 `bad-target` 400（`file:` / `javascript:` 被挡）；浏览器有没有真的打开不校验 |
+| `exe` | 可执行文件绝对路径，或 PATH 里的名字 | 直接 `spawn(target, args)`，**不经过 shell** | 绝对路径但文件不存在 → `missing-exe` 400；PATH 名（非绝对路径）**不预检**，名字写错时 spawn 的错误被吞掉、接口仍回 `ok: true`；`args` 为空且调用方给了有效 `cwd` 时，会把 `cwd` 作为第一个参数传进去 |
+| `dir` | 目录绝对路径 | 交给系统打开器（Windows 上走 `explorer.exe`） | 非绝对路径 → `bad-target` 400；`target` 不存在时退化为打开 `cwd`；连 `cwd` 也没有 → `bad-target` 400（`没有可打开的路径`） |
+| `file` | 文件绝对路径 | 交给系统打开器（Windows 上走 `explorer.exe`） | 非绝对路径 → `bad-target` 400；**不检查文件是否存在**，不存在就交给系统，由系统打开器报错 |
+| `shell` | **一整条命令行** | Windows `cmd /c <target>`，其它平台 `/bin/sh -c <target>` | 不做转义、不校验路径；见下方「shell 的风险」 |
 
-> `dir` / `file` / `exe` 的路径里不要写用户输入；`{cwd}` 是唯一的占位符。
+> `dir` / `file` / `exe` 的路径里不要写用户输入；`{cwd}` 是唯一的占位符。另外 `dir` / `file` / `exe` 的 `target` 里若出现无法解码的字符（配置文件编码坏了），会直接回 `bad-config` 400。
 
 ### `{cwd}` 占位符
 
-- Host 用**当前会话所属工作区目录**替换 `{cwd}`；拿不到工作区时替换成空串。
-- 替换后必须仍是**绝对路径**才能通过 `dir` / `file` / `exe` 的校验（`exe` 绝对路径还要求文件存在）。
+- `{cwd}` 的值由**面板**在点击时提供：优先取当前会话绑定的工作目录，取不到再退到包含本会话的工作区目录；都没有就是空串。
+- Host 只接受**绝对且存在**的目录，否则按空串处理（不报错）。
+- 替换发生在 `target`、`args`（以及项目级 `args`）上；替换后必须仍是**绝对路径**才能通过 `dir` / `file` / `exe` 的校验（`exe` 绝对路径还要求文件存在）。
 - 典型用法：`"kind": "dir", "target": "{cwd}"` → 「在当前工作区打开资源管理器」。
+- `cwd` 字段本身**不**做 `{cwd}` 替换。
 
 ## 项目级条目（`projects[]`）
 
@@ -69,20 +85,20 @@
 
 | 字段 | 必填 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `id` | ✅ | string | — | 同一软件内唯一；浏览器只送这个 id，路径不进网络 |
-| `path` | ✅ | string | — | 文件的绝对路径；`kind` 为 `url` 时是 `http(s)` 链接 |
+| `id` | ✅ | string | — | 同一软件内唯一；浏览器只送这个 id，路径不进网络；重复 id 只保留第一条 |
+| `path` | ✅ | string | — | 非 `url` 项目必须是**绝对路径**（否则整条被静默丢弃、菜单里看不到）；`kind` 为 `url` 时是 `http(s)` 链接 |
 | `label` | | string | `id` | 菜单里显示的名字 |
 | `kind` | | string | `""` | 只能是 `url` / `exe` / `dir` / `file` / `shell` 之一；**只有 `"url"` 会真正改变打开方式** |
 | `args` | | string[] | `[]` | 仅外层 `kind` 为 `exe` 时：追加给程序的参数（项目路径**总是**第一个参数），支持 `{cwd}` |
-| `note` | | string | `""` | 说明 |
+| `note` | | string | `""` | 说明（当前版本不下发到浏览器，只是配置里的注释性字段） |
 
-启动规则（按代码真实分支）：
+启动规则（按代码真实分支；生效类型 `pkind = projects[].kind || 外层 kind`）：
 
-| 外层 `kind` | 选中项目后 |
-| --- | --- |
-| `exe` | `spawn(target, [项目路径, ...projects[].args, ...外层 args])` —— 直接打开那个模型/工程 |
-| `url` | 打开 `projects[].path`（必须 `http(s)`） |
-| `dir` / `file` / `shell` | 用系统默认程序打开 `projects[].path`（`shell` 外层带项目时**不会**执行命令行，按打开文件处理） |
+| 生效 `pkind` | 外层 `kind` | 选中项目后 |
+| --- | --- | --- |
+| `url` | 任意 | 浏览器打开 `projects[].path`；不是 `http(s)` → `bad-target` 400。这条**不检查**文件是否存在 |
+| 非 `url` | `exe` | 先查 `projects[].path` 是否存在（否则 `missing-project` 400），再 `spawn(target, [项目路径, ...projects[].args, ...外层 args])` —— 直接打开那个模型/工程 |
+| 非 `url` | `dir` / `file` / `shell` | 先查 `projects[].path` 是否存在（否则 `missing-project` 400），再交给系统打开器打开项目路径（`shell` 外层带项目时**不会**执行命令行，按打开文件处理） |
 
 > ⚠️ 常见误解：外层是 `exe` 时，子项写 `kind: "dir"` **不会**变成「打开资源管理器」——外层 `exe` 的分支只认「把项目路径作为参数传给 exe」。想让某个项目点开就是目录，请单独配一条外层 `kind: "dir"` 的条目。
 
@@ -146,12 +162,12 @@
 {
   "apps": [
     { "id": "workspace", "label": "工作区", "kind": "dir", "target": "{cwd}", "glyph": "⌂" },
-    { "id": "docs", "label": "文档", "kind": "file", "target": "C:/path/to/notes.md", "glyph": "MD" }
+    { "id": "docs", "label": "文档", "kind": "file", "target": "<DOCS_DIR>/notes.md", "glyph": "MD" }
   ]
 }
 ```
 
-> `C:/path/to/notes.md` 只是**写法示例**（正斜杠在 Windows 上也能用），换成你自己的文件。仓库文档里不出现任何真实盘符路径——这是 `npm run pii` 的硬要求。
+> `<DOCS_DIR>` 换成你自己文档目录的**绝对路径**（`dir` / `file` 只接受绝对路径，占位符原样传给 Host 会 400）。仓库里不出现任何真实盘符路径——这是 `npm run pii` 的硬要求。
 
 ### 3. shell（有风险，谨慎使用）
 
@@ -173,37 +189,73 @@
 }
 ```
 
-这条命令里的 `{cwd}` 会被替换成当前工作区目录；当前实现**只保证它是存在的绝对路径，不做 shell 转义**，所以 `shell` 条目不要拼接 `{cwd}` 以外的外部输入。更安全的等价写法是 `kind: "exe"` + `"target": "<你的终端程序绝对路径>"`，让插件把工作目录作为参数交给它。
+这条命令里的 `{cwd}` 会被替换成当前工作区目录；当前实现**只保证它非空时是存在的绝对路径，不做 shell 转义**，所以 `shell` 条目不要拼接 `{cwd}` 以外的外部输入。更安全的等价写法是 `kind: "exe"` + `"target": "<你的终端程序绝对路径>"`，让插件把工作目录作为参数交给它。
 
 ## 图标
 
-1. 把 `.svg` / `.png` 放进插件目录的 `icons/`（没有就自己建）；
-2. 条目里写文件名：`"icon": "foo.svg"`；
-3. `GET /git-tree/icon/<id>` 只从 `icons/` 读文件：`resolve(ICON_DIR, app.icon)` 之后必须仍以 `ICON_DIR` 开头，否则与「文件不存在」一样回 `404`。目录穿越（`"../../x"`）读不到任何东西。
-4. 有 `icon` 时优先显示图标，否则显示 `glyph` 文字（没有 `glyph` 就取 `label` 前两个字符）。
+1. 把 `.svg` / `.png` 放进插件目录的 `icons/`（仓库自带这个目录，格式说明见 `icons/README.md`；`package.json` 的 `files` 白名单含 `icons`，会随包分发）；
+2. 条目里只写**文件名**：`"icon": "foo.svg"`；
+3. `GET /git-tree/icon/<id>` 只从 `icons/` 读文件：`file = resolve(ICON_DIR, app.icon)` 解析之后，必须落在 `ICON_ROOT = resolve(ICON_DIR) + 目录分隔符` 之下，且文件存在，否则与「文件不存在」一样回 `404 { "code": "not-found" }`。
+   - 关键是**按目录分隔符比较**，不是裸字符串前缀：`"icon": "../icons-evil/leak.svg"` 这种「同级 + 同前缀」目录也读不到（早期版本用裸前缀会放行，已修复；`test/apps-host.mjs` 里有这条穿越用例）。
+   - `../x.svg`、`../../x`、盘符绝对路径都读不到。
+4. 响应头：`.svg` → `image/svg+xml`，其余扩展名一律 `image/png`（`.jpg` / `.webp` 的头是错的，别用）；`cache-control: public, max-age=300`（5 分钟，换同名文件后可能仍显示旧图，硬刷新或等 5 分钟）。
+5. 面板渲染：`hasIcon` 为真时显示 `<img src="/git-tree/icon/<id>">`，否则显示 `glyph`，`glyph` 为空就取 `label` 前两个字符；底色用 `color`（缺省 `#3B82F6`）。图标 404 时**不会**回退到 `glyph`，显示的是破图。
 
-## 诊断路由
+## 诊断路由与错误码
 
-| 路由 | 方法 | 返回 |
+四条路由（Host 半边全部在这里）：
+
+| 路由 | 注册方式 | 方法 | 请求 | 成功响应 |
+| --- | --- | --- | --- | --- |
+| `/git-tree/apps` | exact | GET | — | 200 `{ apps, source, error }` |
+| `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version }` |
+| `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
+| `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
+
+字段细节：
+
+- `/git-tree/apps` 的 `apps[]` **只有展示字段**：`id` / `label` / `color` / `glyph` / `hasIcon` / `kind` / `note` / `projects[]`（每项只有 `id` / `label` / `hasPath`，`hasPath` 恒为 `true`）/ `projectCount`。**不含** `target` / `args` / `cwd` / `icon` 文件名 / 项目 `path`。
+- `source` 是 `user` / `example` / `none`；`error` 是最近一次解析错误（正常为 `null`）。
+- `/git-tree/health` 的 `version` 读自 `package.json`，读不到时为 `null`；`count` 是本次快照的条目数。
+- `/git-tree/launch` 成功时 `launched` 形状：`{ app, path }` 或 `{ app, project, path }`（带项目时）。请求里的 `cwd` 必须是绝对且存在的目录，否则被忽略（不报错）。
+- 四条路由都先过 DSH 的 `connection.requestRejection` 信任栅栏：未认证/跨源请求在业务逻辑之前就被拒。
+
+错误码（`/launch` 失败体统一为 `{ ok: false, code, message }`；图标路由的 404 只有 `{ code: "not-found" }`）：
+
+| HTTP | `code` | 触发条件 |
 | --- | --- | --- |
-| `/git-tree/apps` | GET | `{ apps: [...], source, error }`：`apps` 是给浏览器看的展示字段（`id/label/color/glyph/hasIcon/kind/note/projects[].{id,label,hasPath}/projectCount`），**不含 `target`/`args`/`cwd`/项目路径** |
-| `/git-tree/health` | GET | `{ ok, source, count, error, version }`：`source` 是 `user` / `example` / `none`，`error` 是最近一次解析错误，`version` 是 `package.json` 的版本 |
-| `/git-tree/launch` | POST | 请求体 `{ id, projectId?, cwd? }` → 200 `{ ok: true, launched: {...} }`；400 `{ ok: false, code, message }`（配置/参数问题）；404 `{ code: "unknown-app" }`（id 不在配置里） |
-| `/git-tree/icon/<id>` | GET | 图标文件；不存在/越界 404 |
+| 400 | `unknown-project` | `projectId` 不在该条目的 `projects[]` 里 |
+| 400 | `missing-project` | 选中项目的 `path` 不存在（`url` 类项目不查存在性） |
+| 400 | `missing-exe` | `exe` 的 `target` 是绝对路径但文件不存在（普通分支与项目分支都会查） |
+| 400 | `bad-target` | `url` 不是 `http(s)`；`dir` / `file` 的 `target` 不是绝对路径；`dir` 既没有存在的 `target` 也没有 `cwd` |
+| 400 | `bad-config` | `target` 里出现无法解码的字符（配置文件编码损坏；`url` / `shell` 不查） |
+| 400 | `bad-json` | 请求体不是合法 JSON |
+| 400 | `bad-request` | 读请求体时出错 |
+| 404 | `unknown-app` | `/launch` 的 `id` 不在配置里 |
+| 404 | `not-found` | 图标：`id` 无条目 / 条目没配 `icon` / 解析后不在 `icons/` 内 / 文件不存在 |
+| 405 | —（无 JSON 体，响应带 `allow` 头） | 方法不对：`/apps`、`/health`、`/icon` 只收 GET，`/launch` 只收 POST |
+| 413 | `payload-too-large` | 请求体超过 16 KiB（16384 字节） |
+| 415 | `unsupported-media-type` | `content-type` 不是 `application/json`（忽略 `; charset=` 参数） |
 
-四条都走 DSH 的 `connection.requestRejection` 信任栅栏，未认证/跨源请求在业务逻辑前被拒。
+> 顺序上 `/launch` 先查方法、再查 `content-type`、再读体并限长、再解析 JSON，最后才查 `id`：所以请求头写错时先看到 415，而不是 404。
 
 ## 常见问题
 
-**工具条空白，一个图标都没有。**
-- 先看 `/git-tree/health`（浏览器开发者工具 Network 里直接打开即可）：`source` 是 `none` 说明 `apps.json` 与 `apps.example.json` 都不在插件目录；`error` 非空说明 JSON 写坏了（整个文件解析失败 → 空工具条）。
-- 是 `example` 说明你还没建自己的 `apps.json`，面板会提示「正在使用示例配置」。
+**工具条里没有我的软件（只剩示例条目或内置兜底图标）。**
+- 先看 `/git-tree/health`（浏览器开发者工具 Network 里直接打开即可）：`source` 是 `none` 说明 `apps.json` 与 `apps.example.json` 都不在插件目录；`error` 非空说明 JSON 写坏了（整个文件解析失败 → Host 回空 `apps`，面板退回内置清单）。
+- 是 `example` 说明你还没建自己的 `apps.json`，当前用的是脱敏示例（示例只有 3 条链接/工作区条目，不指向任何本机软件）。
 - `count` 为 0 但 `source` 是 `user`：检查每条是否有 `id` 与 `target`、`id` 是否重复（这些条目会被静默跳过）。
+- 面板会把原因直接写在工具条下方那条提示上（`source: "example"` → info，`error` 非空 → warn，`user` / `none` 且无错误时按正常处理不提示）；点「知道了」只隐藏本次，刷新会再出现。`apps` 为空或请求失败时仍用内置的 4 条兜底图标。
 
 **点了图标没反应 / 提示启动失败。**
-- 面板顶部会出现一行错误说明（Host 返回的 `code` / `message`）；
+- 工具条下方会出现一行错误说明（取 Host 返回的 `message`，没有就显示 `code`）；
 - 常见原因：`target` 路径不存在（`missing-exe` / `missing-project`）、路径不是绝对路径（`bad-target`）、`url` 不是 `http(s)`、`projectId` 不在该条目的 `projects[]` 里（`unknown-project`）；
-- 改完 `apps.json` 忘了刷新页面（Host 按 mtime 重读，但面板只在页面加载时取一次清单）。
+- 改完 `apps.json` 忘了刷新页面（Host 按 mtime 重读，但面板只在页面加载时取一次清单）；
+- 自己写脚本直接调 `/launch` 时：`content-type` 必须是 `application/json`（否则 415），请求体上限 16 KiB（超了 413）。
+
+**图标显示成破图。**
+- 面板按 `/git-tree/icon/<id>` 取图，404 时**不会**回退到 `glyph`：检查 `icon` 文件是否真在 `icons/` 目录内、文件名是否拼对（区分大小写的部署上尤其注意）。
+- 扩展名不是 `.svg` 的文件一律按 `image/png` 发，别放 `.jpg` / `.webp`；换掉同名文件后浏览器可能缓存 5 分钟（`max-age=300`）。
 
 **为什么 `apps.json` 要 gitignore？**
 因为它装的是每个人自己的本机路径与软件清单，提交上去就是泄露个人目录结构；而且「能启动什么」应当是本机决定的事，不该随仓库分发。仓库只带 `apps.example.json` 作为脱敏样例。

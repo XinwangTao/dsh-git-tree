@@ -54,19 +54,26 @@ GitTree 能给攻击者的最大能力是**在本机执行东西**。按危险�
 - 也就是说 `"icon": "../../secret.txt"` 之类的值读不到 `icons/` 之外的文件；`icon` 为空或条目不存在同样 404。
 - 图标响应固定 `image/svg+xml` 或 `image/png`，并带 300s 缓存头。
 
-### 3.4 请求体 16KB 上限
+### 3.4 `note` 是自由文本，会原样发给浏览器
+
+- `publicApp(app)` 里 `note: app.note` 被**原样**放进 `GET /git-tree/apps` 的响应，用于图标悬停提示。
+- 它不参与「执行什么」的决策（只上屏），但如果作者在 `note` 里写了内网地址、口令、完整安装路径，这些内容会出现在页面 DOM 里（同源可读）。
+- 约定：`note` 只写**说明性文字**（例如「官方适配：target 指向 SLDWORKS.exe」这种文件名级提示），不要写绝对路径、不要写凭据。
+- 实测（2026-12-09，运行中的 DSH）：`/git-tree/apps` 响应里 `target`/`args`/`cwd` 全无，盘符路径与用户目录 0 命中；仅两条 `note` 文本里出现 `SLDWORKS.exe` / `forma.exe` 这样的**文件名**。
+
+### 3.5 请求体 16KB 上限
 
 - `const MAX_BODY = 16 * 1024`；`readBody(req)` 边读边计数，超过就 `req.resume()` 丢弃并返回 `413 payload-too-large`。
 - 后台没有注册 multipart / 文件上传，也不解析任何二进制，只有 `application/json`（否则 `415`）。
 - `launch` 路由先检查 `content-type` 的 essence 必须是 `application/json`，再 `JSON.parse`（坏 JSON → `400 bad-json`）。
 
-### 3.5 `connection.requestRejection` 信任栅栏
+### 3.6 `connection.requestRejection` 信任栅栏
 
 - 四条路由的 handler 第一行都是 `if (fence(req, res)) return`。
 - `fence` 调 `ctx.get('connection').requestRejection(req)`：返回非 `undefined` 就按它给的状态码直接结束请求。
 - 这是 DSH 自己的浏览器信任校验（Host/Origin 与登录态），未认证/跨源请求在进入业务逻辑前就被拒；插件不自己发明认证。
 
-### 3.6 `kind: "shell"` 是显式选择加入的能力
+### 3.7 `kind: "shell"` 是显式选择加入的能力
 
 > **风险提示（标红）**：`shell` 条目把 `target` 当**一整条命令行**执行（`cmd /c <target>` 或 `/bin/sh -c <target>`）。它存在是为了兼容「写不出正确参数数组」的老软件，但它等价于把一条可执行命令放进配置文件。
 
@@ -74,7 +81,7 @@ GitTree 能给攻击者的最大能力是**在本机执行东西**。按危险�
 - 但它会执行 `apps.json` 里写的任何东西，包括 `{cwd}` 替换后会拼出的整条字符串。
 - 建议：能用 `exe` + `args` 表达的，不要用 `shell`；用 `shell` 时把命令写成不含用户输入的固定串。
 
-### 3.7 路径参数校验
+### 3.8 路径参数校验
 
 - `{cwd}` 替换：`target.replace(/\{cwd\}/g, cwd)`，而 `cwd` 只接受「绝对路径且磁盘上存在」的值（`isAbsolute(cwdInput) && existsSync(cwdInput)` → `resolve`），否则退化为空串。
 - `dir` / `file` / `exe`：`isAbsolute(target)` 否则 `bad-target`；`exe` 是绝对路径时还要求文件存在（`missing-exe`）。

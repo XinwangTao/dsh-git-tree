@@ -168,3 +168,20 @@ XREF_NAMES → xref           HANDOFF_NAMES → handoff
 | `index.js` `apply` | 四条路由 + 信任栅栏 + 请求体上限 |
 
 Host 侧的字段与安全细节见 [`SECURITY.md`](SECURITY.md)；配置字段逐项说明见 [`APPS.md`](APPS.md)。
+
+## 10. 验证策略 / Verification strategy
+
+两个半边的验证成本不对等，这决定了各用哪层手段：
+
+| 半边 | 代码怎么进运行态 | 能怎么验 |
+| --- | --- | --- |
+| 浏览器 `client.js` | 被 DSH 原样拼进页面（经典脚本，无构建） | **刷新页面即新代码**；纯函数另有 `test/logic.mjs` 在 `node:vm` 里直接跑，不依赖 DSH |
+| Host `index.js` | 主进程启动时 `import`（Cordis 插件） | 改完只能**重启 DSH** 才加载；单测用假 `ctx` 抓 handler 直接喂请求，真实安装态则要探测运行中的实例 |
+
+- **为什么 Host 只能靠单测 + 实例探测**：重启代价高（要等 DSH 主进程重跑），所以把「代码对不对」压在 `test/apps-host.mjs`——假 `ctx` 覆盖四条路由、`apps.json` 回退分支与安全边界，不需要 DSH。而「装进真 DSH 之后真的能用」只有对运行实例打真实 HTTP 才能证明。
+- **实例探测的判据**（`scripts/verify-live.mjs`，即 `npm run verify:live`）分三组：
+  1. **health**：`GET /git-tree/health` → 200，且 `{ ok: true, source: user|example|none, count: 非负整数, version: 非空字符串, error: null|string }`；
+  2. **apps**：`GET /git-tree/apps` → 200，条数与 health 的 `count` 一致，且响应里没有 `target` / `args` / `cwd`、没有盘符路径与用户目录——这是第 8 节第 7 条不变量的运行期版本；
+  3. **405**：对 `health` / `apps` 发 POST → 405 且 `allow` 含 GET（只读路由的方法栅栏）。
+- **认证不要自己造**：DSH 的 Web 载体要签名 cookie，裸打是 401。脚本不实现签名（那是 DSH 内部实现，随版本变化），401 时用 `--cookie` 或 `GITTREE_COOKIE` 传一条浏览器 DevTools 里复制的 `dsh-auth-*`；拿不到就 exit 2（「测不了」），与检查失败的 exit 1 分开。
+- **为什么浏览器半边不进这套探测**：它刷新即新代码，肉眼点一遍四个视图按钮 / 搜索 / 导出 / 语言切换就够；纯函数层由 `test/logic.mjs` 锁住。

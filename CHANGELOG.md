@@ -2,6 +2,60 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.1] - 2026-12-09
+
+1.1.0 的收尾与兑现：把「面板会提示正在使用示例配置」真的做出来，补上 `package.json` 声明了却一直不存在的 `icons/`，并给「Host 半边在运行中的 DSH 里真的工作」这件事一个可复现的验证命令。
+
+### Added
+
+#### 压缩 / 修剪可见性（长会话的关键修复）
+
+会话被多次上下文压缩后，DSH 会把旧记录从会话存储里修剪掉，插件只读得到当前窗口 —— 之前面板只画几十行、**不给任何解释**，看起来像「GitTree 坏了」。现在：
+
+- `buildRelayTree` 额外返回 `history = { firstSeq, lastSeq, missing }`（由节点 `seq` 推出来；实测 DSH 的 chat store 里**不含** compaction 节点，所以这是真实环境唯一可观测的证据）。
+- 新增纯函数 `missingKind(history)` → `none | paged | pruned | both`：`paged`（窗口起点靠后，还能往回翻）与 `pruned`（记录在窗口中间被修剪，翻页补不回来）处置完全不同。
+- 面板底部出现说明条（`data-gt="history-hint"`，`role="status"`），如实写清「从第 N 条开始画、缺了多少条、缺的是被压缩修剪掉的」，并给出「加载更早的事件」按钮（复用既有 `session.loadOlder()`，**一次点击只翻一页、绝不自动翻页**）。
+- 点了确实翻不动的会话：**只探测一次 3 秒**，然后把按钮置为终态「没有更早的可加载页」（`disabled` + `aria-disabled` + `aria-label` 同步），并在说明条里补一句「缺的记录是被压缩修剪掉的，补不回来」—— 不留死按钮、不反复轮询。
+- 实测（107 次压缩 / 3990 条 tool-result 的真实会话）：修复前 `77 行、无任何提示`；修复后 `276 行 + 说明条 + 可点按钮`，点击后如实进终态。
+
+#### 降档减负
+
+- 节点数 > 2500 的会话自动把行数上限降到 600、关闭流动光线、历史子代理不再回看（回看间隔 8s → 30s）。
+- 整树重建改用「节点数 + 末尾 seq + running/catalog/outlines/calls 规模」的**签名**缓存，避免 store 每次换数组引用就整树重算。
+
+#### 其余新增
+
+- **工具条配置提示条**：`client.js` 新增纯函数 `appsNotice(payload, lang)`，读 `GET /git-tree/apps` 的 `source` / `error` 字段，在工具条下方渲染一条 `data-gt="apps-notice"` 的提示条（`role="status"`）：回退到示例配置时给 info（说明没有 `apps.json`、怎么复制成自己的），配置解析失败时给 warn（直接带 `error` 原文，warn 优先于 info），带「知道了」关闭按钮；中英双语，`STRINGS` 键集相等由测试保证。
+- **`icons/` 目录**：`package.json` 的 `files` 一直列着 `icons`，但仓库里没有这个目录——任何人给条目配 `"icon": "foo.svg"` 都会 404。现在目录存在（`.gitkeep` + `icons/README.md` 说明格式：`.svg` → `image/svg+xml`、其余 → `image/png`；显示 22×22；只写文件名；越界 404）。
+- **`examples/` 三份可直接抄的配置**：`desktop-apps.json`（4 条桌面软件）、`web-links.json`（3 条纯链接）、`mixed.json`（1 条程序 + 2 个项目的项目菜单），外加 `examples/README.md`（怎么用 / 字段速查 / `shell` 与 `note` 的安全提醒）。
+- **`scripts/verify-live.mjs` + `npm run verify:live`**：对**正在运行**的 DSH 打 7 项检查（health 的状态与形状、apps 状态、条数与 health 的 `count` 一致、响应不含 `target`/`args`/`cwd` 与盘符/用户目录、两条 405 且 `allow: GET` 的方法栅栏），支持 `--url` / `--cookie` / `--json` / `--help`；退出码 0 全部通过、1 有检查失败、2 参数错误或认证不上（「测不了」）。脚本不自造签名 cookie：裸打返回 401 时提示从 DevTools 复制一条 `dsh-auth-*`，拿不到就按 exit 2「测不了」处理。
+- **新增测试**：图标路由「同级同前缀目录」穿越用例 3 条；`appsNotice` 用例 6 组（示例配置给 info、en 文案、正常来源不提示、error 给 warn 且优先、坏输入容错、文案键齐备）。
+
+### Changed
+
+- **插件指南详情页**：`docs/DETAIL.zh.md` / `docs/DETAIL.md` 从一行占位图写成完整详情页（界面导览、图形词典、工具条、键盘、限制、排障），并引用 6 张实拍截图。
+- **`docs/APPS.md` 与 `index.js` 逐条对齐**：`publicApp` 字段表补 `note`、错误码表 11 条、路由表四条（`apps` / `health` / `launch` / `icon/<id>`）。
+- **`locale/*` 的描述**把「三条 `/git-tree/*` 路由」改成四条——`/git-tree/health` 在 1.1.0 就加了，描述没跟上。
+- **文档同步**：`docs/SECURITY.md` 新增 `note` 字段章节（它会被原样发给浏览器，只应写说明性文字）；`README.md` 补提示条截图、`examples/` 入口与 `npm run verify:live`。
+- **测试规模**：`test/logic.mjs` 35 条（7 条本体 + 28 条 extra）、`test/apps-host.mjs` 42 条，合计 77 条 ok。
+
+### Fixed
+
+- **长会话「GitTree 不显示」**：压缩 / 修剪后旧记录不在会话存储里，面板此前既不给解释也不给入口，用户只看到几十行便以为插件坏了。现在如实说明 + 提供「加载更早的事件」，点不动时明确告知「补不回来」。
+- **「面板会提示正在使用示例配置」此前只有文档、没有实现**：1.1.0 的 Added 写了这句话，但 `client.js` 从未读过 `source` / `error`。现在提示条真的渲染出来，工具条为空或配置写坏时不再是「空一排、没有理由」。
+
+### Security
+
+- **图标路由目录穿越**：原实现用裸字符串前缀比较（`file.startsWith(resolve(ICON_DIR))`），插件目录下同级同前缀的 `icons-evil/leak.svg` 能通过校验读到文件。现在比到目录分隔符（`ICON_ROOT = resolve(ICON_DIR) + sep`）；回退该修复后新用例会以 `status=200` 失败，修复后为 `404`（变异测试实跑过）。
+
+### Verified
+
+- **对运行中的 DSH 实测**：`npm run verify:live` 在真实实例上 7/7 通过（`RESULT=ok`）——`/git-tree/health` 200 且形状正确、`/git-tree/apps` 条数与 health 一致、响应无 `target`/`args`/`cwd` 与盘符/用户目录、两条 POST 都是 405 且 `allow: GET`。
+- **面板在实际会话里渲染**：真实会话里工具条、搜索框、导出、语言按钮、底部统计全部在位；把 `apps.json` 临时改名后，工具条下方出现示例配置提示条——即 `docs/shots/apps-notice.png`。
+- **本仓库自检全绿**：`npm test` 77 条 ok；`node scripts/pii-scan.mjs` 输出 `PII clean`、exit 0。
+
+---
+
 ## [1.1.0] - 2026-12-09
 
 第一个面向「别人也能装」的版本：双语、可搜索、可导出、可脚本安装，并带一套发布前检查。
