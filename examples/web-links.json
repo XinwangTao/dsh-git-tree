@@ -1,0 +1,32 @@
+{
+  "$comment": "纯链接型工具条：不启动任何本机程序，点一下就在默认浏览器打开。kind=url 只接受 http(s)；把 target 换成你自己的地址即可。字段说明见 docs/APPS.md。",
+  "apps": [
+    {
+      "id": "repo",
+      "label": "本仓库",
+      "kind": "url",
+      "target": "https://github.com/XinwangTao/dsh-git-tree",
+      "color": "#24292f",
+      "glyph": "GH",
+      "note": "GitTree 仓库主页，顺手点个 Star；换成你自己的仓库地址也能用"
+    },
+    {
+      "id": "readme",
+      "label": "文档",
+      "kind": "url",
+      "target": "https://github.com/XinwangTao/dsh-git-tree/blob/main/README.md",
+      "color": "#10B981",
+      "glyph": "DOC",
+      "note": "README 原文；工具条字段完整参考在 docs/APPS.md，示例配置在 examples/"
+    },
+    {
+      "id": "intranet",
+      "label": "内部系统",
+      "kind": "url",
+      "target": "https://intranet.example.com",
+      "color": "#8B5CF6",
+      "glyph": "INT",
+      "note": "占位链接：换成你们公司内部系统的地址。example.com 是保留域名，点开会打不开，属正常"
+    }
+  ]
+}

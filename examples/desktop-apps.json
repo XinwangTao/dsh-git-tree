@@ -1,0 +1,42 @@
+{
+  "$comment": "桌面软件型工具条：VS Code / 终端 / 文件管理器。复制成 <插件目录>/apps.json，把 <INSTALL_DIR> 换成你自己的安装目录、<your-path> 换成你的工程目录。第 3、4 条都是 dir + {cwd}（跨平台没有通用的「打开终端」命令）；要真终端按第 3 条 note 改成 shell。字段说明见 docs/APPS.md。",
+  "apps": [
+    {
+      "id": "vscode",
+      "label": "VS Code",
+      "kind": "exe",
+      "target": "code",
+      "args": [],
+      "color": "#007ACC",
+      "glyph": "VS",
+      "note": "target 用 PATH 里的 code（Windows 安装时勾「添加到 PATH」即可）；不在 PATH 就改成 <INSTALL_DIR>/Code 这种绝对路径。args 留空：Host 会把当前工作区当第一个参数传进去，等价于 code <cwd>"
+    },
+    {
+      "id": "terminal-windows",
+      "label": "终端",
+      "kind": "shell",
+      "target": "start \"\" powershell -NoExit",
+      "color": "#0EA5E9",
+      "glyph": ">_",
+      "note": "Windows 专用。注意：shell 会把 target 当一整条命令行执行（cmd /c）；子进程 cwd 是当前工作区，所以终端开在工作区目录。程序名不带扩展名也行，由 PATHEXT 补全"
+    },
+    {
+      "id": "open-workspace",
+      "label": "工作区",
+      "kind": "dir",
+      "target": "{cwd}",
+      "color": "#F59E0B",
+      "glyph": "⌂",
+      "note": "跨平台最稳的一条：用系统默认程序打开当前工作区目录。要真终端就把这条改成 kind=shell、target 写 open -a Terminal {cwd}（macOS）或 x-terminal-emulator（Linux）"
+    },
+    {
+      "id": "files",
+      "label": "文件管理器",
+      "kind": "dir",
+      "target": "{cwd}",
+      "color": "#10B981",
+      "glyph": "▤",
+      "note": "不依赖任何本机软件；{cwd} 会替换成当前会话的工作区目录，用资源管理器 / 访达 / 文件管理器打开。行为与上一条相同，示例里留两份方便你分别改成自己的固定路径"
+    }
+  ]
+}

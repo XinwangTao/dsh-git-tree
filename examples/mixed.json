@@ -1,0 +1,29 @@
+{
+  "$comment": "混合型：一条 exe + projects[] 项目菜单——点图标先弹项目列表，选中后执行「程序 <工程路径> ...args」。示例路径全是占位：projects[].path 必须是绝对路径，<your-path> 替换成真实路径前这两个工程会被 Host 静默跳过（图标上就没有项目菜单）。字段说明见 docs/APPS.md。",
+  "apps": [
+    {
+      "id": "editor-projects",
+      "label": "工程编辑器",
+      "kind": "exe",
+      "target": "code",
+      "args": [],
+      "color": "#007ACC",
+      "glyph": "PRJ",
+      "note": "target 用 PATH 里的程序名（这里借 VS Code 的 code）；不在 PATH 就写 <INSTALL_DIR>/Code 这种绝对路径。选中项目后实际执行「程序 <项目路径> ...args」，路径作为第一个参数，不拼 shell",
+      "projects": [
+        {
+          "id": "repo-a",
+          "label": "工程 A",
+          "path": "<your-path>/repo-a",
+          "note": "把 <your-path> 换成真实绝对路径（Windows 盘符路径也行）后才会出现在菜单里"
+        },
+        {
+          "id": "repo-b-docs",
+          "label": "工程 B 文档",
+          "path": "<your-path>/repo-b/README.md",
+          "note": "文件也行：外层 kind=exe 会把路径当第一个参数交给程序；换成真实绝对路径前会被跳过"
+        }
+      ]
+    }
+  ]
+}

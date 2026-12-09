@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-git-tree",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "Lancer-style GitTree event graph in the DSH right sidebar: colored swim lanes, subagent fork beams, per-event glyphs, and a launchable app toolbar.",
@@ -38,6 +38,7 @@
     "client.js",
     "cordis.patch.yml",
     "apps.example.json",
+    "examples",
     "icons",
     "locale/*.json",
     "docs",
@@ -47,18 +48,23 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs",
+    "test": "node --check client.js && node --check index.js && node --check scripts/verify-live.mjs && node --check test/examples.mjs && node test/logic.mjs && node test/apps-host.mjs && node test/examples.mjs",
     "test:logic": "node test/logic.mjs",
     "test:host": "node test/apps-host.mjs",
     "pii": "node scripts/pii-scan.mjs",
+    "verify:live": "node scripts/verify-live.mjs",
     "install:plugin": "node scripts/install.mjs"
   },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-sidebar-right"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
     }
   }
 }
