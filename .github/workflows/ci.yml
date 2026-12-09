@@ -1,0 +1,46 @@
+name: CI
+
+# push / PR 都跑；workflow_dispatch 方便手动复跑某次结果
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (node ${{ matrix.node }} on ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          # 不开 npm cache：仓库故意没有 lock 文件，setup-node 的 npm cache 会直接报错
+      - name: Smoke check + unit tests
+        run: npm run test
+      - name: PII scan
+        run: npm run pii
+
+  verify-package:
+    name: verify package metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check package.json metadata
+        run: |
+          node -e "const p = require('./package.json'); const fail = (m) => { console.error('FAIL: ' + m); process.exit(1); }; if (!p.name) fail('missing name'); if (!/^[0-9]+\.[0-9]+\.[0-9]+/.test(String(p.version || ''))) fail('missing or invalid version'); if (!p.license) fail('missing license'); if (!p.repository || !p.repository.url) fail('missing repository.url'); if (p.private !== true) fail('private must stay true'); if (!Array.isArray(p.files)) fail('files must be an array'); if (p.files.includes('apps.json')) fail('files must not include apps.json'); if (!p.files.includes('apps.example.json')) fail('files must include apps.example.json'); console.log('package metadata ok: ' + p.name + '@' + p.version);"
