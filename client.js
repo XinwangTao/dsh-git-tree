@@ -18,6 +18,13 @@
   const LANE_X0 = 14; // lane 0 的 x
   const MAX_ROWS = 1200; // 行数上限（超出只留尾部，且不会把一次派发切开）
   const MAX_BEAMS = 128; // 流动光线上限，超出只画静态底轨
+  /* ===== 重会话降档（自适应预算）=====
+   * 动机：本机真实会话有 3990 条 tool/result、23.4MB 历史。面板每收到一次 store 更新就整树
+   * 重建、每个子代理还在每 8s 回看，自己就成了压力源。这里按「节点数」这个最便宜的信号降档：
+   * 行数上限砍半、不画流动光线、不再回看历史子代理。判定只比较 length，绝不遍历。 */
+  const HEAVY_NODES = 2500; // 节点数超过它就算重会话
+  const HEAVY_MAX_ROWS = 600; // 重会话的行数上限（MAX_ROWS 的一半）
+  const HEAVY_RECHECK_MS = 30000; // 重会话里「收工后回看」的间隔（常规是 RECHECK_MS=8s）
   const GLYPH_MASK_R = 6.5; // 泳道线在节点处挖洞的半径（略大于最大图形半径）
   const LANE_COLORS = ['#3B82F6', '#8B5CF6', '#10B981', '#DB2777']; // 蓝 紫 绿 粉
   const EMPTY = [];
@@ -80,7 +87,24 @@
       appStarted: '已启动',
       appLaunchFailed: '启动请求失败',
       appLaunchFailedShort: '启动失败',
+      // 工具条配置来源提示（示例配置 / 解析失败）
+      appsNoticeExample: '当前用的是插件自带的示例配置（没有 apps.json）；复制 apps.example.json 为 apps.json 后改成你自己的',
+      appsNoticeError: '工具条配置解析失败：{error}',
+      appsNoticeDismiss: '知道了',
       truncOlder: '⋯ 已折叠更早的 {count} 个事件',
+      // 压缩可见性 / 大会话降档（historyHint 用）：只陈述事实，让人明白「历史没了」而不是「面板坏了」
+      historyCompact: '这个会话已被压缩 {n} 次；压缩前的历史不在会话存储里（DSH 会修剪旧记录），这里只能从当前窗口开始画。',
+      historyHeavy: '会话很大（{nodes} 个节点）：已降档，行数上限 {rows} 行，历史子代理不再回看。',
+      // seq 缺口（历史真被修剪过）：DSH 的 compaction 节点不进 chat store，所以「数压缩行」在真实
+      // 会话里永远是 0 —— 唯一能观测到的证据是窗口里节点的 seq 从大数开始 / 中间有空洞。
+      historyTrimmed: '本会话已被压缩过，从第 {firstSeq} 条开始画{gap}。{lost}{page}',
+      historyGap: '（窗口内还缺了 {n} 条）',
+      historyLost: '缺的 {n} 条是压缩时修剪掉的，翻页补不回来。',
+      historyPaged: '更早的记录还能往回翻（点右侧按钮），插件不会自动翻，避免给会话加压。',
+      historyNoMore: '没有更早的可加载页了；缺的记录是被压缩修剪掉的，补不回来。',
+      btnLoadEarlier: '加载更早的事件',
+      btnNoMore: '没有更早的可加载页',
+      btnLoading: '加载中…',
       emptyTitle: '还没有事件',
       emptyHint: '开始一次对话后，这里会出现分叉的事件树',
       legendLine1: '◯ 提交 · ● 推送 · ◉ 审查 · ✓ 测试 · ✕ 失败 · ◇ 派发 · ◎ 合流',
@@ -205,7 +229,25 @@
       appStarted: 'Started',
       appLaunchFailed: 'launch request failed',
       appLaunchFailedShort: 'Launch failed',
+      // toolbar config source notice (example config / parse failure)
+      appsNoticeExample: 'Using the bundled example config (no apps.json); copy apps.example.json to apps.json and edit your own',
+      appsNoticeError: 'Failed to parse toolbar config: {error}',
+      appsNoticeDismiss: 'Dismiss',
       truncOlder: '⋯ {count} earlier events folded',
+      // compaction visibility / heavy-session downgrade (used by historyHint)
+      historyCompact: 'This session was compacted {n} times; history before compaction is not in the session store (DSH prunes old records), so the tree can only start from the current window.',
+      historyHeavy: 'Large session ({nodes} nodes): downgraded, row cap {rows}, history subagents are no longer re-checked.',
+      // seq gap (history really was pruned): compaction nodes never reach the chat store, so
+      // counting compaction rows is always 0 in real sessions — the only observable evidence
+      // is that the window's seq starts at a big number and/or has holes in it.
+      historyTrimmed: 'This session was compacted; the tree starts at event #{firstSeq}{gap}. {lost}{page}',
+      historyGap: ' ({n} more missing inside this window)',
+      historyLost: 'The {n} missing records were pruned during compaction — paging cannot bring them back.',
+      historyPaged: 'You can still page further back with the button on the right; the plugin never pages automatically, to avoid adding load to the session.',
+      historyNoMore: 'No earlier page left to load; the missing records were pruned by compaction and cannot be recovered.',
+      btnLoadEarlier: 'Load earlier events',
+      btnNoMore: 'No earlier page left',
+      btnLoading: 'Loading…',
       emptyTitle: 'No events yet',
       emptyHint: 'Start a conversation and the branching event tree appears here',
       legendLine1: '◯ commit · ● push · ◉ review · ✓ test · ✕ fail · ◇ handoff · ◎ merge',
@@ -685,6 +727,22 @@
     { id: 'forma', label: 'forma', color: '#7C3AED', glyph: 'F' },
   ];
 
+  /**
+   * 工具条配置来源提示：给界面一条「为什么现在是你看到的样子」。
+   * - payload.error 非空 → warn（解析失败；此时即使 source 是 example 也只回这一条）
+   * - payload.source === 'example' → info（在用插件自带示例配置）
+   * - user / none 且无错误 → null（正常，不提示）
+   * payload 是外部 JSON，坏形状一律当「无需提示」，绝不抛错。
+   */
+  function appsNotice(payload, lang) {
+    const langKey = isLang(lang) ? lang : 'zh';
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const err = typeof payload.error === 'string' ? payload.error.trim() : '';
+    if (err) return { level: 'warn', text: t(langKey, 'appsNoticeError', { error: oneLine(err, 160) }) };
+    if (payload.source === 'example') return { level: 'info', text: t(langKey, 'appsNoticeExample') };
+    return null;
+  }
+
   /* ===== 光线层（照 Lancer light-ui 的做法：曲线画入 + 头部亮点 + 落点脉冲，rAF 驱动） =====
    * 为什么用 rAF 手写而不是 React state：每帧 60 次 setState 会拖垮面板，
    * 这里只改 SVG 属性；组件只负责在点击时调用 emit()。 */
@@ -848,6 +906,52 @@
   function oneLine(s, max) {
     const text = String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
     return text.length > max ? text.slice(0, max) + '…' : text;
+  }
+
+  /* ===== 便宜签名：判断「内容真的变了吗」 =====
+   * 为什么需要：DSH 的 store 很可能每次更新都换数组引用，useMemo([nodes, ...]) 于是每次都重建
+   * 整棵树（重会话上这是最大的一笔开销）。用内容签名代替引用比较，sig 不变就复用上次结果。
+   * 反向要求更重要：sig 一变必须重建 —— 宁可多建，不能显示旧数据。 */
+
+  /** 单条节点的尾部指纹：kind / seq / time + 文本总长（流式回复变长时长度会跟着变）。 */
+  function nodeTailSig(n) {
+    if (!n || typeof n !== 'object') return '';
+    let textLen = 0;
+    if (Array.isArray(n.blocks)) {
+      for (let i = 0; i < n.blocks.length; i += 1) {
+        const b = n.blocks[i];
+        if (b && typeof b.text === 'string') textLen += b.text.length;
+      }
+    }
+    if (typeof n.content === 'string') textLen += n.content.length;
+    return String(n.kind || '') + ':' + (n.seq == null ? '' : n.seq) + ':'
+      + (n.time == null ? '' : n.time) + ':' + String(n.name || '') + ':' + textLen;
+  }
+
+  /** outlines 指纹：只数键数会漏（子代理轨迹是「同一个键、内容变长」），所以带上每个键的条数。 */
+  function outlineSignature(map) {
+    if (!map || typeof map !== 'object') return '';
+    const keys = Object.keys(map).sort();
+    let sig = '';
+    for (let i = 0; i < keys.length; i += 1) {
+      const v = map[keys[i]];
+      const nodes = v && Array.isArray(v.nodes) ? v.nodes.length : 0;
+      const entries = v && Array.isArray(v.entries) ? v.entries.length : 0;
+      sig += keys[i] + ':' + nodes + ':' + entries + '|';
+    }
+    return sig;
+  }
+
+  /** 工具条调用指纹：patch 会原地改 ok / detail（条数不变），所以必须带上这两个字段。 */
+  function callsSignature(list) {
+    if (!Array.isArray(list) || !list.length) return '';
+    let sig = '';
+    for (let i = 0; i < list.length; i += 1) {
+      const c = list[i] || {};
+      const detail = c.detail == null ? '' : String(c.detail);
+      sig += (c.id || '') + ':' + (c.ok === false ? 0 : 1) + ':' + detail.length + '|';
+    }
+    return sig;
   }
 
   function baseName(p) {
@@ -1072,10 +1176,15 @@
     return t(langKey === 'en' ? 'en' : 'zh', 'rowSubagentIndex', { index: k + 1 });
   }
 
-  function buildRelayTree(nodes, runningCalls, catalog, outlines, localCalls, lang) {
+  /* 第 7 个参数是可选的「预算覆盖」：重会话传 { maxRows: HEAVY_MAX_ROWS } 降档。
+   * 不传就是 MAX_ROWS —— 老调用点与「PASS 7/7」里的截断用例语义完全不变。 */
+  function buildRelayTree(nodes, runningCalls, catalog, outlines, localCalls, lang, options) {
     // 行标题/详情也跟语言走：只认 'en'，其余一律按中文（保持既有默认行为）
     const langKey = lang === 'en' ? 'en' : 'zh';
     const tr = function (key, vars) { return t(langKey, key, vars); };
+    const rowCap = options && typeof options === 'object'
+      && typeof options.maxRows === 'number' && isFinite(options.maxRows) && options.maxRows > 0
+      ? Math.floor(options.maxRows) : MAX_ROWS;
     const nodeList = Array.isArray(nodes) ? nodes : EMPTY;
     const runList = Array.isArray(runningCalls) ? runningCalls : EMPTY;
     const outlineMap = outlines && typeof outlines === 'object' ? outlines : null;
@@ -1406,6 +1515,8 @@
         row.glyph = 'wait';
         row.title = tr('rowCompact');
         row.detail = oneLine(node.reason || node.message || tr('rowCompactDetail'), 160);
+        // 打标记：截断之后要数「当前窗口里还剩几次压缩」（tree.compactions，给 historyHint 用）
+        row.__compaction = true;
         add(row);
         return;
       }
@@ -1692,11 +1803,12 @@
     });
     flush();
 
-    /* ---- 7) 截断：只保留最后 MAX_ROWS 行，但绝不把一次派发（fork→任务→结果→merge）切开 ---- */
+    /* ---- 7) 截断：只保留最后 rowCap 行（默认 MAX_ROWS，重会话降档为 HEAVY_MAX_ROWS），
+     * 但绝不把一次派发（fork→任务→结果→merge）切开 ---- */
     let rows = folded;
     let truncated = 0;
-    if (rows.length > MAX_ROWS) {
-      let cut = rows.length - MAX_ROWS;
+    if (rows.length > rowCap) {
+      let cut = rows.length - rowCap;
       // 同一 callId 的行属于同一次派发：窗口起点落在组内，就把起点前移到组首
       const groupHead = new Map();
       folded.forEach(function (d, i) {
@@ -1719,6 +1831,11 @@
       truncated = cut;
       rows = folded.slice(cut);
     }
+
+    /* 窗口内（截断后仍留在树上的）压缩次数。压缩前的历史被 DSH 修剪了，结构上拿不到；
+     * 这个数字是唯一能如实告诉用户「为什么面板只剩这么点」的证据。 */
+    let compactions = 0;
+    rows.forEach(function (d) { if (d.__compaction) compactions += 1; });
 
     /* ---- 8) 定稿：写 index / id 并把泳道端点接上 ---- */
     rows.forEach(function (d, i) { d.__id = 'r' + i; });
@@ -1762,7 +1879,110 @@
       };
     });
 
-    return { rows: out, lanes: lanes, truncated: truncated };
+    /* ---- 9) seq 缺口 = 「历史被 DSH 修剪过」唯一可观测的证据 ----
+     * 为什么不用 compactions：compaction 节点不进 chat store（legacy.nodes 里一条都没有），
+     * 真实会话里那个计数永远是 0。但修剪之后窗口内节点的 seq 会从一个大数开始，中间还可能有
+     * 空洞 —— 这是客户端真的读得到的。只在真实数据上算；demo 固定成「从头开始」，别让演示
+     * 模式弹「历史被压缩」的提示（那是假数据，会教坏人）。 */
+    let history = null;
+    if (options && options.demo === true) {
+      history = nodeList.length ? { firstSeq: 1, lastSeq: nodeList.length, missing: 0 } : null;
+    } else {
+      const seqs = [];
+      nodeList.forEach(function (n) {
+        if (!n || typeof n !== 'object') return;
+        const s = n.seq;
+        if (typeof s === 'number' && isFinite(s)) seqs.push(s);
+      });
+      if (seqs.length) {
+        seqs.sort(function (a, b) { return a - b; });
+        let missing = 0;
+        for (let i = 1; i < seqs.length; i += 1) {
+          const gap = seqs[i] - seqs[i - 1] - 1;
+          if (gap > 0) missing += gap;
+        }
+        history = { firstSeq: seqs[0], lastSeq: seqs[seqs.length - 1], missing: missing };
+      }
+    }
+
+    return { rows: out, lanes: lanes, truncated: truncated, compactions: compactions, history: history };
+  }
+
+  /* ===== 历史被修剪 / 大会话降档提示（纯函数，UI 与自测共用） =====
+   * 背景：DSH 在 compaction 时会修剪旧记录，插件只读得到当前窗口。用户看到的是「树怎么只剩
+   * 几十个事件」，却没有任何解释 —— 于是以为插件坏了。这里把已知事实如实说出来。
+   * 判据按优先级：① 窗口 seq 起手 > 1 或有空洞（真实环境唯一可观测的证据，见 buildRelayTree
+   * 的 history）② 节点数过阈值触发降档 ③ 窗口里真有 compaction 行（旧判据，未来仍有效）。
+   *
+   * 去重分工（同一件事只说一遍）：
+   *  · 历史被修剪 / 降档 —— 由本函数的全宽提示条（data-gt="history-hint"）负责；
+   *    修扫过时提示条右侧还会挂「加载更早的事件」按钮（data-gt="load-earlier"，复用 loadOlder，
+   *    一次点击只翻一页），所以文案里要说明「能往回翻、但不会自动翻」；
+   *  · 「已折叠更早的 N 个事件」—— 仍由既有 .gt-trunc 单独渲染，返回 null；重会话降档时
+   *    提示条已经说明「行数上限」，UI 侧会隐藏 .gt-trunc（见 showTrunc）；
+   *  · 「加载更早的子代理」—— 由既有图例 + 按钮负责（那是真的还能点出来），返回 null。 */
+  /* 「历史缺失」分两类，处置完全不同（实测区分出来的）：
+   *  · paged  —— firstSeq > 1：更早的记录只是没加载进来，session.loadOlder() 还能往回翻；
+   *  · pruned —— 窗口内部有空洞（missing > 0）：那是压缩时被 DSH 剪掉的，翻页也补不回来。
+   * 两者同时成立就是 both：先给按钮试一下，试不出来再如实说「补不回来」。 */
+  function missingKind(history) {
+    const h = history && typeof history === 'object' && !Array.isArray(history) ? history : null;
+    if (!h) return 'none';
+    const firstSeq = num(h.firstSeq, 0);
+    const missing = num(h.missing, 0);
+    const paged = firstSeq > 1;
+    const pruned = missing > 0;
+    if (paged && pruned) return 'both';
+    if (paged) return 'paged';
+    if (pruned) return 'pruned';
+    return 'none';
+  }
+
+  function historyHint(ctx, lang) {
+    const c = ctx && typeof ctx === 'object' ? ctx : {};
+    const compactions = num(c.compactions, 0);
+    const nodes = Array.isArray(c.nodes) ? c.nodes.length : num(c.nodes, 0);
+    // heavy 既可由调用方直接给（组件已经算过节点数），也保留按 nodes 推的旧路径（自测在用）
+    const heavy = c.heavy === true || nodes > HEAVY_NODES;
+    const maxRows = heavy ? HEAVY_MAX_ROWS : MAX_ROWS;
+    /* 1) seq 缺口优先：这是「历史被 DSH 修剪过」唯一真实可观测的解释，必须先说
+     *    —— 用户看到树只剩几十行时，最需要的答案是「不是插件坏了，是更早的记录被修剪了」，
+     *    并且告诉他还能点右侧按钮往回翻。firstSeq > 1 或窗口内有空洞都算。 */
+    const h = c.history && typeof c.history === 'object' && !Array.isArray(c.history) ? c.history : null;
+    if (h) {
+      const kind = missingKind(h);
+      if (kind !== 'none') {
+        const missing = num(h.missing, 0);
+        const firstSeq = num(h.firstSeq, 0);
+        const gap = missing > 0 ? t(lang, 'historyGap', { n: missing }) : '';
+        // pruned / both 时明确说「这些补不回来」，否则用户会一直点「加载更早」白等
+        const lost = missing > 0 ? t(lang, 'historyLost', { n: missing }) : '';
+        const canPage = kind === 'paged' || kind === 'both';
+        // noMore：组件探测过「点了也翻不动」后传进来，用终态文案替换「还能往回翻」
+        const page = c.noMore === true
+          ? ' ' + t(lang, 'historyNoMore')
+          : (canPage ? ' ' + t(lang, 'historyPaged') : '');
+        return {
+          level: 'info',
+          text: t(lang, 'historyTrimmed', {
+            firstSeq: firstSeq > 1 ? firstSeq : 1,
+            gap: gap,
+            lost: lost,
+            page: page,
+          }).replace(/。\s+/g, '。').replace(/\s+$/g, ''),
+        };
+      }
+    }
+    // 2) 重会话降档：说明面板主动砍掉了什么（行数上限 / 不再回看历史子代理）
+    if (heavy) {
+      return { level: 'info', text: t(lang, 'historyHeavy', { nodes: nodes, rows: maxRows }) };
+    }
+    // 3) 旧判据保留：未来 DSH 若把 compaction 节点放进 store，这条仍然能用
+    if (compactions > 0) {
+      return { level: 'info', text: t(lang, 'historyCompact', { n: compactions }) };
+    }
+    // 4) truncated / lanes<=1 && catalogCount>0：既有 UI 已经各有一条提示，这里不重复
+    return null;
   }
 
   /* ===== CSS（几何/配色照 Lancer，主题 token 全部带 fallback） ===== */
@@ -1772,6 +1992,13 @@
     '.gt-name { font-weight:600; font-size:12px; }',
     '.gt-count, .gt-meta { color: var(--dsw-alias-label-tertiary,#8b919c); font-size:11px; }',
     '.gt-trunc { flex:0 0 auto; padding:4px 10px; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); border-bottom:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
+    /* 压缩/降档提示：中性色、可换行，不抢事件树的注意力 */
+    '.gt-history-hint { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:4px 10px; font-size:10.5px; line-height:1.45; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
+    '.gt-history-hint[data-level="info"] { color: var(--dsw-alias-label-tertiary,#8b919c); }',
+    /* 文案占满剩余宽度（可换行），右侧「加载更早的事件」按钮永远留在行内 */
+    '.gt-history-hint-text { flex:1 1 auto; min-width:0; }',
+    '.gt-history-hint-btn { flex:0 0 auto; padding:1px 7px; font-size:10.5px; }',
+    '.gt-history-hint-btn:disabled { opacity:.55; cursor:default; }',
     '.gt-body { position:relative; flex:1 1 auto; min-height:0; display:flex; }',
     '.gt-scroll { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; }',
     '.gt-canvas { position:relative; }',
@@ -1845,6 +2072,12 @@
     '.gt-app-name { font-size:9px; line-height:1.1; max-width:44px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-app-add .gt-app-ico { background: transparent; border:1px dashed var(--dsw-alias-border-l2,rgba(127,127,127,.5)); color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-app-msg { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-state-warn-label,#f59e0b); border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
+    /* 工具条配置来源提示：info 中性色 / warn 琥珀色（跟 .gt-app-msg 一套视觉语言） */
+    '.gt-apps-notice { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
+    '.gt-apps-notice[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
+    '.gt-apps-notice-text { flex:1 1 auto; min-width:0; }',
+    '.gt-apps-notice-close { all:unset; flex:0 0 auto; cursor:pointer; padding:1px 6px; border-radius:5px; font-size:10px; line-height:1.5; opacity:.75; border:1px solid currentColor; }',
+    '.gt-apps-notice-close:hover { opacity:1; background: var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16)); }',
     /* 工具条 + 项目菜单的定位锚点（菜单是该行的绝对定位子元素，不掺面板偏移） */
     '.gt-apps-wrap { position:relative; flex:0 0 auto; }',
     '.gt-app-dot { position:absolute; top:3px; right:5px; width:5px; height:5px; border-radius:50%; background: currentColor; opacity:.55; }',
@@ -2181,6 +2414,17 @@
           const setExportCopied = exportCopiedState[1];
           const exportWrapRef = React.useRef(null);
           const exportCopyTimer = React.useRef(0);
+          // 「加载更早的事件」按钮的瞬时态：一次点击只翻一页，1.2s 内 disabled 防连点
+          const olderLoadingState = React.useState(false);
+          const olderLoading = olderLoadingState[0];
+          const setOlderLoading = olderLoadingState[1];
+          /* 实测过「点了也不涨行」的会话：本组件生命周期内记住，别让用户反复点一个死按钮。
+           * 只探测一次（点击 → 3s → 出结论），不做轮询，符合「不给会话加压力」。 */
+          const olderDeadState = React.useState(false);
+          const olderDead = olderDeadState[0];
+          const setOlderDead = olderDeadState[1];
+          const nodeCountRef = React.useRef(0);
+          const olderTimerRef = React.useRef(0);
 
           // 导出菜单：点菜单外区域或按 Esc 关闭。只在打开时挂 document 监听，关掉就摘，
           // 不常驻 —— 面板被卸载/重挂时也不会留下野监听。
@@ -2224,6 +2468,10 @@
           const [apps, setApps] = React.useState(FALLBACK_APPS);
           const [calls, setCalls] = React.useState(EMPTY);
           const [appMsg, setAppMsg] = React.useState(null);
+          // 工具条配置来源：整个 /git-tree/apps 响应体（source/error 决定提示条）
+          const [appsPayload, setAppsPayload] = React.useState(null);
+          // 提示条是否已被用户点掉：只隐藏，不清 payload（刷新页面会再出现）
+          const [appsNoticeDismissed, setAppsNoticeDismissed] = React.useState(false);
           const beamSvgRef = React.useRef(null);
           const beamRef = React.useRef(null);
           React.useEffect(function () {
@@ -2273,7 +2521,10 @@
             fetch('/git-tree/apps', { credentials: 'same-origin' })
               .then(function (r) { return r.ok ? r.json() : null; })
               .then(function (data) {
-                if (cancelled || !data || !Array.isArray(data.apps) || !data.apps.length) return;
+                if (cancelled || !data || typeof data !== 'object') return;
+                // 整个响应体都留下来：source 说明「是不是示例配置」，error 说明「为什么解析失败」
+                setAppsPayload(data);
+                if (!Array.isArray(data.apps) || !data.apps.length) return; // 空清单继续用内置兜底
                 setApps(data.apps);
               })
               .catch(function () { /* 没装 Host 路由就继续用兜底清单 */ });
@@ -2304,17 +2555,99 @@
           const sourceRunning = demo ? demoData.runningCalls : chatRunning;
           const sourceCatalog = demo ? demoData.catalog : catalog;
 
+          /* 重会话降档判定：只比较节点数组长度（O(1)），不遍历。
+           * heavyRef 给「发现/回看子代理」的 effect 用 —— 那个 effect 只依赖 sessionId，
+           * 用 ref 才能读到渲染时的最新判定，又不用为它重启整个轮询。 */
+          const heavy = (Array.isArray(sourceNodes) ? sourceNodes.length : 0) > HEAVY_NODES;
+          const heavyRef = React.useRef(false);
+          heavyRef.current = heavy;
+
+          /* 整树 memo 改用「便宜签名」而不是数组引用：DSH 的 store 很可能每次更新都换数组
+           * 引用，内容没变也会整树重建（重会话上这是最大的一笔开销）。
+           * sig 覆盖 buildRelayTree 的全部入参（sessionId 防换会话撞签；末尾两条节点的指纹
+           * 用于兜住流式回复；
+           * outlines / calls 带内容指纹，因为它们是「条数不变、内容变长/变状态」）。
+           * 反向要求更重要：sig 一变必定重建 —— 宁可多建，不能显示旧数据。 */
+          const nodeArr = Array.isArray(sourceNodes) ? sourceNodes : EMPTY;
+          // 「点一次翻一页」要判断行数有没有涨，所以每帧把当前节点数记到 ref（onClick 里读的是最新值）
+          nodeCountRef.current = nodeArr.length;
+          const runArr = Array.isArray(sourceRunning) ? sourceRunning : EMPTY;
+          const catalogArr = Array.isArray(sourceCatalog) ? sourceCatalog : EMPTY;
+          const outlineSrc = demo ? demoData.outlines : outlines;
+          const callSrc = demo ? EMPTY : calls;
+          const treeSig = [
+            props.sessionId || '',
+            nodeArr.length,
+            nodeTailSig(nodeArr.length > 1 ? nodeArr[nodeArr.length - 2] : null),
+            nodeTailSig(nodeArr.length ? nodeArr[nodeArr.length - 1] : null),
+            runArr.length,
+            runArr.length && runArr[runArr.length - 1] ? (runArr[runArr.length - 1].callId || '') : '',
+            catalogArr.length,
+            // 目录项也带上名字：子代理名可能比条目晚到（同一个 id、label 变了）
+            catalogArr.map(function (e) {
+              return e ? String(e.childSessionId || e.id || '') + ':' + String(e.name || e.label || '') : '';
+            }).join(','),
+            outlineSignature(outlineSrc),
+            callsSignature(callSrc),
+            lang,
+            demo ? 'demo' : 'live',
+            heavy ? 'heavy' : 'light',
+          ].join('|');
+          const treeCacheRef = React.useRef({ sig: '', tree: null });
           const tree = React.useMemo(function () {
-            return buildRelayTree(
+            const cached = treeCacheRef.current;
+            if (cached && cached.tree && cached.sig === treeSig) return cached.tree;
+            const built = buildRelayTree(
               sourceNodes, sourceRunning, sourceCatalog,
-              demo ? demoData.outlines : outlines,
-              demo ? EMPTY : calls,
+              outlineSrc,
+              callSrc,
               lang,
+              { maxRows: heavy ? HEAVY_MAX_ROWS : MAX_ROWS, demo: demo === true },
             );
-          }, [sourceNodes, sourceRunning, sourceCatalog, demo, outlines, calls, lang]);
+            treeCacheRef.current = { sig: treeSig, tree: built };
+            return built;
+          }, [treeSig]);
           const rows = tree.rows || EMPTY;
           const lanes = tree.lanes || [];
           const truncated = tree.truncated || 0;
+          const compactions = tree.compactions || 0;
+          const history = tree.history || null;
+          /* 压缩 / 降档说明条：和「已折叠更早的 N 个事件」「加载更早的子代理」分工见 historyHint 注释 */
+          const hint = historyHint({
+            compactions: compactions,
+            history: history,
+            truncated: truncated,
+            lanes: lanes,
+            catalogCount: catalogArr.length,
+            nodes: nodeArr,
+            heavy: heavy,
+            noMore: olderDead,
+          }, lang);
+          // 窗口起点不在会话开头 = 更早的历史被 DSH 修剪了，但客户端真的能往回翻
+          // olderDead：探测过「翻不动」，按钮保留但禁用（让人看到「点过了、没有更多」而不是按钮凭空消失）
+          const canLoadEarlier = !!history && num(history.firstSeq, 0) > 1;
+          // 降档时提示条已经说了「行数上限 N 行」，再挂一条「已折叠 M 个事件」就是同一句话说两遍
+          const showTrunc = truncated > 0 && !heavy;
+
+          /* 调试出口：把「这棵树是怎么算出来的」挂到 window.__DSH_GITTREE_DEBUG__.lastDiag。
+           * 为什么必须可观测：真实环境里 seq 判据到底有没有生效，只能靠读这个值确认（面板上只有
+           * 一行文案）。只新增 lastDiag 一个键，window.__DSH_GITTREE_DEBUG__ 现有键全部不动。 */
+          React.useEffect(function () {
+            try {
+              const dbg = typeof window !== 'undefined' ? window.__DSH_GITTREE_DEBUG__ : null;
+              if (!dbg || typeof dbg !== 'object') return;
+              dbg.lastDiag = {
+                nodeCount: nodeArr.length,
+                firstSeq: history ? num(history.firstSeq, 0) : null,
+                lastSeq: history ? num(history.lastSeq, 0) : null,
+                missing: history ? num(history.missing, 0) : 0,
+                heavy: heavy === true,
+                hint: hint ? hint.text : null,
+                noMore: olderDead === true,
+              };
+            } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
+            // olderDead 变了要重写，否则点完读到的是点击前的旧文案
+          }, [treeSig, olderDead]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -2376,6 +2709,18 @@
             diag('effect-start', 'parent=' + parentId
               + ' catalog=' + (catalogRef.current || EMPTY).length);
 
+            /* 泳道是否还活跃（重会话降档用）。lane.active 来自父日志「这次派发还没有结果」，
+             * 便宜、且和树上画出来的状态一致 —— 不需要再遍历会话历史。 */
+            const laneIsActive = function (id) {
+              const list = lanesRef.current || EMPTY;
+              const key = String(id);
+              for (let i = 0; i < list.length; i += 1) {
+                const l = list[i];
+                if (l && l.index > 0 && String(l.id) === key) return l.active === true;
+              }
+              return false;
+            };
+
             /* 候选子会话：catalog 投影 + 会话目录里「父会话是当前会话」的那些。
              * 两者都是异步到达的，所以每次调用都重新读 catalogRef.current（不要闭包捕获）。 */
             const discover = function () {
@@ -2401,6 +2746,13 @@
                   });
                 }
               } catch (err) { /* 目录读不到就只靠 catalog */ }
+              /* 重会话降档：只认「泳道还活跃」的子代理。
+               * 大会话里历史子代理可能有几十条，逐条 retain + 读 store 的收益接近 0
+               * （它们早就收工了），成本却是持续读会话 store / 拉子会话历史 ——
+               * 这正是「面板自己把会话拖慢」的主要来源之一。 */
+              if (heavyRef.current) {
+                return out.filter(function (t) { return t && laneIsActive(t.id); }).slice(0, 8);
+              }
               return out.slice(0, 8);
             };
             const ac = new AbortController();
@@ -2527,9 +2879,17 @@
                 return { payload: payload, gotRich: gotRich, count: countOf(payload) };
               };
               /* 收工后回看：真收工的子代理这里永远读到同样的长度（每 8s 一次，可以忽略成本）；
-               * 还在跑的子代理这里会读到更长，于是复活成 700ms 快读。 */
+               * 还在跑的子代理这里会读到更长，于是复活成 700ms 快读。
+               *
+               * 重会话降档：① 泳道已经不再活跃的历史子代理**直接停止回看**（大会话上回看的
+               * 命中率接近 0，成本却是每个子代理一直读会话 store）；② 仍在回看的那几条把间隔
+               * 从 8s 拉到 30s。两者都是「面板自己不再制造压力」的一部分。 */
               const scheduleRecheck = function () {
                 if (cancelled) return;
+                if (heavyRef.current && !laneIsActive(id)) {
+                  diag('child-recheck-stop', id, 'heavy=1');
+                  return;
+                }
                 setTimeout(function () {
                   if (cancelled) return;
                   let cur = null;
@@ -2545,7 +2905,7 @@
                     return;
                   }
                   scheduleRecheck();
-                }, RECHECK_MS);
+                }, heavyRef.current ? HEAVY_RECHECK_MS : RECHECK_MS);
               };
               const poll = function () {
                 if (cancelled) return;
@@ -2847,6 +3207,8 @@
             visibleRows.forEach(function (r) { byId.set(r.id, r); });
             const items = [];
             const beams = [];
+            // 重会话降档：MAX_BEAMS 视为 0 —— 分叉/合流仍画静态虚线底轨，但不再跑流动光线
+            const beamCap = heavy ? 0 : MAX_BEAMS;
 
             lanes.forEach(function (lane) {
               const x = xOf(lane.index);
@@ -2885,7 +3247,7 @@
                   strokeDasharray: '3 3', opacity: opacity,
                 }));
                 // 只有「还在跑」的子代理才给流动光线，历史分叉保持静态虚线
-                if (lane.active && beams.length < MAX_BEAMS) {
+                if (lane.active && beams.length < beamCap) {
                   beams.push({ key: 'beam-' + lane.index, d: d, color: lane.color });
                 }
               }
@@ -2926,7 +3288,7 @@
             });
 
             return { items: items, holes: holes };
-          }, [visibleRows, lanes, canvasH, rowH, dense, focusLane, pitch]);
+          }, [visibleRows, lanes, canvasH, rowH, dense, focusLane, pitch, heavy]);
 
           // 挂载与行数变化后滚到底：首帧字体/CSS 可能还没算出高度，所以补一帧再滚一次。
           React.useEffect(function () {
@@ -2984,6 +3346,35 @@
               }
             } catch (err) { /* 页面没绑定就什么也不做 */ }
           };
+
+          /* 「加载更早的事件」按钮（说明条右侧）：**复用同一个 loadOlder** ——
+           * 一次点击只翻一页，绝不自动连续翻（自动翻会把刚降档掉的会话压力又加回来）。
+           * 1.2s 内 disabled + 文案换「加载中…」，避免连点打出一串翻页请求。 */
+          const loadEarlierOnce = function () {
+            if (olderLoading || olderDead) return;
+            setOlderLoading(true);
+            /* 一次点击只翻一页，然后**只探测一次**（3s）：行数涨了就算成功，
+             * 没涨就说明这个会话已经没有更早的页（缺失是被压缩修剪掉的），
+             * 置终态并如实说明 —— 不让用户对着一个死按钮反复点。 */
+            const before = nodeCountRef.current;
+            loadOlder();
+            try {
+              if (olderTimerRef.current) clearTimeout(olderTimerRef.current);
+              olderTimerRef.current = setTimeout(function () {
+                olderTimerRef.current = 0;
+                setOlderLoading(false);
+                const grew = (nodeCountRef.current || 0) > before;
+                if (!grew) setOlderDead(true);
+              }, 3000);
+            } catch (err) { setOlderLoading(false); }
+          };
+
+          // 卸载时清掉「加载中」复原定时器，别让回调打到已卸载的组件上
+          React.useEffect(function () {
+            return function () {
+              try { if (olderTimerRef.current) clearTimeout(olderTimerRef.current); } catch (err) { /* ignore */ }
+            };
+          }, []);
 
           const toggleFollow = function () {
             if (follow) {
@@ -3145,6 +3536,11 @@
           }
 
           const totalEvents = rows.length + truncated;
+
+          /* 示例配置 / 解析失败提示：跟 appMsg 同一区域但状态独立，互不覆盖。
+           * 点掉只是本页隐藏（不放 localStorage）：刷新后重新提示。 */
+          const appsNoticeInfo = appsNotice(appsPayload, lang);
+          const showAppsNotice = !!appsNoticeInfo && !appsNoticeDismissed;
 
           // 顶部每条泳道一张卡片：这是「哪个会话 / 哪个子代理」的唯一身份来源
           const laneCards = lanes.map(function (lane) {
@@ -3337,8 +3733,26 @@
                 : null
             ),
             appMsg ? h('div', { className: 'gt-app-msg' }, appMsg) : null,
+            showAppsNotice
+              ? h('div', {
+                className: 'gt-apps-notice',
+                'data-gt': 'apps-notice',
+                'data-level': appsNoticeInfo.level,
+                role: 'status',
+              },
+                h('span', { className: 'gt-apps-notice-text' }, appsNoticeInfo.text),
+                h('button', {
+                  className: 'gt-apps-notice-close',
+                  type: 'button',
+                  'data-gt': 'apps-notice-dismiss',
+                  'aria-label': tt('appsNoticeDismiss'),
+                  title: tt('appsNoticeDismiss'),
+                  onClick: function () { setAppsNoticeDismissed(true); },
+                }, tt('appsNoticeDismiss')))
+              : null,
             lanes.length > 0 ? h('div', { className: 'gt-lanes' }, laneCards) : null,
-            truncated > 0
+            // 折叠提示只在没有 history-hint 顶替时出现（重会话降档已有「行数上限」说明，别重复）
+            showTrunc
               ? h('div', { className: 'gt-trunc' }, tt('truncOlder', { count: truncated }))
               : null,
             h('div', { className: 'gt-body' },
@@ -3383,6 +3797,31 @@
                 ? h('button', { className: 'gt-capsule', type: 'button', onClick: resumeFollow }, tt('capsuleLatest'))
                 : null
             ),
+            /* 压缩 / 降档说明条：放在底部图例上方 —— 视线正好落在「树为什么这么短」的疑问上，
+             * 又不抢树的注意力。role=status 让读屏器在内容变化时能播报。 */
+            hint
+              ? h('div', {
+                className: 'gt-history-hint',
+                'data-gt': 'history-hint',
+                'data-level': hint.level,
+                role: 'status',
+              },
+                h('span', { className: 'gt-history-hint-text' }, hint.text),
+                // 只说明「历史被修剪了」不够：真的能点回来。firstSeq > 1 时才有这个按钮。
+                canLoadEarlier
+                  ? h('button', {
+                    className: 'gt-btn gt-history-hint-btn',
+                    type: 'button',
+                    'data-gt': 'load-earlier',
+                    // 无障碍名称必须跟可见文案一致，否则读屏器读的还是「加载更早的事件」
+                    'aria-label': olderDead ? tt('btnNoMore') : tt('btnLoadEarlier'),
+                    title: olderDead ? tt('btnNoMore') : tt('btnLoadEarlier'),
+                    'aria-disabled': (olderLoading || olderDead) ? 'true' : undefined,
+                    disabled: olderLoading || olderDead,
+                    onClick: loadEarlierOnce,
+                  }, olderLoading ? tt('btnLoading') : (olderDead ? tt('btnNoMore') : tt('btnLoadEarlier')))
+                  : null)
+              : null,
             h('footer', { className: 'gt-legend' },
               h('span', null, tt('legendLine1')),
               h('span', null, tt('legendLine2')),
@@ -3716,12 +4155,21 @@
       LANE_X0: LANE_X0,
       LANE_COLORS: LANE_COLORS,
       MAX_ROWS: MAX_ROWS,
+      HEAVY_NODES: HEAVY_NODES,
+      HEAVY_MAX_ROWS: HEAVY_MAX_ROWS,
+      HEAVY_RECHECK_MS: HEAVY_RECHECK_MS,
+      historyHint: historyHint,
+      missingKind: missingKind,
+      nodeTailSig: nodeTailSig,
+      outlineSignature: outlineSignature,
+      callsSignature: callsSignature,
       laneX: laneX,
       rowY: rowY,
       demoTool: demoTool,
       getDemoData: getDemoData,
       createBeamLayer: createBeamLayer,
       FALLBACK_APPS: FALLBACK_APPS,
+      appsNotice: appsNotice,
       readCalls: readCalls,
       saveCalls: saveCalls,
       STRINGS: STRINGS,
@@ -3736,6 +4184,8 @@
       readPrefs: readPrefs,
       writePrefs: writePrefs,
       resolveLang: resolveLang,
+      // 每次树重建后由组件写入（见 GitTreeInner 里的 effect）；这里只占位，保证键始终存在
+      lastDiag: null,
     };
   } catch (err) {
     /* window 不存在时安静跳过 */

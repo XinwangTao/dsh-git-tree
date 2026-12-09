@@ -231,6 +231,8 @@ function fakeRuntimeSmoke() {
   // 假 React：hook 顺序按每个组件独立计；setState 只在事件里调，这里给空实现
   let hookState = [];
   let hookIndex = 0;
+  // 副作用先只记下来默认不跑（真实 DOM 依赖会失败）；要验 lastDiag 的地方显式 flush
+  const effects = [];
   const React = {
     createElement(type, props, ...children) {
       const p = Object.assign({}, props);
@@ -255,13 +257,21 @@ function fakeRuntimeSmoke() {
       return hookState[i];
     },
     useMemo(fn) { return fn(); },
-    useEffect() { /* 不跑副作用，避免依赖真实 DOM */ },
+    useEffect(fn) { if (typeof fn === 'function') effects.push(fn); },
     useCallback(fn) { return fn; },
   };
 
   // 渲染树采集：a11y / 搜索 smoke 要断言「某个按钮/输入框/文本真的出现在输出里」，
   // 但不引真的 DOM —— 只把每个元素的 type/props 与所有文本子节点记下来。
   const captured = { nodes: [], text: [] };
+
+  /** 跑掉攒下的副作用（每个都 try/catch：没有真实 DOM 时部分副作用本来就跑不动） */
+  const flushEffects = function () {
+    const list = effects.splice(0, effects.length);
+    list.forEach(function (fn) {
+      try { fn(); } catch (err) { /* 无 DOM 环境里跑不动就算了，不影响断言 */ }
+    });
+  };
 
   function renderEl(el) {
     if (el == null) return el;
@@ -372,7 +382,113 @@ function fakeRuntimeSmoke() {
   renderEl(React.createElement(drawer.component, {}));
   if (!warned) throw new Error('降级时没有走 logger.warn');
 
-  return { opened, warned, captured: captured };
+  // (e) 重会话降档：2600 个节点 → 行数上限降到 600、不画流动光线、底部给出说明条
+  const heavyNodes = [];
+  for (let i = 0; i < 2600; i += 1) {
+    heavyNodes.push({
+      kind: 'tool-result', seq: i + 1, time: 1000 + i, callId: 'h' + i, name: 'edit',
+      args: { path: 'f' + i + '.js' }, call: { name: 'edit', argsRaw: '{"path":"f' + i + '.js"}' },
+      callTime: 900 + i, isError: false, content: '', subCalls: [],
+    });
+  }
+  const savedNodes = captured.nodes;
+  const savedText = captured.text;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-heavy',
+    useChat: (selector) => selector({ legacy: { nodes: heavyNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const heavyCapture = { nodes: captured.nodes, text: captured.text };
+  captured.nodes = savedNodes;
+  captured.text = savedText;
+
+  // (f) 被压缩过的会话：窗口里有 compaction 行 → 底部必须解释「压缩前的历史不在了」
+  const compactNodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'compaction', seq: 2, time: 2000, reason: '上下文超过阈值' },
+    { kind: 'compaction', seq: 3, time: 3000, reason: '再次压缩' },
+    { kind: 'tool-result', seq: 4, time: 4000, callId: 'c4', name: 'edit', args: { path: 'a.js' },
+      call: { name: 'edit', argsRaw: '{"path":"a.js"}' }, callTime: 3900, isError: false, content: '', subCalls: [] },
+  ];
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-compact',
+    useChat: (selector) => selector({ legacy: { nodes: compactNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const compactCapture = { nodes: captured.nodes, text: captured.text };
+
+  // (g) 历史被 DSH 修剪过：窗口里 seq 从 900 起（>1）→ 说明条 + 「加载更早的事件」按钮都要出现
+  const trimmedNodes = [
+    { kind: 'user', seq: 900, time: 1000, content: '继续' },
+    { kind: 'tool-result', seq: 901, time: 2000, callId: 'c901', name: 'edit', args: { path: 'a.js' },
+      call: { name: 'edit', argsRaw: '{"path":"a.js"}' }, callTime: 1900, isError: false, content: '', subCalls: [] },
+    { kind: 'tool-result', seq: 902, time: 3000, callId: 'c902', name: 'pwsh', args: { command: 'npm test' },
+      call: { name: 'pwsh', argsRaw: '{"command":"npm test"}' }, callTime: 2900, isError: false, content: '', subCalls: [] },
+  ];
+  effects.length = 0; // 丢掉前面几次渲染攒下的副作用，只跑这一次的
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-trimmed',
+    useChat: (selector) => selector({ legacy: { nodes: trimmedNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const trimmedCapture = { nodes: captured.nodes, text: captured.text };
+  // 真跑一次副作用，让组件里的 lastDiag effect 写进 window.__DSH_GITTREE_DEBUG__
+  flushEffects();
+  const trimmedDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  // (h) 普通会话：seq 从 1 起 → 说明条与按钮都不该出现
+  const plainNodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'tool-result', seq: 2, time: 2000, callId: 'c2', name: 'edit', args: { path: 'a.js' },
+      call: { name: 'edit', argsRaw: '{"path":"a.js"}' }, callTime: 1900, isError: false, content: '', subCalls: [] },
+  ];
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-plain',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const plainCapture = { nodes: captured.nodes, text: captured.text };
+
+  // (i) 实测会话（真实 DSH 上量到的）：窗口从第 9 条开始、中间被压缩剪掉 658 条
+  //     → firstSeq=9>1 仍显示「加载更早的事件」（是否死按钮只能点一次才知道），
+  //       说明条必须同时说清「缺了 658 条」与「补不回来」。
+  const bothSeqNodes = [
+    { kind: 'user', seq: 9, time: 1000, content: '继续' },
+    { kind: 'tool-result', seq: 10, time: 2000, callId: 'c10', name: 'edit', args: { path: 'a.js' },
+      call: { name: 'edit', argsRaw: '{"path":"a.js"}' }, callTime: 1900, isError: false, content: '', subCalls: [] },
+    // 9,10,669 → 缺口 658（把实测的 missing 原样复现）
+    { kind: 'tool-result', seq: 669, time: 3000, callId: 'c669', name: 'pwsh', args: { command: 'npm test' },
+      call: { name: 'pwsh', argsRaw: '{"command":"npm test"}' }, callTime: 2900, isError: false, content: '', subCalls: [] },
+  ];
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-both',
+    useChat: (selector) => selector({ legacy: { nodes: bothSeqNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const bothCapture = { nodes: captured.nodes, text: captured.text };
+
+  captured.nodes = savedNodes;
+  captured.text = savedText;
+
+  return {
+    opened, warned, captured: captured, heavyCapture: heavyCapture, compactCapture: compactCapture,
+    trimmedCapture: trimmedCapture, plainCapture: plainCapture, bothCapture: bothCapture, trimmedDiag: trimmedDiag,
+  };
 }
 
 let smokeResult = null;
@@ -454,7 +570,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 22;
+const EXTRA_TOTAL = 52;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -605,6 +721,28 @@ testExtra('渲染 smoke 的 a11y 与统计', () => {
   assert.ok(nodes.some((n) => n.props && n.props.role === 'tree'), '缺少 role="tree" 容器');
   assert.ok(nodes.some((n) => n.props && n.props.role === 'treeitem'), '缺少 role="treeitem" 的行');
   assert.ok(nodes.some((n) => n.props && n.props['data-gt'] === 'search'), '缺少搜索输入框 data-gt="search"');
+
+  // 重会话降档（需求 2.2 / 1.3）：行数砍到 HEAVY_MAX_ROWS、无流动光线、有 history-hint 说明条
+  const heavy = smokeResult.heavyCapture;
+  assert.ok(heavy, 'smoke 未渲染重会话');
+  const hintEl = heavy.nodes.find((n) => n.props && n.props['data-gt'] === 'history-hint');
+  assert.ok(hintEl, '重会话缺少 data-gt="history-hint" 说明条');
+  assert.equal(hintEl.props.role, 'status', '说明条应有 role="status"');
+  assert.equal(hintEl.props['data-level'], 'info', '说明条 data-level 应为 info');
+  assert.ok(heavy.text.join(' ').indexOf('降档') >= 0, '重会话说明条文案缺失');
+  const heavyRows = heavy.nodes.filter((n) => n.props && n.props.role === 'treeitem').length;
+  assert.equal(heavyRows, X.HEAVY_MAX_ROWS, '重会话行数应降到 ' + X.HEAVY_MAX_ROWS + '，实际 ' + heavyRows);
+  assert.ok(!heavy.nodes.some((n) => n.props && n.props.className === 'gt-beam'), '重会话不应画流动光线');
+
+  // 压缩过的会话（需求 1.2 / 1.3）：说明条必须给出「压缩 N 次 + 历史不在了」
+  const compact = smokeResult.compactCapture;
+  assert.ok(compact, 'smoke 未渲染压缩过的会话');
+  const cHint = compact.nodes.find((n) => n.props && n.props['data-gt'] === 'history-hint');
+  assert.ok(cHint, '压缩会话缺少 data-gt="history-hint" 说明条');
+  assert.equal(cHint.props.role, 'status', '压缩说明条应有 role="status"');
+  const cText = compact.text.join(' ');
+  assert.ok(cText.indexOf('压缩') >= 0, '压缩说明条文案缺失，实际: ' + cText.slice(0, 160));
+  assert.ok(cText.indexOf('2') >= 0, '压缩说明条没带上次数 2，实际: ' + cText.slice(0, 160));
 });
 
 /* 10. 搜索组合：matchEvent 过滤 + computeStats 精确对上 */
@@ -791,6 +929,369 @@ testExtra('导出文案键与顶栏按钮', () => {
   assert.ok(btn, '顶栏缺少 data-gt="export" 导出按钮');
   assert.equal(btn.props['aria-haspopup'], 'menu', '导出按钮应有 aria-haspopup="menu"');
   assert.ok(smokeResult.captured.text.join(' ').indexOf('导出') >= 0, '导出按钮文案缺失');
+});
+
+/* 23. appsNotice：source=example → info，中文文案讲清「示例配置」 */
+testExtra('appsNotice 示例配置给 info', () => {
+  const n = X.appsNotice({ source: 'example', apps: [{ id: 'github' }], error: null }, 'zh');
+  assert.ok(n, '示例配置应给出一条提示');
+  assert.equal(n.level, 'info');
+  assert.ok(n.text.indexOf('示例') >= 0, '中文文案应含「示例」，实际 ' + n.text);
+  assert.ok(n.text.indexOf('apps.example.json') >= 0, '文案应给出怎么改成自己的配置，实际 ' + n.text);
+});
+
+/* 24. appsNotice：en 文案是英文（含 example），未知语言按 zh 兜底 */
+testExtra('appsNotice en 文案含 example', () => {
+  const n = X.appsNotice({ source: 'example', apps: [], error: null }, 'en');
+  assert.ok(n, 'en 示例配置应给出一条提示');
+  assert.equal(n.level, 'info');
+  assert.ok(/example/i.test(n.text), 'en 文案应含 example，实际 ' + n.text);
+  assert.ok(!/[\u4e00-\u9fa5]/.test(n.text), 'en 文案不应出现中文，实际 ' + n.text);
+  const fallback = X.appsNotice({ source: 'example' }, 'fr');
+  assert.equal(fallback.level, 'info');
+  assert.ok(fallback.text.indexOf('示例') >= 0, '未知语言应按 zh 兜底，实际 ' + fallback.text);
+});
+
+/* 25. appsNotice：用户配置 / 无配置且没错误 → 不提示 */
+testExtra('appsNotice 正常来源不提示', () => {
+  assert.equal(X.appsNotice({ source: 'user', apps: [{ id: 'x' }], error: null }, 'zh'), null);
+  assert.equal(X.appsNotice({ source: 'none', apps: [], error: null }, 'zh'), null);
+  assert.equal(X.appsNotice({ source: 'user' }, 'en'), null);
+});
+
+/* 26. appsNotice：error 非空 → warn，且 warn 优先于 example */
+testExtra('appsNotice 解析失败给 warn 且优先', () => {
+  const n = X.appsNotice({ source: 'example', error: 'bad json' }, 'zh');
+  assert.ok(n, '解析失败应给出一条提示');
+  assert.equal(n.level, 'warn');
+  assert.ok(n.text.indexOf('bad json') >= 0, '文案应带上错误原文，实际 ' + n.text);
+  const en = X.appsNotice({ source: 'user', error: 'bad json' }, 'en');
+  assert.equal(en.level, 'warn');
+  assert.ok(/parse/i.test(en.text), 'en 解析失败文案应说明解析，实际 ' + en.text);
+  // error 只有空白 → 当成没有错误
+  assert.equal(X.appsNotice({ source: 'user', error: '   ' }, 'zh'), null);
+  // 非字符串 error 不当成错误（外部 JSON 可能给任意类型）
+  assert.equal(X.appsNotice({ source: 'example', error: 42 }, 'zh').level, 'info');
+  assert.equal(X.appsNotice({ source: 'user', error: 42 }, 'zh'), null);
+});
+
+/* 27. appsNotice：坏输入一律返回 null，绝不抛错 */
+testExtra('appsNotice 坏输入容错', () => {
+  assert.equal(X.appsNotice(null, 'zh'), null);
+  assert.equal(X.appsNotice(undefined, 'zh'), null);
+  assert.equal(X.appsNotice({}, 'zh'), null);
+  assert.doesNotThrow(() => X.appsNotice([], 'zh'));
+  assert.equal(X.appsNotice([], 'zh'), null);
+  assert.equal(X.appsNotice('example', 'zh'), null);
+  assert.equal(X.appsNotice(0, 'zh'), null);
+  assert.doesNotThrow(() => X.appsNotice({ source: 'example' }, null));
+});
+
+/* 28. appsNotice 文案键 zh/en 都存在（键集相等由第 1 条用例兜住） */
+testExtra('appsNotice 文案键齐备', () => {
+  ['appsNoticeExample', 'appsNoticeError', 'appsNoticeDismiss'].forEach((k) => {
+    assert.equal(typeof X.STRINGS.zh[k], 'string', 'zh 缺少 ' + k);
+    assert.equal(typeof X.STRINGS.en[k], 'string', 'en 缺少 ' + k);
+  });
+  assert.ok(X.STRINGS.zh.appsNoticeExample.indexOf('示例') >= 0, 'zh 示例文案不含「示例」');
+  assert.ok(X.t('zh', 'appsNoticeError', { error: 'x' }).indexOf('x') >= 0, 'zh 错误文案未插值');
+  assert.ok(X.t('en', 'appsNoticeError', { error: 'x' }).indexOf('x') >= 0, 'en 错误文案未插值');
+});
+
+/* ================= 压缩可见性 + 重会话降档 ================= */
+
+/* 29. buildRelayTree 数出窗口内的 compaction 次数 */
+testExtra('buildRelayTree 统计 compaction 次数', () => {
+  const nodes = [
+    toolResult(1, 1000, 'edit', { path: 'a.js' }),
+    { kind: 'compaction', seq: 2, time: 2000, reason: '上下文超过阈值' },
+    toolResult(3, 3000, 'edit', { path: 'b.js' }),
+    { kind: 'compaction', seq: 4, time: 4000, reason: '再次压缩' },
+    toolResult(5, 5000, 'edit', { path: 'c.js' }),
+  ];
+  const tree = X.buildRelayTree(nodes, [], []);
+  assert.equal(tree.compactions, 2, '应有 2 次压缩，实际 ' + tree.compactions);
+  // 压缩行本身仍按原语义画成 wait 行，rows/truncated 不受影响
+  assert.equal(tree.rows.filter((r) => r.glyph === 'wait').length, 2, '压缩行应仍是 wait 行');
+  assert.equal(tree.truncated, 0, '小会话不应截断');
+});
+
+/* 30. 没有 compaction 时是 0（不是 undefined / null） */
+testExtra('无 compaction 时次数为 0', () => {
+  assert.equal(X.buildRelayTree([toolResult(1, 1000, 'edit', { path: 'a.js' })], [], []).compactions, 0);
+  assert.equal(X.buildRelayTree([], [], []).compactions, 0);
+  // 演示数据里恰好有 1 条 compaction（顺带证明是真的在数，不是恒 0）
+  const demo = X.getDemoData();
+  assert.equal(X.buildRelayTree(demo.nodes, demo.runningCalls, demo.catalog).compactions, 1);
+});
+
+/* 31. 压缩优先：有压缩就只提压缩，不再提 truncated 的条数 */
+testExtra('historyHint 压缩优先且带次数', () => {
+  const zh = X.historyHint({ compactions: 3, truncated: 100 }, 'zh');
+  assert.ok(zh, '有压缩时必须给提示');
+  assert.equal(zh.level, 'info');
+  assert.ok(zh.text.indexOf('3') >= 0, '文案应含压缩次数 3，实际 ' + zh.text);
+  assert.equal(zh.text.indexOf('100'), -1, '压缩优先时不应再提 truncated=100，实际 ' + zh.text);
+});
+
+/* 32. 只有 truncated：交给现有 .gt-trunc 渲染 → 这里返回 null（同一件事只说一遍）。
+ *     理由：UI 里「⋯ 已折叠更早的 N 个事件」本来就是单独一行、带确切条数；historyHint 再写
+ *     一遍会同时出现两条提示。断言的是实际实现（返回 null），并在 UI 侧靠 showTrunc 去重。 */
+testExtra('historyHint 不重复 truncated 提示', () => {
+  assert.equal(X.historyHint({ compactions: 0, truncated: 100 }, 'zh'), null);
+  assert.equal(X.historyHint({ compactions: 0, truncated: 100 }, 'en'), null);
+});
+
+/* 33. 没有压缩、没有截断、单泳道且没子代理 → 静默 */
+testExtra('historyHint 普通会话返回 null', () => {
+  assert.equal(X.historyHint({ compactions: 0, truncated: 0, lanes: [1], catalogCount: 0 }, 'zh'), null);
+  assert.equal(X.historyHint({}, 'zh'), null);
+  assert.equal(X.historyHint(null, 'zh'), null);
+  assert.doesNotThrow(() => X.historyHint({ compactions: 'x', truncated: NaN, lanes: 'bad' }, 'en'));
+});
+
+/* 34. 文案双语：en 是英文（含 compact），zh 含「压缩」 */
+testExtra('historyHint 中英文案', () => {
+  const zh = X.historyHint({ compactions: 2 }, 'zh');
+  const en = X.historyHint({ compactions: 2 }, 'en');
+  assert.ok(zh.text.indexOf('压缩') >= 0, 'zh 文案应含「压缩」，实际 ' + zh.text);
+  assert.ok(/compact/i.test(en.text), 'en 文案应含 compact，实际 ' + en.text);
+  assert.ok(!/[一-龥]/.test(en.text), 'en 文案不应出现中文，实际 ' + en.text);
+  assert.ok(en.text.indexOf('2') >= 0, 'en 文案应含次数 2');
+});
+
+/* 35. 降档参数真的生效：maxRows 覆盖截断上限；默认仍是 MAX_ROWS；重会话给降档提示 */
+testExtra('maxRows 降档参数与降档提示', () => {
+  const nodes = [];
+  for (let i = 0; i < 400; i += 1) {
+    nodes.push(toolResult(i + 1, 1000 + i, 'edit', { path: 'f' + i + '.js' }));
+  }
+  const trim = X.buildRelayTree(nodes, [], [], null, [], 'zh', { maxRows: 5 });
+  assert.equal(trim.rows.length, 5, '降档后只应留 5 行，实际 ' + trim.rows.length);
+  assert.equal(trim.truncated, 395, 'truncated 应为 395，实际 ' + trim.truncated);
+  // 不传 options 时仍是原上限（回归保护）
+  const full = X.buildRelayTree(nodes, [], [], null, [], 'zh');
+  assert.equal(full.rows.length, 400, '默认上限下 400 行不该被截');
+  assert.equal(full.truncated, 0);
+  // 节点数过阈值 → 提示「会话很大，行数上限 N 行」
+  const heavyHint = X.historyHint({
+    compactions: 0, truncated: 900, lanes: [1], catalogCount: 0,
+    nodes: new Array(X.HEAVY_NODES + 1),
+  }, 'zh');
+  assert.ok(heavyHint, '重会话应给降档提示');
+  assert.ok(heavyHint.text.indexOf(String(X.HEAVY_MAX_ROWS)) >= 0,
+    '降档文案应含行数上限 ' + X.HEAVY_MAX_ROWS + '，实际 ' + heavyHint.text);
+});
+
+/* ================= seq 缺口：历史被压缩修剪的可见证据 =================
+ * 为什么改判据：compaction 节点不进 chat store，真实会话里 tree.compactions 永远是 0。
+ * DSH 修剪旧记录后窗口里节点的 seq 会从大数开始、中间可能有空洞 —— 这是唯一可观测信号。
+ */
+
+/* 36. 窗口从第 500 条开始、连续无洞 → firstSeq=500 且 missing=0 */
+testExtra('buildRelayTree history.firstSeq 与无缺口', () => {
+  const nodes = [
+    toolResult(500, 1000, 'edit', { path: 'a.js' }),
+    toolResult(501, 2000, 'edit', { path: 'b.js' }),
+    toolResult(502, 3000, 'edit', { path: 'c.js' }),
+  ];
+  const tree = X.buildRelayTree(nodes, [], []);
+  assert.ok(tree.history, '应给出 history');
+  assert.equal(tree.history.firstSeq, 500, 'firstSeq 应为 500，实际 ' + tree.history.firstSeq);
+  assert.equal(tree.history.lastSeq, 502, 'lastSeq 应为 502');
+  assert.equal(tree.history.missing, 0, '连续 seq 的 missing 应为 0，实际 ' + tree.history.missing);
+});
+
+/* 37. 中间有洞 → 缺口求和（510 - 501 - 1 = 8） */
+testExtra('buildRelayTree history 缺口求和', () => {
+  const nodes = [
+    toolResult(500, 1000, 'edit', { path: 'a.js' }),
+    toolResult(501, 2000, 'edit', { path: 'b.js' }),
+    toolResult(510, 3000, 'edit', { path: 'c.js' }),
+  ];
+  const tree = X.buildRelayTree(nodes, [], []);
+  assert.ok(tree.history, '应给出 history');
+  assert.equal(tree.history.missing, 8, 'missing 应为 8，实际 ' + tree.history.missing);
+});
+
+/* 38. 一个有效 seq 都没有 → history 为 null（不抛错）；坏形状节点也不能炸 */
+testExtra('buildRelayTree 无 seq 时 history 为 null', () => {
+  const nodes = [
+    { kind: 'user', time: 1000, content: 'hi' },
+    { kind: 'assistant', time: 2000, turn: 1, step: 1, blocks: [{ kind: 'text', text: 'ok' }] },
+    null,
+    42,
+  ];
+  let tree = null;
+  assert.doesNotThrow(() => { tree = X.buildRelayTree(nodes, [], []); });
+  assert.equal(tree.history, null, '没有有效 seq 时 history 必须为 null');
+  // 空输入同理
+  assert.equal(X.buildRelayTree([], [], []).history, null);
+});
+
+/* 39. firstSeq > 1 就提示（即使没有缺口），且文案带真实 firstSeq */
+testExtra('historyHint 按 firstSeq 提示历史被修剪', () => {
+  const hint = X.historyHint({ history: { firstSeq: 500, lastSeq: 502, missing: 0 } }, 'zh');
+  assert.ok(hint, 'firstSeq=500 时必须提示');
+  assert.equal(hint.level, 'info');
+  assert.ok(hint.text.indexOf('500') >= 0, '文案应含真实 firstSeq 500，实际 ' + hint.text);
+  assert.ok(hint.text.indexOf('压缩') >= 0, '文案应说明「压缩」，实际 ' + hint.text);
+  // 缺口 > 0 时也要带上缺口数
+  const withGap = X.historyHint({ history: { firstSeq: 500, lastSeq: 510, missing: 8 } }, 'zh');
+  assert.ok(withGap && withGap.text.indexOf('8') >= 0, '缺口数应出现在文案里，实际 ' + (withGap && withGap.text));
+  // en 也要是英文
+  const en = X.historyHint({ history: { firstSeq: 500, missing: 0 } }, 'en');
+  assert.ok(/500/.test(en.text) && /prune|compact/i.test(en.text), 'en 文案不对: ' + en.text);
+  assert.ok(!/[一-龥]/.test(en.text), 'en 文案不应出现中文: ' + en.text);
+});
+
+/* 40. 窗口从第 1 条开始 + heavy → 走降档文案（seq 判据不误报） */
+testExtra('historyHint 从头开始的重会话走降档', () => {
+  const hint = X.historyHint({ history: { firstSeq: 1, lastSeq: 3, missing: 0 }, heavy: true }, 'zh');
+  assert.ok(hint, '重会话应给提示');
+  assert.equal(hint.level, 'info');
+  assert.ok(hint.text.indexOf('降档') >= 0, '文案应含「降档」，实际 ' + hint.text);
+  assert.equal(hint.text.indexOf('压缩'), -1, '从头开始的会话不该说「压缩」，实际 ' + hint.text);
+});
+
+/* 41. history=null + truncated>0 → 交给既有 .gt-trunc，不重复提示 */
+testExtra('historyHint 不重复 truncated 且无 history 时静默', () => {
+  assert.equal(X.historyHint({ history: null, compactions: 0, truncated: 50, lanes: [1], catalogCount: 0 }, 'zh'), null);
+  assert.equal(X.historyHint({ history: undefined, compactions: 0, truncated: 50 }, 'en'), null);
+});
+
+/* 42. 渲染 smoke：seq 从 900 起 → 说明条出现且文案含「压缩」/900 */
+testExtra('渲染 smoke 见证 seq 起点 900 的说明条', () => {
+  const truck = smokeResult && smokeResult.trimmedCapture;
+  assert.ok(truck, 'smoke 未渲染「历史被修剪」的会话');
+  const hintEl = truck.nodes.find((n) => n.props && n.props['data-gt'] === 'history-hint');
+  assert.ok(hintEl, '缺少 data-gt="history-hint" 说明条');
+  assert.equal(hintEl.props.role, 'status', '说明条应有 role="status"');
+  assert.equal(hintEl.props['data-level'], 'info', '说明条 data-level 应为 info');
+  const text = truck.text.join(' ');
+  assert.ok(text.indexOf('压缩') >= 0, '文案应含「压缩」，实际: ' + text.slice(0, 200));
+  assert.ok(text.indexOf('900') >= 0, '文案应含 firstSeq 900，实际: ' + text.slice(0, 200));
+});
+
+/* 43. 渲染 smoke：同一份数据里必须有真能点回来的「加载更早的事件」按钮 */
+testExtra('渲染 smoke 出现加载更早按钮', () => {
+  const truck = smokeResult && smokeResult.trimmedCapture;
+  assert.ok(truck, 'smoke 未渲染「历史被修剪」的会话');
+  const btn = truck.nodes.find((n) => n.props && n.props['data-gt'] === 'load-earlier');
+  assert.ok(btn, '缺少 data-gt="load-earlier" 按钮');
+  assert.equal(btn.type, 'button', '加载更早应是 button');
+  assert.equal(btn.props.type, 'button');
+  assert.equal(typeof btn.props.onClick, 'function', '按钮必须有 onClick（复用 loadOlder）');
+  const labels = truck.text.join(' ');
+  assert.ok(labels.indexOf('加载更早的事件') >= 0, '按钮文案缺失，实际: ' + labels.slice(0, 200));
+});
+
+/* 44. 渲染 smoke：seq 从 1 起的普通会话 → 说明条与按钮都不出现 */
+testExtra('渲染 smoke 普通会话不出现说明条与按钮', () => {
+  const plain = smokeResult && smokeResult.plainCapture;
+  assert.ok(plain, 'smoke 未渲染普通会话');
+  assert.ok(!plain.nodes.some((n) => n.props && n.props['data-gt'] === 'history-hint'),
+    '普通会话不该有 history-hint 说明条');
+  assert.ok(!plain.nodes.some((n) => n.props && n.props['data-gt'] === 'load-earlier'),
+    '普通会话不该有 load-earlier 按钮');
+});
+
+/* 45. 调试出口：lastDiag 真的写进了 window.__DSH_GITTREE_DEBUG__（真实环境只能靠它验） */
+testExtra('lastDiag 暴露 seq 判据结论', () => {
+  const d = smokeResult && smokeResult.trimmedDiag;
+  assert.ok(d, 'lastDiag 没被写入（effect 没跑或调试口不可写）');
+  assert.equal(d.nodeCount, 3, 'nodeCount 应为 3，实际 ' + d.nodeCount);
+  assert.equal(d.firstSeq, 900, 'firstSeq 应为 900，实际 ' + d.firstSeq);
+  assert.equal(d.lastSeq, 902, 'lastSeq 应为 902，实际 ' + d.lastSeq);
+  assert.equal(d.missing, 0, 'missing 应为 0，实际 ' + d.missing);
+  assert.equal(d.heavy, false, 'heavy 应为 false');
+  assert.ok(typeof d.hint === 'string' && d.hint.indexOf('900') >= 0,
+    'lastDiag.hint 应是带 firstSeq 的文案，实际 ' + d.hint);
+});
+
+/* ================= 46–52：「可翻页缺失」vs「压缩修剪缺失」 =================
+ * 实测背景：会话「文件管理器被反复打开」（107 次压缩）窗口 firstSeq=9、missing=658。
+ * firstSeq=9 说明更早的页可能还在；658 说明窗口中间被压缩剪掉了一大段 —— 翻页补不回来。
+ * 静态判据分不出「还有更早页」和「死按钮」，所以两者都出现时给按钮试一次（3s 无增长 →
+ * 终态 noMore）；pruned（窗口从第 1 条开始）则根本不该说「还能往回翻」。
+ */
+
+/* 46. missingKind 四态里的 none / paged / pruned */
+testExtra('missingKind 四态：null/无缺口从头 → none；firstSeq>1 → paged；内部缺口 → pruned', () => {
+  assert.equal(X.missingKind(null), 'none', 'null 应为 none');
+  assert.equal(X.missingKind(undefined), 'none', 'undefined 应为 none');
+  assert.equal(X.missingKind([]), 'none', '数组不是 history，应为 none');
+  assert.equal(X.missingKind({ firstSeq: 1, missing: 0 }), 'none', '从第 1 条开始且无缺口应为 none');
+  assert.equal(X.missingKind({ firstSeq: 500, missing: 0 }), 'paged', 'firstSeq>1 且无缺口应为 paged');
+  assert.equal(X.missingKind({ firstSeq: 1, missing: 50 }), 'pruned', '窗口从第 1 条开始但内部有缺口应为 pruned');
+});
+
+/* 47. 实测会话（firstSeq=9 / missing=658，107 次压缩）→ both */
+testExtra('missingKind 实测会话 firstSeq=9/missing=658 → both', () => {
+  assert.equal(X.missingKind({ firstSeq: 9, lastSeq: 950, missing: 658 }), 'both',
+    '9>1 且 658>0 必须判为 both（可翻页 + 被修剪同时成立）');
+});
+
+/* 48. both：文案必须如实说「补不回来」并带真实缺失条数 658 */
+testExtra('historyHint 实测会话说「补不回来」且带 658', () => {
+  const hint = X.historyHint({ history: { firstSeq: 9, lastSeq: 950, missing: 658 } }, 'zh');
+  assert.ok(hint, 'both 必须给说明条');
+  assert.equal(hint.level, 'info');
+  assert.ok(hint.text.indexOf('补不回来') >= 0, '文案应说明补不回来，实际: ' + hint.text);
+  assert.ok(hint.text.indexOf('658') >= 0, '文案应带缺失条数 658，实际: ' + hint.text);
+  // 反过来：真正的 pruned（窗口从第 1 条开始）才是「没有任何可翻页」——不该说还能往回翻
+  const pruned = X.historyHint({ history: { firstSeq: 1, missing: 50 } }, 'zh');
+  assert.ok(pruned && pruned.text.indexOf('补不回来') >= 0, 'pruned 也应说补不回来，实际: ' + (pruned && pruned.text));
+  assert.equal(pruned.text.indexOf('还能往回翻'), -1,
+    'pruned 没有可翻页，不该说「还能往回翻」，实际: ' + pruned.text);
+});
+
+/* 49. paged（firstSeq=500 / missing=0）才提示「还能往回翻」，且不该出现「补不回来」 */
+testExtra('historyHint paged 才提示「还能往回翻」', () => {
+  const paged = X.historyHint({ history: { firstSeq: 500, missing: 0 } }, 'zh');
+  assert.ok(paged, 'paged 必须给说明条');
+  assert.ok(paged.text.indexOf('500') >= 0, '文案应含 firstSeq 500，实际: ' + paged.text);
+  assert.ok(paged.text.indexOf('还能往回翻') >= 0, 'paged 应说明还能往回翻，实际: ' + paged.text);
+  assert.equal(paged.text.indexOf('补不回来'), -1, 'paged 没有缺口，不该说补不回来，实际: ' + paged.text);
+  const en = X.historyHint({ history: { firstSeq: 500, missing: 0 } }, 'en');
+  assert.ok(/page further back/i.test(en.text), 'en paged 文案不对: ' + en.text);
+  assert.ok(!/[\u4e00-\u9fa5]/.test(en.text), 'en 文案不该出现中文: ' + en.text);
+});
+
+/* 50. noMore：探测过「点了也翻不动」→ 终态句替换「还能往回翻」（如实反馈的核心） */
+testExtra('historyHint noMore 走终态文案', () => {
+  const dead = X.historyHint({ history: { firstSeq: 9, lastSeq: 950, missing: 658 }, noMore: true }, 'zh');
+  assert.ok(dead, 'noMore 时必须给说明条');
+  assert.ok(dead.text.indexOf('没有更早的可加载页') >= 0, '终态句缺失，实际: ' + dead.text);
+  assert.equal(dead.text.indexOf('还能往回翻'), -1, '终态后不该再说还能往回翻，实际: ' + dead.text);
+  assert.ok(dead.text.indexOf('658') >= 0, '终态文案仍应带缺失条数 658，实际: ' + dead.text);
+});
+
+/* 51. 渲染 smoke：实测会话 firstSeq=9/missing=658 → 说明条出现，且 firstSeq>1 → 按钮仍在 */
+testExtra('渲染 smoke firstSeq=9/missing=658 出现说明条与按钮', () => {
+  const both = smokeResult && smokeResult.bothCapture;
+  assert.ok(both, 'smoke 未渲染 firstSeq=9/missing=658 的会话');
+  const hintEl = both.nodes.find((n) => n.props && n.props['data-gt'] === 'history-hint');
+  assert.ok(hintEl, '缺少 data-gt="history-hint" 说明条');
+  const btn = both.nodes.find((n) => n.props && n.props['data-gt'] === 'load-earlier');
+  assert.ok(btn, 'firstSeq=9>1 必须给出「加载更早的事件」按钮（是否死按钮靠点一次探测）');
+  assert.equal(btn.type, 'button', '加载更早应是 button');
+  assert.equal(btn.props.disabled, false, '还没探测过，按钮不该一开始就 disabled');
+  const text = both.text.join(' ');
+  assert.ok(text.indexOf('658') >= 0, '说明条应带缺失条数 658，实际: ' + text.slice(0, 260));
+  assert.ok(text.indexOf('补不回来') >= 0, '说明条应说明补不回来，实际: ' + text.slice(0, 260));
+});
+
+/* 52. 渲染 smoke：普通会话 firstSeq=1/missing=0 → 说明条与按钮都不出现 */
+testExtra('渲染 smoke 普通会话说明条与按钮都不出现', () => {
+  const plain = smokeResult && smokeResult.plainCapture;
+  assert.ok(plain, 'smoke 未渲染普通会话');
+  assert.ok(!plain.nodes.some((n) => n.props && n.props['data-gt'] === 'history-hint'),
+    '普通会话不该有 history-hint 说明条');
+  assert.ok(!plain.nodes.some((n) => n.props && n.props['data-gt'] === 'load-earlier'),
+    '普通会话不该有 load-earlier 按钮');
+  const text = plain.text.join(' ');
+  assert.equal(text.indexOf('补不回来'), -1, '普通会话不该出现「补不回来」');
 });
 
 if (extraFailures.length) {
