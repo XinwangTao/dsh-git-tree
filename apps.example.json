@@ -1,0 +1,32 @@
+{
+  "$comment": "GitTree 上方工具条的脱敏示例：本仓库不带任何本机路径。复制一份为 apps.json（同目录，已被 .gitignore 排除）再改成自己的，字段说明见 docs/APPS.md。",
+  "apps": [
+    {
+      "id": "github",
+      "label": "GitHub",
+      "kind": "url",
+      "target": "https://github.com/XinwangTao/dsh-git-tree",
+      "color": "#24292f",
+      "glyph": "GH",
+      "note": "改成你自己的仓库地址；任意 https 链接都可以，点一下就在默认浏览器打开"
+    },
+    {
+      "id": "workspace",
+      "label": "Workspace",
+      "kind": "dir",
+      "target": "{cwd}",
+      "color": "#F59E0B",
+      "glyph": "⌂",
+      "note": "{cwd} 会替换成当前工作区目录，用资源管理器 / 访达 / 文件管理器打开；这条不依赖任何本机软件，最稳"
+    },
+    {
+      "id": "docs",
+      "label": "Docs",
+      "kind": "url",
+      "target": "https://github.com/XinwangTao/dsh-git-tree/blob/main/README.md",
+      "color": "#10B981",
+      "glyph": "DOC",
+      "note": "文档入口示例：把任何 https 链接放进来都能用"
+    }
+  ]
+}

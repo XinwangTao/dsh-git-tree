@@ -1,6 +1,7 @@
 /**
  * GitTree「上方工具条」的 Host 半边：
  *  - GET  /git-tree/apps      → 当前允许的工具条条目（**不含可执行命令**，只含展示信息）
+ *  - GET  /git-tree/health    → 当前配置来源/条数/错误/插件版本（排查空工具条用）
  *  - POST /git-tree/launch    → 按 id 启动一个已配置的软件/项目/链接
  *  - GET  /git-tree/icon/<id> → 该条目的自定义图标（apps.json 里 icon 指向的文件）
  *
@@ -22,12 +23,28 @@ export const inject = ['webServer', 'connection']
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CONFIG_PATH = join(HERE, 'apps.json')
+/** 新装的人还没有 apps.json；回退到脱敏示例，至少工具条上有能点的东西和配置说明。 */
+const EXAMPLE_PATH = join(HERE, 'apps.example.json')
+const PACKAGE_PATH = join(HERE, 'package.json')
 const ICON_DIR = join(HERE, 'icons')
 const ROUTE = '/git-tree'
 const MAX_BODY = 16 * 1024
 
-/** 配置缓存（按 mtime 失效，改 apps.json 不用重启）。 */
-let cached = { mtime: 0, apps: [] }
+/** 配置缓存（按 路径 + mtime 失效：先读到示例、之后新建 apps.json 也必须马上生效）。 */
+let cached = { path: null, mtime: 0, apps: [] }
+
+/** 最近一次解析失败；成功解析后清 null。/apps 与 /health 把它透出去，免得「工具条是空的」没有理由。 */
+let lastError = null
+
+/** 插件版本（/health 用来确认当前加载的是哪一版）；package.json 读不到就给 null，不让健康检查本身失败。 */
+const VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(PACKAGE_PATH, 'utf8'))
+    return typeof pkg.version === 'string' ? pkg.version : null
+  } catch {
+    return null
+  }
+})()
 
 const KINDS = new Set(['url', 'exe', 'dir', 'shell', 'file'])
 
@@ -59,24 +76,31 @@ function readProjects(item) {
   return out
 }
 
-/** 读取并规范化 apps.json；坏条目直接跳过，不让一条写错拖垮整条工具条。 */
-function readApps() {
-  let stat
-  try {
-    stat = statSync(CONFIG_PATH)
-  } catch {
-    cached = { mtime: 0, apps: [] }
-    return cached.apps
-  }
-  if (stat.mtimeMs === cached.mtime) return cached.apps
+/** 决定这次读哪个文件：用户配置优先，其次脱敏示例，都没有就是空工具条。 */
+export function resolveAppsFile() {
+  if (existsSync(CONFIG_PATH)) return { path: CONFIG_PATH, source: 'user' }
+  if (existsSync(EXAMPLE_PATH)) return { path: EXAMPLE_PATH, source: 'example' }
+  return { path: null, source: 'none' }
+}
+
+/**
+ * 读一个配置文件并规范化；坏条目直接跳过，不让一条写错拖垮整条工具条。
+ * JSON 坏掉或顶层结构不对时记 lastError 并返回空数组：这里抛出去会让整个插件加载失败。
+ */
+function readAppsFrom(path) {
   let raw
   try {
-    raw = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
-  } catch {
-    cached = { mtime: stat.mtimeMs, apps: [] }
-    return cached.apps
+    raw = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error) {
+    lastError = { path, message: error instanceof Error ? error.message : String(error) }
+    return []
   }
-  const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.apps) ? raw.apps : [])
+  const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.apps) ? raw.apps : null)
+  if (!list) {
+    lastError = { path, message: '顶层必须是数组或 { "apps": [...] }' }
+    return []
+  }
+  lastError = null
   const seen = new Set()
   const apps = []
   for (const item of list) {
@@ -102,8 +126,38 @@ function readApps() {
       note: typeof item.note === 'string' ? item.note : '',
     })
   }
-  cached = { mtime: stat.mtimeMs, apps }
   return apps
+}
+
+/** 读取当前生效的工具条配置（用户配置缺失时自动回退到示例）。 */
+function readApps() {
+  const resolved = resolveAppsFile()
+  if (!resolved.path) {
+    cached = { path: null, mtime: 0, apps: [] }
+    lastError = null
+    return cached.apps
+  }
+  let stat
+  try {
+    stat = statSync(resolved.path)
+  } catch {
+    cached = { path: resolved.path, mtime: 0, apps: [] }
+    lastError = { path: resolved.path, message: '配置文件读取失败' }
+    return cached.apps
+  }
+  // path 必须一起比：否则先读到示例、之后才建 apps.json 时会一直拿到示例的缓存
+  if (cached.path === resolved.path && stat.mtimeMs === cached.mtime) return cached.apps
+  const apps = readAppsFrom(resolved.path)
+  cached = { path: resolved.path, mtime: stat.mtimeMs, apps }
+  return apps
+}
+
+/** 一次拿齐路由要用的三样东西，保证 source/error 与 apps 来自同一次解析。 */
+function appsSnapshot() {
+  const apps = readApps()
+  // cached.path 就是这次真正读到的文件，比再问一次磁盘更可靠
+  const source = cached.path === CONFIG_PATH ? 'user' : (cached.path === EXAMPLE_PATH ? 'example' : 'none')
+  return { apps, source, error: lastError ? lastError.message : null }
 }
 
 /** 只把展示字段发给浏览器（命令与项目绝对路径永远不出 Host）。 */
@@ -258,7 +312,7 @@ function runApp(app, context, payload) {
 }
 
 /**
- * Host 插件体：注册三条路由。
+ * Host 插件体：注册四条路由。
  * @param ctx Cordis 上下文（webServer / connection 由 inject 保证）。
  */
 export function apply(ctx) {
@@ -279,9 +333,22 @@ export function apply(ctx) {
     handler: async (req, res) => {
       if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
-      sendJson(res, 200, { apps: readApps().map(publicApp) })
+      const { apps, source, error } = appsSnapshot()
+      // apps 字段保持不变（客户端与老测试依赖它）；source/error 让「为什么是空的」可解释
+      sendJson(res, 200, { apps: apps.map(publicApp), source, error })
     },
   }), 'git-tree: GET /git-tree/apps')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: `${ROUTE}/health`,
+    handler: async (req, res) => {
+      if (fence(req, res)) return
+      if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
+      const { apps, source, error } = appsSnapshot()
+      sendJson(res, 200, { ok: true, source, count: apps.length, error, version: VERSION })
+    },
+  }), 'git-tree: GET /git-tree/health')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
