@@ -33,8 +33,10 @@ const ICON_ROOT = resolve(ICON_DIR) + sep
 const ROUTE = '/git-tree'
 const MAX_BODY = 16 * 1024
 
-/** 配置缓存（按 路径 + mtime 失效：先读到示例、之后新建 apps.json 也必须马上生效）。 */
-let cached = { path: null, mtime: 0, apps: [] }
+/** 配置缓存（按 路径 + mtime + size 失效：先读到示例、之后新建 apps.json 也必须马上生效）。
+ *  为什么加 size：mtime 只有毫秒精度，同一毫秒内两次改写（测试里连写两次配置就是这种情况，
+ *  CI 的快盘上真的会撞上）会命中旧缓存，表现为「刚写进去的条目 404」。size 变化能挡住绝大多数。 */
+let cached = { path: null, mtime: 0, size: -1, apps: [] }
 
 /** 最近一次解析失败；成功解析后清 null。/apps 与 /health 把它透出去，免得「工具条是空的」没有理由。 */
 let lastError = null
@@ -136,7 +138,7 @@ function readAppsFrom(path) {
 function readApps() {
   const resolved = resolveAppsFile()
   if (!resolved.path) {
-    cached = { path: null, mtime: 0, apps: [] }
+    cached = { path: null, mtime: 0, size: -1, apps: [] }
     lastError = null
     return cached.apps
   }
@@ -144,14 +146,16 @@ function readApps() {
   try {
     stat = statSync(resolved.path)
   } catch {
-    cached = { path: resolved.path, mtime: 0, apps: [] }
+    cached = { path: resolved.path, mtime: 0, size: -1, apps: [] }
     lastError = { path: resolved.path, message: '配置文件读取失败' }
     return cached.apps
   }
   // path 必须一起比：否则先读到示例、之后才建 apps.json 时会一直拿到示例的缓存
-  if (cached.path === resolved.path && stat.mtimeMs === cached.mtime) return cached.apps
+  if (cached.path === resolved.path && stat.mtimeMs === cached.mtime && stat.size === cached.size) {
+    return cached.apps
+  }
   const apps = readAppsFrom(resolved.path)
-  cached = { path: resolved.path, mtime: stat.mtimeMs, apps }
+  cached = { path: resolved.path, mtime: stat.mtimeMs, size: stat.size, apps }
   return apps
 }
 

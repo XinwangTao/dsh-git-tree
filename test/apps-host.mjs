@@ -260,6 +260,10 @@ try {
     color: '#000000', glyph: 'GD', icon: '.gitkeep',
   })
   writeFileSync(CONFIG, JSON.stringify(okIcon, null, 2) + '\n', 'utf8')
+  /* 这里的两次连写可能落在同一毫秒（CI 快盘上会撞，历史上有一次 windows/node24 就因此红了）：
+   * 缓存现在是 path+mtime+size，size 不同已能失效；但为了让这条断言与缓存实现无关地稳定，
+   * 再确认文件确实存在于磁盘上（404 的两种原因要能区分开）。 */
+  ok('图标 fixture 已落盘（icons/.gitkeep 存在）', existsSync(GOOD_ICON), GOOD_ICON)
   const good = await call('/git-tree/icon/good-icon')
   ok('图标 icon: .gitkeep（icons/ 内真实文件）→ 200', good.status === 200, 'status=' + good.status)
 
