@@ -1,0 +1,18 @@
+# 文本文件统一 LF 入库，Windows 检出时也保持 LF（插件是 JS + JSON，没有需要 CRLF 的构建产物）。
+* text=auto eol=lf
+
+# 明确按文本处理
+*.js    text eol=lf
+*.mjs   text eol=lf
+*.json  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.md    text eol=lf
+*.svg   text eol=lf
+
+# 二进制资源不做换行转换
+*.png   binary
+*.jpg   binary
+*.webm  binary
+*.mp4   binary
+*.3mf   binary

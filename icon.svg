@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="GitTree">
+  <rect x="0.5" y="0.5" width="63" height="63" rx="14" fill="#14161a" stroke="#2c323c"/>
+  <path d="M13 10 V54" fill="none" stroke="#3B82F6" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M13 19 C 20 19 31 20 31 25 V54" fill="none" stroke="#8B5CF6" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M13 36 C 26 36 49 37 49 42" fill="none" stroke="#10B981" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="13" cy="14" r="3.2" fill="#14161a" stroke="#e8eaed" stroke-width="2"/>
+  <circle cx="13" cy="46" r="7" fill="#e8eaed" opacity="0.14"/>
+  <circle cx="13" cy="46" r="3.2" fill="#e8eaed"/>
+  <circle cx="49" cy="46.4" r="4.4" fill="#14161a" stroke="#22c55e" stroke-width="2"/>
+  <path d="M46.6 46.6 L48.4 48.7 L51.6 44" fill="none" stroke="#22c55e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

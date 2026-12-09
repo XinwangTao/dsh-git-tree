@@ -1,0 +1,31 @@
+# 本机个人配置：apps.json 里是每个人自己的软件路径，绝不进公开仓库。
+# 仓库里只保留脱敏的 apps.example.json（Host 在缺少 apps.json 时回退到它）。
+apps.json
+
+# 依赖与构建产物（插件本身零构建，这里只是防误提交）
+node_modules/
+pnpm-lock.yaml
+package-lock.json
+
+# 安装脚本与本地验证留下的备份
+*.bak-*
+*.bak
+
+# 运行时/证据产物
+docs/shots/*.webm
+docs/shots/*.mp4
+_verify/
+out/
+
+# 编辑器与系统
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
+
+# 日志
+*.log
+npm-debug.log*
