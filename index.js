@@ -4,6 +4,8 @@
  *  - GET  /git-tree/health    → 当前配置来源/条数/错误/插件版本（排查空工具条用）
  *  - POST /git-tree/launch    → 按 id 启动一个已配置的软件/项目/链接
  *  - GET  /git-tree/icon/<id> → 该条目的自定义图标（apps.json 里 icon 指向的文件）
+ *  - GET  /git-tree/sessions  → 本机会话清单（带轻量统计，只读）
+ *  - GET  /git-tree/stats?sessionId=<id> → 单个会话的统计（只读）
  *
  * 为什么 Host 端要有一份：浏览器里点一下不能直接拉起本机程序，
  * 必须由 Host 执行；同时「能启动什么」只在磁盘配置里，请求体只送 id，
@@ -11,9 +13,12 @@
  */
 
 import { spawn } from 'node:child_process'
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import zlib from 'node:zlib'
 
 /** Cordis 插件名。 */
 export const name = 'git-tree-apps'
@@ -318,8 +323,314 @@ function runApp(app, context, payload) {
   return { ok: true, launched: { app: app.label, path: cwd || target } }
 }
 
+// ── 会话清单 / 单会话统计（只读；这类信息只有 Host 半边拿得到） ─────────────────
+// 落盘格式：<root>/<项目 hash>/<sessionId>/session*.jsonl.zstd，且每次 append 各成一帧。
+// Node 的 createZstdDecompress 与 zstdDecompressSync 都只吃第一帧（30MB 的文件只出 248 字节），
+// 所以这里按 zstd 魔数切帧、逐帧解压。实测 30MB / 17111 帧 / 30688 条记录约 0.85 秒。
+const SESSIONS_CACHE_MS = 30 * 1000                 // 结果缓存 30 秒（键是 root）
+const SESSIONS_LIMIT = 200                          // 按 mtime 降序最多取 200 个会话
+const SESSIONS_BUDGET_MS = 8 * 1000                 // 解压总预算；超时的会话字段一律 null
+const SESSIONS_CONCURRENCY = 4                      // 同时处理的会话数上限
+const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/           // 防目录穿越：sessionId 只允许这几种字符
+const SESSION_FILE_RE = /^session.*\.jsonl(?:\.zstd)?$/i
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+/** Node < 22.15 没有 zstd 就只统计不解压（字段全体 null + partial），绝不伪造成 0。 */
+const zstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? zlib.zstdDecompressSync : null
+
+/** 会话根：默认 ~/.dsh/sessions。测试用 GITTREE_SESSIONS_ROOT 指到临时目录，生产不受影响。 */
+export function sessionsRoot() {
+  const override = process.env.GITTREE_SESSIONS_ROOT
+  if (typeof override === 'string' && override.trim()) return resolve(override.trim())
+  return join(homedir(), '.dsh', 'sessions')
+}
+
+/** 单个会话目录里属于会话的文件（session*.jsonl / session*.jsonl.zstd）。 */
+function sessionFiles(dir) {
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return [] // 空目录 / 读不了：当成「没有可读文件」，不是错误
+  }
+  const files = []
+  for (const entry of entries) {
+    if (!entry.isFile() || !SESSION_FILE_RE.test(entry.name)) continue
+    const path = join(dir, entry.name)
+    try {
+      const stat = statSync(path)
+      files.push({ path, size: stat.size, mtime: stat.mtimeMs, zstd: /\.zstd$/i.test(entry.name) })
+    } catch {
+      // 与写入方并发、文件刚被删：跳过这一份，不让整条清单失败
+    }
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path))
+  return files
+}
+
+function makeSession(id, project, dir, files) {
+  let fallback = 0
+  if (!files.length) {
+    try {
+      fallback = statSync(dir).mtimeMs
+    } catch {
+      fallback = 0
+    }
+  }
+  return {
+    id,
+    project,
+    dir,
+    files,
+    bytes: files.reduce((sum, file) => sum + file.size, 0),
+    mtime: files.length ? files.reduce((max, file) => Math.max(max, file.mtime), 0) : fallback,
+    title: null,
+    records: null,
+    compactions: null,
+    toolCalls: null,
+  }
+}
+
+/** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。 */
+function publicSession(session) {
+  return {
+    id: session.id,
+    project: session.project,
+    title: session.title,
+    mtime: session.mtime,
+    bytes: session.bytes,
+    records: session.records,
+    compactions: session.compactions,
+    toolCalls: session.toolCalls,
+  }
+}
+
 /**
- * Host 插件体：注册四条路由。
+ * 枚举会话目录。根下每一层是「项目 hash」，再下一层才是会话目录；
+ * 也容忍会话直接躺在根下（有会话文件才算，空目录不会被误判成会话）。
+ */
+function listSessionDirs(root) {
+  let top
+  try {
+    top = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return { list: [], missing: true }
+  }
+  const list = []
+  for (const entry of top) {
+    if (!entry.isDirectory()) continue
+    const dir = join(root, entry.name)
+    const own = sessionFiles(dir)
+    if (own.length) {
+      list.push(makeSession(entry.name, '', dir, own))
+      continue
+    }
+    let subs
+    try {
+      subs = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const sub of subs) {
+      if (!sub.isDirectory()) continue
+      const sessionDir = join(dir, sub.name)
+      list.push(makeSession(sub.name, entry.name, sessionDir, sessionFiles(sessionDir)))
+    }
+  }
+  return { list, missing: false }
+}
+
+/** 第一条 user/message 的文本前 80 字；取不到就给 null（不编标题）。 */
+function titleOf(record) {
+  const data = record && record.data
+  if (!data || typeof data !== 'object') return null
+  const content = Array.isArray(data.content) ? data.content : []
+  for (const part of content) {
+    if (part && typeof part.text === 'string' && part.text.trim()) return part.text.trim().slice(0, 80)
+  }
+  if (typeof data.text === 'string' && data.text.trim()) return data.text.trim().slice(0, 80)
+  return null
+}
+
+/** 逐行数记录：条数、tool/call、compaction/start，并抓第一条 user/message 当标题。 */
+function makeCounter() {
+  const acc = {
+    records: 0,
+    compactions: 0,
+    toolCalls: 0,
+    title: null,
+    carry: '',
+    line(line) {
+      const trimmed = line.trim()
+      if (!trimmed) return
+      acc.records += 1
+      // 先做便宜的子串判断，只有可能命中才 JSON.parse：巨型会话里 3 万行不能每行都解析
+      if (trimmed.includes('tool/call')) {
+        try {
+          if (JSON.parse(trimmed).type === 'tool/call') acc.toolCalls += 1
+        } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
+      }
+      if (trimmed.includes('compaction/start')) {
+        try {
+          if (JSON.parse(trimmed).type === 'compaction/start') acc.compactions += 1
+        } catch { /* 同上 */ }
+      }
+      if (acc.title === null && trimmed.includes('user/message')) {
+        try {
+          const record = JSON.parse(trimmed)
+          if (record && record.type === 'user/message') acc.title = titleOf(record)
+        } catch { /* 同上 */ }
+      }
+    },
+    feed(text) {
+      const parts = (acc.carry + text).split('\n')
+      acc.carry = parts.pop() ?? ''
+      // 防御：坏文件里整份没有换行时，不要把几十 MB 攒在 carry 里
+      if (acc.carry.length > 4 * 1024 * 1024) {
+        parts.push(acc.carry)
+        acc.carry = ''
+      }
+      for (const line of parts) acc.line(line)
+    },
+  }
+  return acc
+}
+
+/** 解压一个多帧 zstd 文件；碰到预算耗尽或无法恢复的帧返回 false。 */
+async function feedZstd(filePath, deadline, counter) {
+  let buffer
+  try {
+    buffer = await readFile(filePath)
+  } catch {
+    return false
+  }
+  const starts = []
+  for (let at = buffer.indexOf(ZSTD_MAGIC, 0); at >= 0; at = buffer.indexOf(ZSTD_MAGIC, at + 4)) starts.push(at)
+  if (!starts.length) return false
+  let index = 0
+  let frames = 0
+  while (index < starts.length) {
+    if (Date.now() > deadline) return false
+    const start = starts[index]
+    let end = index
+    let text = null
+    while (end < starts.length) {
+      if (Date.now() > deadline) return false
+      const stop = end + 1 < starts.length ? starts[end + 1] : buffer.length
+      try {
+        text = zstdDecompress(buffer.subarray(start, stop)).toString('utf8')
+        break
+      } catch {
+        end += 1 // 魔数出现在压缩数据里 / 帧被截断：把下一段并进来重试
+      }
+    }
+    if (text === null) return false
+    counter.feed(text)
+    index = end + 1
+    // 解压是同步的：每 64 帧让出一次事件循环，8 秒预算不能把 Host 堵死
+    if ((++frames & 63) === 0) await new Promise((done) => setImmediate(done))
+  }
+  return true
+}
+
+const NO_STATS = { title: null, records: null, compactions: null, toolCalls: null }
+
+/** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
+async function measureSession(session, deadline) {
+  if (!session.files.length) return { ...NO_STATS } // 空目录：没有可读文件，不伪造成 0
+  if (!zstdDecompress) return { ...NO_STATS } // 本机 Node 没有 zstd：不猜
+  const counter = makeCounter()
+  for (const file of session.files) {
+    if (Date.now() > deadline) return null
+    if (file.zstd) {
+      if (!(await feedZstd(file.path, deadline, counter))) return null
+    } else {
+      let text
+      try {
+        text = await readFile(file.path, 'utf8')
+      } catch {
+        continue
+      }
+      if (Date.now() > deadline) return null
+      counter.feed(text)
+    }
+  }
+  if (counter.carry.trim()) counter.line(counter.carry)
+  return { title: counter.title, records: counter.records, compactions: counter.compactions, toolCalls: counter.toolCalls }
+}
+
+/** 并发上限 4 + 总预算：超时的会话保留 null 并置 partial。 */
+async function enrichSessions(list, budgetMs) {
+  const deadline = Date.now() + budgetMs
+  let cursor = 0
+  let partial = false
+  const worker = async () => {
+    for (;;) {
+      const index = cursor
+      cursor += 1
+      if (index >= list.length) return
+      const session = list[index]
+      const measured = await measureSession(session, deadline)
+      if (measured === null) {
+        partial = true
+        Object.assign(session, NO_STATS) // 超预算：绝不填 0
+      } else {
+        Object.assign(session, measured)
+      }
+    }
+  }
+  const workers = []
+  for (let i = 0; i < Math.min(SESSIONS_CONCURRENCY, list.length); i += 1) workers.push(worker())
+  await Promise.all(workers)
+  return partial
+}
+
+/** 30 秒缓存（键是 root）：/health 与 /stats 都读它，只有 /sessions 会触发扫盘。 */
+let sessionsCache = { root: null, at: 0, value: null }
+/** 正在跑的扫盘。并发请求共用一次，不要把 8 秒预算乘成 N 份。 */
+let sessionsInflight = null
+
+/** 测试用：换 fixture 根之后必须清缓存，否则会读到上一个根的 30 秒旧结果。 */
+export function resetSessionsCache() {
+  sessionsCache = { root: null, at: 0, value: null }
+  sessionsInflight = null
+}
+
+async function scanSessions(root) {
+  const { list, missing } = listSessionDirs(root)
+  list.sort((a, b) => (b.mtime - a.mtime) || a.id.localeCompare(b.id))
+  const total = list.length
+  const truncated = total > SESSIONS_LIMIT
+  const top = list.slice(0, SESSIONS_LIMIT)
+  // 没有 zstd 就整体降级：只给清单，统计字段全 null，并如实标 partial
+  const partial = zstdDecompress ? await enrichSessions(top, SESSIONS_BUDGET_MS) : true
+  return { root, missing, total, truncated, partial, all: list, sessions: top }
+}
+
+async function sessionsSnapshot() {
+  const root = sessionsRoot()
+  const fresh = sessionsCache.value
+    && sessionsCache.root === root
+    && Date.now() - sessionsCache.at < SESSIONS_CACHE_MS
+  if (fresh) return sessionsCache.value
+  if (sessionsInflight) return sessionsInflight
+  sessionsInflight = scanSessions(root).then((value) => {
+    sessionsCache = { root, at: Date.now(), value }
+    return value
+  }).finally(() => {
+    sessionsInflight = null
+  })
+  return sessionsInflight
+}
+
+/** /health 只读缓存，**不为它去扫盘**；没扫过就是 0/0/false。 */
+function sessionsCacheSummary() {
+  const value = sessionsCache.root === sessionsRoot() ? sessionsCache.value : null
+  if (!value) return { scanned: 0, total: 0, partial: false }
+  return { scanned: value.sessions.length, total: value.total, partial: value.partial }
+}
+
+/**
+ * Host 插件体：注册六条路由。
  * @param ctx Cordis 上下文（webServer / connection 由 inject 保证）。
  */
 export function apply(ctx) {
@@ -353,7 +664,8 @@ export function apply(ctx) {
       if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const { apps, source, error } = appsSnapshot()
-      sendJson(res, 200, { ok: true, source, count: apps.length, error, version: VERSION })
+      // sessions 只读缓存：health 绝不为它去扫盘（会话根可能有上千个目录）
+      sendJson(res, 200, { ok: true, source, count: apps.length, error, version: VERSION, sessions: sessionsCacheSummary() })
     },
   }), 'git-tree: GET /git-tree/health')
 
@@ -406,4 +718,67 @@ export function apply(ctx) {
       sendJson(res, result.ok ? 200 : 400, result)
     },
   }), 'git-tree: POST /git-tree/launch')
+
+  // 会话清单：只读 Host 磁盘。扫盘最坏 ~8 秒，所以结果缓存 30 秒并有总预算，
+  // 超预算的会话统计字段为 null（partial:true），外面要能区分「0 条」和「没算出来」。
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: `${ROUTE}/sessions`,
+    handler: async (req, res) => {
+      if (fence(req, res)) return
+      if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
+      const root = sessionsRoot()
+      try {
+        const value = await sessionsSnapshot()
+        sendJson(res, 200, {
+          ok: true,
+          root: value.root,
+          truncated: value.truncated,
+          partial: value.partial,
+          sessions: value.sessions.map(publicSession),
+        })
+      } catch (error) {
+        // 扫盘失败不该让侧栏 500：给一个诚实但可用的空清单
+        sendJson(res, 200, {
+          ok: true,
+          root,
+          truncated: false,
+          partial: true,
+          error: error instanceof Error ? error.message : String(error),
+          sessions: [],
+        })
+      }
+    },
+  }), 'git-tree: GET /git-tree/sessions')
+
+  // 单会话统计：sessionId 先过白名单正则，再用 resolve 后的前缀比对兜一层。
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: `${ROUTE}/stats`,
+    handler: async (req, res) => {
+      if (fence(req, res)) return
+      if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
+      const url = new URL(String(req.url), 'http://localhost')
+      const id = url.searchParams.get('sessionId') || ''
+      // 白名单正则就是穿越防护的第一道：../ 与绝对路径都进不来
+      if (!id || !SESSION_ID_RE.test(id)) return sendJson(res, 400, { code: 'bad-request' })
+      const root = sessionsRoot()
+      let value
+      try {
+        value = await sessionsSnapshot()
+      } catch {
+        return sendJson(res, 404, { code: 'not-found' })
+      }
+      const found = value.all.find(session => session.id === id)
+      if (!found) return sendJson(res, 404, { code: 'not-found' })
+      // 第二道（安全底线）：解析后必须真的在会话根内，比到「根 + 分隔符」
+      if (!resolve(found.dir).startsWith(root + sep)) return sendJson(res, 404, { code: 'not-found' })
+      if (found.records === null && found.files.length) {
+        // 上一轮因为超预算没算出来：这里单独补算一次，仍受同一份预算约束
+        const measured = await measureSession(found, Date.now() + SESSIONS_BUDGET_MS)
+        if (measured) Object.assign(found, measured)
+      }
+      sendJson(res, 200, { ok: true, session: publicSession(found) })
+    },
+  }), 'git-tree: GET /git-tree/stats')
 }

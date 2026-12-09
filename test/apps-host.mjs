@@ -15,10 +15,11 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join } from 'node:path'
 import { Writable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import zlib from 'node:zlib'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
@@ -119,16 +120,18 @@ const ctx = {
   },
 }
 mod.apply(ctx)
-ok('注册了 4 条路由', routes.length === 4, routes.map(r => r.kind + ' ' + r.path).join(' | '))
+ok('注册了 6 条路由', routes.length === 6, routes.map(r => r.kind + ' ' + r.path).join(' | '))
 
 const byPath = Object.fromEntries(routes.map(r => [r.path, r]))
 
 /** 按 URL 找路由：先精确匹配，再按 prefix 路由做「路径等于前缀或以 前缀/ 开头」匹配，
  *  与 index.js 注册时用的 kind 语义一致（图标路由就是 prefix）。 */
 function findRoute(url) {
-  if (byPath[url]) return byPath[url]
+  // 带 query 的 URL（/git-tree/stats?sessionId=...）按 pathname 找路由
+  const pathname = url.split('?')[0]
+  if (byPath[pathname]) return byPath[pathname]
   return routes.find(r => r.kind === 'prefix'
-    && (url === r.path || url.startsWith(r.path + '/')))
+    && (pathname === r.path || pathname.startsWith(r.path + '/')))
 }
 
 /** 造一个最小 req/res，跑一个 handler，返回 {status, headers, body}。
@@ -355,6 +358,157 @@ const postHealth = await call('/git-tree/health', { method: 'POST', body: {} })
 ok('POST /git-tree/health → 405 且 allow=GET',
   postHealth.status === 405 && postHealth.headers.allow === 'GET',
   'status=' + postHealth.status + ' allow=' + postHealth.headers.allow)
+
+// ── 会话路由：/git-tree/sessions、/git-tree/stats、health.sessions ──────────────
+// 全部指向临时根：本机 ~/.dsh/sessions 有几百个真实会话（含 30MB 的），测试绝不去碰。
+const SESS_ROOT = join(FIXTURE_DIR, 'sessions')
+const SESS_PROJECT = join(SESS_ROOT, '--tmp-project--')
+const NOW = Date.now()
+
+const frameOf = (record) => zlib.zstdCompressSync(Buffer.from(JSON.stringify(record) + '\n'))
+
+/** 与真实布局一致：每次 append 各成一帧（多帧拼接；Node 的流式解压只吃第一帧）。 */
+function writeZstdSession(dir, records, at) {
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'session.v4.jsonl.zstd')
+  writeFileSync(file, Buffer.concat(records.map(frameOf)))
+  utimesSync(file, at, at)
+  utimesSync(dir, at, at)
+}
+
+function writePlainSession(dir, records, at) {
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'session.v1.jsonl')
+  writeFileSync(file, records.map(r => JSON.stringify(r)).join('\n') + '\n')
+  utimesSync(file, at, at)
+  utimesSync(dir, at, at)
+}
+
+const ZSTD_RECORDS = [
+  { type: 'session', version: 4 },
+  { type: 'user/message', data: { content: [{ type: 'text', text: '哪个会话烧得最凶？' }] } },
+  { type: 'tool/call', data: { tool: 'bash' } },
+  { type: 'tool/result', data: { ok: true } },
+  { type: 'tool/call', data: { tool: 'read' } },
+  { type: 'compaction/start', data: {} },
+]
+const PLAIN_RECORDS = [
+  { type: 'session', version: 1 },
+  { type: 'user/message', data: { content: [{ type: 'text', text: '另一个会话' }] } },
+]
+
+const NEWEST = new Date(NOW - 1000)
+const MID = new Date(NOW - 2000)
+const OLDEST = new Date(NOW - 3000)
+
+const DIR_ZSTD = join(SESS_PROJECT, 'sess-zstd')
+const DIR_EMPTY = join(SESS_PROJECT, 'sess-empty')
+const DIR_PLAIN = join(SESS_PROJECT, 'sess-plain')
+writeZstdSession(DIR_ZSTD, ZSTD_RECORDS, NEWEST)
+mkdirSync(DIR_EMPTY, { recursive: true })
+utimesSync(DIR_EMPTY, MID, MID)
+writePlainSession(DIR_PLAIN, PLAIN_RECORDS, OLDEST)
+
+process.env.GITTREE_SESSIONS_ROOT = SESS_ROOT
+mod.resetSessionsCache()
+
+// 44) 清单路由的基本形状
+const sessionsRes = await call('/git-tree/sessions')
+ok('GET sessions → 200 且 ok/root(绝对)/sessions(数组) 都对',
+  sessionsRes.status === 200 && sessionsRes.body.ok === true
+  && isAbsolute(sessionsRes.body.root) && Array.isArray(sessionsRes.body.sessions),
+  JSON.stringify({ status: sessionsRes.status, root: sessionsRes.body.root }))
+
+// 45) 三种会话目录都能列出来，且按 mtime 降序
+const listed = sessionsRes.body.sessions || []
+ok('sessions 列出 3 个会话（多帧 zstd / 空目录 / 无 .zstd 的 .jsonl）',
+  listed.length === 3, listed.map(s => s.id).join(','))
+ok('sessions 按 mtime 降序', listed.map(s => s.id).join(',') === 'sess-zstd,sess-empty,sess-plain',
+  listed.map(s => s.id + '@' + s.mtime).join(' | '))
+const zrec = listed.find(s => s.id === 'sess-zstd') || {}
+ok('多帧 zstd 的统计对（6 条记录 / 1 次压缩 / 2 次 tool/call / 标题）',
+  zrec.records === 6 && zrec.compactions === 1 && zrec.toolCalls === 2 && zrec.title === '哪个会话烧得最凶？',
+  JSON.stringify(zrec))
+const erec = listed.find(s => s.id === 'sess-empty') || {}
+ok('空会话目录 records=null 且 bytes=0（不伪造 0 条记录）',
+  erec.records === null && erec.bytes === 0, JSON.stringify(erec))
+const prec = listed.find(s => s.id === 'sess-plain') || {}
+ok('不带 .zstd 的 .jsonl 也能统计', prec.records === 2 && prec.title === '另一个会话', JSON.stringify(prec))
+
+// 47) 单会话统计
+const statsRes = await call('/git-tree/stats?sessionId=sess-zstd')
+ok('GET stats?sessionId=存在的 → 200 且 session.id 一致',
+  statsRes.status === 200 && statsRes.body.ok === true && (statsRes.body.session || {}).id === 'sess-zstd',
+  JSON.stringify(statsRes.body).slice(0, 200))
+
+// 48) 缺参
+const noParam = await call('/git-tree/stats')
+ok('GET stats 无 sessionId → 400 bad-request',
+  noParam.status === 400 && noParam.body.code === 'bad-request', JSON.stringify(noParam.body))
+
+// 49/50) 穿越必须真的被挡
+const traversal1 = await call('/git-tree/stats?sessionId=../etc')
+ok('stats?sessionId=../etc → 400 bad-request（穿越被挡）',
+  traversal1.status === 400 && traversal1.body.code === 'bad-request', JSON.stringify(traversal1.body))
+const traversal2 = await call('/git-tree/stats?sessionId=../../windows')
+ok('stats?sessionId=../../windows → 400 bad-request（穿越被挡）',
+  traversal2.status === 400 && traversal2.body.code === 'bad-request', JSON.stringify(traversal2.body))
+
+// 51) 合法格式但不存在
+const absent = await call('/git-tree/stats?sessionId=no-such')
+ok('GET stats?sessionId=no-such → 404 not-found',
+  absent.status === 404 && absent.body.code === 'not-found', JSON.stringify(absent.body))
+
+// 52/53) 只读：POST 一律 405 且 allow=GET
+const postSessions = await call('/git-tree/sessions', { method: 'POST', body: {} })
+ok('POST /git-tree/sessions → 405 且 allow 含 GET',
+  postSessions.status === 405 && String(postSessions.headers.allow).includes('GET'),
+  'status=' + postSessions.status + ' allow=' + postSessions.headers.allow)
+const postStats = await call('/git-tree/stats', { method: 'POST', body: {} })
+ok('POST /git-tree/stats → 405 且 allow 含 GET',
+  postStats.status === 405 && String(postStats.headers.allow).includes('GET'),
+  'status=' + postStats.status + ' allow=' + postStats.headers.allow)
+
+// 46) 201 个会话只取 200，truncated=true
+const MANY_ROOT = join(FIXTURE_DIR, 'sessions-many')
+const MANY_PROJECT = join(MANY_ROOT, '--many-project--')
+mkdirSync(MANY_PROJECT, { recursive: true })
+for (let i = 0; i < 201; i += 1) mkdirSync(join(MANY_PROJECT, 's' + String(i).padStart(3, '0')), { recursive: true })
+process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
+mod.resetSessionsCache()
+const many = await call('/git-tree/sessions')
+ok('201 个会话只列 200 个且 truncated=true',
+  (many.body.sessions || []).length === 200 && many.body.truncated === true,
+  JSON.stringify({ count: (many.body.sessions || []).length, truncated: many.body.truncated }))
+ok('清单里的 id 都是白名单字符（可直接喂给 stats）',
+  (many.body.sessions || []).every(s => /^[A-Za-z0-9._-]+$/.test(s.id) && typeof s.mtime === 'number'),
+  (many.body.sessions || [])[0] && (many.body.sessions || [])[0].id)
+
+// 54) /health 原有 5 个键不变，追加的 sessions 形状正确（且 total 说明确实扫到 201）
+const healthAfter = await call('/git-tree/health')
+const h = healthAfter.body || {}
+ok('health 仍含原有 5 个键且类型不变',
+  healthAfter.status === 200 && h.ok === true
+  && (h.source === 'user' || h.source === 'example' || h.source === 'none')
+  && Number.isInteger(h.count) && (h.error === null || typeof h.error === 'string')
+  && typeof h.version === 'string' && h.version.length > 0,
+  JSON.stringify({ ok: h.ok, source: h.source, count: h.count, error: h.error, version: h.version }))
+ok('health.sessions 是对象且含 scanned/total/partial（复用 30 秒缓存，不为 health 扫盘）',
+  Boolean(h.sessions) && typeof h.sessions === 'object'
+  && Number.isInteger(h.sessions.scanned) && h.sessions.total === 201 && h.sessions.partial === false,
+  JSON.stringify(h.sessions))
+
+// 未扫过盘时 health 必须是 0/0/false（证明 health 自己不会触发扫盘）
+const UNTOUCHED_ROOT = join(FIXTURE_DIR, 'sessions-untouched')
+mkdirSync(UNTOUCHED_ROOT, { recursive: true })
+process.env.GITTREE_SESSIONS_ROOT = UNTOUCHED_ROOT
+mod.resetSessionsCache()
+const healthCold = await call('/git-tree/health')
+const cold = healthCold.body.sessions || {}
+ok('health 未扫过盘时 sessions=0/0/false（不为 health 扫盘）',
+  cold.scanned === 0 && cold.total === 0 && cold.partial === false, JSON.stringify(cold))
+
+delete process.env.GITTREE_SESSIONS_ROOT
 
 // 收尾：还原真配置（幂等）
 restoreConfig()
