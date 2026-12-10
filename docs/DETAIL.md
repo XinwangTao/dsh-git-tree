@@ -28,6 +28,22 @@ Top to bottom, every part of the tab:
 
 ![English UI: the language toggle is remembered](shots/lang-en.png)
 
+## Trimming lanes: Recent 6
+
+The header's `Recent 6` toggle (`最近 6 个` in Chinese) is off by default. Turn it on and the panel keeps the main session plus the 6 subagents that worked most recently; every other lane folds away, and a footer line says how many subagents are hidden.
+
+"Most recently working" is decided in three steps:
+
+1. subagents that are still running come first — what is happening now matters most;
+2. then by end time, newest first — one that just finished matters more than one that ended long ago;
+3. ties keep their original order, so nothing jumps around.
+
+The main session lane is always kept and never takes one of the six slots.
+
+This is a post-build filter: the tree is assembled in full first, so forks and merges are computed on the complete set, and only then are lanes chosen for display — picking lanes therefore cannot change the structure's meaning. The lanes that stay are renumbered (the main session is still 0, the rest 1..6) and every row's lane index is remapped with them, so horizontal positions stay contiguous with no gaps. Exports (Markdown / SVG / JSON) follow the filtered data, and the Markdown header notes that only the N most recent subagents are shown. With the toggle off, everything behaves exactly as before.
+
+Why it exists: a single session can spawn dozens of subagents, and past a handful the lanes squeeze into one line and the interesting part disappears. In a retrospective, what you actually want is who was doing what during the most recent stretch.
+
 ## Glyph dictionary
 
 Shape carries the meaning, not color. These are the 15 entries in the plugin's glyph table; the trigger column is the real classification rule in `client.js`.
