@@ -120,7 +120,7 @@ const ctx = {
   },
 }
 mod.apply(ctx)
-ok('注册了 6 条路由', routes.length === 6, routes.map(r => r.kind + ' ' + r.path).join(' | '))
+ok('注册了 7 条路由', routes.length === 7, routes.map(r => r.kind + ' ' + r.path).join(' | '))
 
 const byPath = Object.fromEntries(routes.map(r => [r.path, r]))
 
@@ -422,6 +422,32 @@ mkdirSync(DIR_EMPTY, { recursive: true })
 utimesSync(DIR_EMPTY, MID, MID)
 writePlainSession(DIR_PLAIN, PLAIN_RECORDS, OLDEST)
 
+/* /history 专用 fixture：纯 .jsonl（不依赖 zstd，Node 20 上也能跑）。
+ * 故意包含：配对成功/失败的 tool、噪声记录、一行坏 JSON、user 与 assistant 文本。 */
+const DIR_HIST = join(SESS_PROJECT, 'sess-hist')
+mkdirSync(DIR_HIST, { recursive: true })
+const HIST_RECORDS = [
+  { type: 'session', version: 1, seq: 0, time: 1000 },
+  { type: 'user/message', seq: 1, time: 1001, data: { content: [{ type: 'text', text: '第一句用户话' }] } },
+  { type: 'step/start', seq: 2, time: 1002 },
+  { type: 'assistant/message', seq: 3, time: 1003, data: { message: { content: [{ type: 'text', text: '助手回复' }] } } },
+  { type: 'tool/call', seq: 4, time: 1004, data: { callId: 'c1', name: 'pwsh', argsRaw: '{"command":"ls"}' } },
+  { type: 'job/registered', seq: 5, time: 1005 },
+  { type: 'tool/result', seq: 6, time: 1006, data: { callId: 'c1', isError: false } },
+  { type: 'tool/call', seq: 7, time: 1007, data: { callId: 'c2', name: 'grep', argsRaw: '{"pattern":"x"}' } },
+  { type: 'tool/result', seq: 8, time: 1008, data: { callId: 'c2', isError: true } },
+  { type: 'compaction/start', seq: 9, time: 1009, data: { reason: '上下文超阈值' } },
+  { type: 'llm/retry', seq: 10, time: 1010, data: { attempt: 2 } },
+]
+const HIST_LINES = HIST_RECORDS.map(r => JSON.stringify(r))
+// 在中间插一行坏 JSON：解析失败必须只跳过这一条，不能让整次映射失败
+HIST_LINES.splice(4, 0, '{"type":"tool/call", BAD JSON HERE')
+writeFileSync(join(DIR_HIST, 'session.v1.jsonl'), HIST_LINES.join('\n') + '\n')
+// 明确比 OLDEST 更早，保证 mtime 降序断言稳定（不依赖文件系统精度）
+const ANCIENT = new Date(NOW - 5000)
+utimesSync(join(DIR_HIST, 'session.v1.jsonl'), ANCIENT, ANCIENT)
+utimesSync(DIR_HIST, ANCIENT, ANCIENT)
+
 process.env.GITTREE_SESSIONS_ROOT = SESS_ROOT
 mod.resetSessionsCache()
 
@@ -434,9 +460,9 @@ ok('GET sessions → 200 且 ok/root(绝对)/sessions(数组) 都对',
 
 // 45) 三种会话目录都能列出来，且按 mtime 降序
 const listed = sessionsRes.body.sessions || []
-ok('sessions 列出 3 个会话（多帧 zstd / 空目录 / 无 .zstd 的 .jsonl）',
-  listed.length === 3, listed.map(s => s.id).join(','))
-ok('sessions 按 mtime 降序', listed.map(s => s.id).join(',') === 'sess-zstd,sess-empty,sess-plain',
+ok('sessions 列出 4 个会话（多帧 zstd / 空目录 / 无 .zstd 的 .jsonl / history fixture）',
+  listed.length === 4, listed.map(s => s.id).join(','))
+ok('sessions 按 mtime 降序', listed.map(s => s.id).join(',') === 'sess-zstd,sess-empty,sess-plain,sess-hist',
   listed.map(s => s.id + '@' + s.mtime).join(' | '))
 const zrec = listed.find(s => s.id === 'sess-zstd') || {}
 if (HAS_ZSTD) {
@@ -505,6 +531,101 @@ ok('201 个会话只列 200 个且 truncated=true',
 ok('清单里的 id 都是白名单字符（可直接喂给 stats）',
   (many.body.sessions || []).every(s => /^[A-Za-z0-9._-]+$/.test(s.id) && typeof s.mtime === 'number'),
   (many.body.sessions || [])[0] && (many.body.sessions || [])[0].id)
+
+
+// ===== /git-tree/history：原始记录 → 面板节点 的映射与分页 =====
+// 注意：上面为了测 truncated 把 root 切到了 MANY_ROOT（201 个空目录，没有 sess-hist）。
+// 这里必须切回 SESS_ROOT 并清缓存，否则 history 会合理地返回 404。
+process.env.GITTREE_SESSIONS_ROOT = SESS_ROOT
+mod.resetSessionsCache()
+
+const histRes = await call('/git-tree/history?sessionId=sess-hist')
+ok('GET history → 200 且 ok/nodes/totalRecords 形状对',
+  histRes.status === 200 && histRes.body.ok === true
+  && Array.isArray(histRes.body.nodes) && Number.isInteger(histRes.body.totalRecords),
+  JSON.stringify({ status: histRes.status, n: (histRes.body.nodes || []).length }))
+
+const hNodes = histRes.body.nodes || []
+const hBySeq = Object.fromEntries(hNodes.map(n => [n.seq, n]))
+
+// 配对：c1/c2 各一个节点，带 name/argsRaw/callId/isError
+const paired = hNodes.filter(n => n.callId === 'c1' || n.callId === 'c2')
+ok('tool/call 与 tool/result 配对成节点（2 组，各带 name/argsRaw/callId）',
+  paired.length === 2 && paired.every(n => n.name && n.callId && typeof n.isError === 'boolean'),
+  JSON.stringify(paired))
+ok('配对节点用的是 result 的 seq（c1→6, c2→8）',
+  Boolean(hBySeq[6]) && hBySeq[6].callId === 'c1' && Boolean(hBySeq[8]) && hBySeq[8].callId === 'c2',
+  hNodes.map(n => n.seq + ':' + (n.callId || n.kind || n.name)).join(','))
+
+const c2 = hBySeq[8] || {}
+ok('isError:true 的 result → 节点 isError === true', c2.isError === true, JSON.stringify(c2))
+const c1 = hBySeq[6] || {}
+ok('正常 result → 节点 isError === false', c1.isError === false, JSON.stringify(c1))
+
+const userNode = hNodes.find(n => n.kind === 'user') || {}
+ok('user/message → kind=user 且 blocks[0].text 是原文',
+  userNode.kind === 'user' && Array.isArray(userNode.blocks) && userNode.blocks[0].text === '第一句用户话',
+  JSON.stringify(userNode).slice(0, 160))
+
+const asstNode = hNodes.find(n => n.kind === 'assistant') || {}
+ok('assistant/message → kind=assistant', asstNode.kind === 'assistant', JSON.stringify(asstNode).slice(0, 120))
+
+ok('step/start 与 job/registered 这类噪声不产出节点',
+  hBySeq[2] === undefined && hBySeq[5] === undefined,
+  'seq2=' + Boolean(hBySeq[2]) + ' seq5=' + Boolean(hBySeq[5]))
+
+ok('compaction/start 与 llm/retry 产出对应 kind',
+  (hBySeq[9] || {}).kind === 'compaction' && (hBySeq[10] || {}).kind === 'model-retry',
+  JSON.stringify([hBySeq[9], hBySeq[10]]))
+
+const hSeqs = hNodes.map(n => n.seq)
+ok('nodes 按 seq 升序', JSON.stringify(hSeqs) === JSON.stringify([...hSeqs].sort((a, b) => a - b)), hSeqs.join(','))
+
+// fixture 里能成节点的有 6 条：user / assistant / c1 配对 / c2 配对 / compaction / retry。
+// 多出来的噪声（step/start、job/registered）与那行坏 JSON 都必须**不产生**节点。
+ok('坏 JSON 行与噪声记录都不产出节点（恰好 6 个）', hNodes.length === 6, hNodes.length)
+
+// 分页
+const page1 = await call('/git-tree/history?sessionId=sess-hist&limit=2')
+ok('limit=2 → 只返回 2 个节点，且截断标记对',
+  (page1.body.nodes || []).length === 2 && page1.body.truncated === true,
+  JSON.stringify({ n: (page1.body.nodes || []).length, truncated: page1.body.truncated }))
+ok('limit=2 时有 nextBefore 且 hasMore=true',
+  Number.isInteger(page1.body.nextBefore) && page1.body.hasMore === true,
+  JSON.stringify({ nextBefore: page1.body.nextBefore, hasMore: page1.body.hasMore }))
+
+const page2 = await call('/git-tree/history?sessionId=sess-hist&limit=3&before=' + page1.body.nextBefore)
+const p1Seqs = new Set((page1.body.nodes || []).map(n => n.seq))
+const p2Seqs = (page2.body.nodes || []).map(n => n.seq)
+ok('翻页：第二页节点 seq 全都 < nextBefore',
+  p2Seqs.length > 0 && p2Seqs.every(s => s < page1.body.nextBefore),
+  p2Seqs.join(',') + ' < ' + page1.body.nextBefore)
+ok('翻页：两页不重叠',
+  p2Seqs.every(s => !p1Seqs.has(s)),
+  '交集=' + p2Seqs.filter(s => p1Seqs.has(s)).join(','))
+
+// 错误码与栅栏
+const histNoId = await call('/git-tree/history')
+ok('GET history 无 sessionId → 400 bad-request',
+  histNoId.status === 400 && histNoId.body.code === 'bad-request', JSON.stringify(histNoId.body))
+const histEvil = await call('/git-tree/history?sessionId=../etc')
+ok('GET history sessionId=../etc → 400 bad-request（穿越被挡）',
+  histEvil.status === 400 && histEvil.body.code === 'bad-request', JSON.stringify(histEvil.body))
+const histEvil2 = await call('/git-tree/history?sessionId=..%2F..%2Fwindows')
+ok('GET history sessionId=../../windows → 400 bad-request',
+  histEvil2.status === 400 && histEvil2.body.code === 'bad-request', JSON.stringify(histEvil2.body))
+const histAbsent = await call('/git-tree/history?sessionId=no-such-session')
+ok('GET history 不存在的 session → 404 not-found',
+  histAbsent.status === 404 && histAbsent.body.code === 'not-found', JSON.stringify(histAbsent.body))
+const histPost = await call('/git-tree/history?sessionId=sess-hist', { method: 'POST' })
+ok('POST history → 405 且 allow 含 GET',
+  histPost.status === 405 && String(histPost.headers.allow || '').includes('GET'),
+  JSON.stringify({ status: histPost.status, allow: histPost.headers.allow }))
+
+// 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
+process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
+mod.resetSessionsCache()
+await call('/git-tree/sessions') // 重新扫一次并填缓存，否则 health 读到的是冷缓存 0/0/false
 
 // 54) /health 原有 5 个键不变，追加的 sessions 形状正确（且 total 说明确实扫到 201）
 const healthAfter = await call('/git-tree/health')

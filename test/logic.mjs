@@ -591,7 +591,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 64;
+const EXTRA_TOTAL = 74;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -1457,6 +1457,119 @@ testExtra('渲染 smoke 错误导航条 1/2', () => {
   assert.equal(typeof next.props.onClick, 'function', '下一个错误按钮必须有 onClick');
   const text = cap.text.join(' ');
   assert.ok(text.indexOf('1/2') >= 0, '计数器应显示 1/2，实际: ' + text.slice(-200));
+});
+
+/* ================= 65–74：从磁盘加载完整历史（合并 / 护栏 / 提示条） =================
+ * 背景：DSH 压缩会话时会修剪旧记录，面板窗口里只剩尾部；磁盘上的会话原始记录其实还在。
+ * Host 侧 GET /git-tree/history 一页页把旧节点吐回来（与 legacy.nodes 同构），
+ * 客户端用 mergeHistoryNodes 叠进树 —— 这段只测纯函数与「按钮真的在」，不测网络。
+ */
+
+/* 65. 合并后按 seq 升序排：磁盘的 1/2 排在实时 3 前面 */
+testExtra('mergeHistoryNodes 按 seq 升序合并', () => {
+  const out = X.mergeHistoryNodes([{ seq: 3 }], [{ seq: 1 }, { seq: 2 }]);
+  assert.equal(out.length, 3, '合并后应有 3 条，实际 ' + out.length);
+  assert.deepEqual(out.map((n) => n.seq), [1, 2, 3], 'seq 应升序');
+});
+
+/* 66. 同 seq 冲突保留 current 里的那份（实时节点可能比磁盘那份新） */
+testExtra('mergeHistoryNodes 同 seq 保留已存在的', () => {
+  const live = { seq: 7, tag: 'live' };
+  const disk = { seq: 7, tag: 'disk' };
+  const out = X.mergeHistoryNodes([live], [disk, { seq: 8, tag: 'disk8' }]);
+  assert.equal(out.length, 2, '同 seq 只应留一条，实际 ' + out.length);
+  assert.equal(out[0].seq, 7);
+  assert.equal(out[0].tag, 'live', '同 seq 必须保留 current 里那份，实际 ' + out[0].tag);
+});
+
+/* 67. 没有 seq 的节点全部保留，且排在前面 */
+testExtra('mergeHistoryNodes 无 seq 节点全保留', () => {
+  const a = { tag: 'no-seq-1' };
+  const b = { tag: 'no-seq-2' };
+  const out = X.mergeHistoryNodes([{ seq: 2 }], [a, b, { seq: 1 }]);
+  assert.equal(out.length, 4, '应为 2(无 seq) + 2(有 seq)，实际 ' + out.length);
+  assert.deepEqual(out.slice(0, 2).map((n) => n.tag), ['no-seq-1', 'no-seq-2'], '无 seq 节点应在前且保持顺序');
+  assert.deepEqual(out.slice(2).map((n) => n.seq), [1, 2], '有 seq 的按升序在后');
+});
+
+/* 68. 纯函数：不改入参数组 */
+testExtra('mergeHistoryNodes 不修改入参', () => {
+  const cur = [{ seq: 5 }, { seq: 9 }];
+  const inc = [{ seq: 1 }, { seq: 2 }];
+  const out = X.mergeHistoryNodes(cur, inc);
+  assert.equal(cur.length, 2, 'current 不该被改，实际 ' + cur.length);
+  assert.equal(inc.length, 2, 'incoming 不该被改，实际 ' + inc.length);
+  assert.notEqual(out, cur, '必须返回新数组');
+  assert.notEqual(out, inc, '必须返回新数组');
+});
+
+/* 69. 行数护栏下档：<=2000 条时 1200 行 */
+testExtra('historyBudget 下档 1200', () => {
+  assert.equal(X.historyBudget(0).maxRows, 1200);
+  assert.equal(X.historyBudget(0).warnAt, 2000);
+  assert.equal(X.historyBudget(1999).maxRows, 1200);
+  assert.equal(X.historyBudget(2000).maxRows, 1200, '边界 2000 仍属下档');
+});
+
+/* 70. 中档：2001–5000 条给 2400 行 */
+testExtra('historyBudget 中档 2400', () => {
+  assert.equal(X.historyBudget(3000).maxRows, 2400);
+  assert.equal(X.historyBudget(5000).maxRows, 2400, '边界 5000 仍属中档');
+  assert.equal(X.historyBudget(5000).warnAt, 5000);
+});
+
+/* 71. 硬上限：再大也不涨过 3000 行（防 DOM 爆掉） */
+testExtra('historyBudget 硬上限 3000', () => {
+  assert.equal(X.historyBudget(99999).maxRows, 3000);
+  assert.equal(X.historyBudget(5001).maxRows, 3000);
+  const a = X.historyBudget(99999).maxRows;
+  const b = X.historyBudget(999999).maxRows;
+  assert.equal(a, b, '上限不随数量无限涨');
+});
+
+/* 72. 从磁盘补过之后，提示条不再说「补不回来」，改说「已从磁盘补回 N 条」 */
+testExtra('historyHint restored 替换「补不回来」', () => {
+  const hint = X.historyHint({
+    history: { firstSeq: 9, lastSeq: 726, missing: 717 },
+    nodes: 40,
+  }, 'zh');
+  assert.ok(hint, '被修剪过就必须有提示条');
+  const restored = X.historyHint({
+    history: { firstSeq: 9, lastSeq: 726, missing: 717 },
+    nodes: 40,
+    restored: 500,
+  }, 'zh');
+  assert.ok(restored, 'restored 不该让提示条消失');
+  assert.ok(restored.text.indexOf('补回') >= 0, '应说明已从磁盘补回，实际: ' + restored.text);
+  assert.equal(restored.text.indexOf('补不回来'), -1, '补过之后不该再说补不回来: ' + restored.text);
+});
+
+/* 73. 回归保护：不传 restored 时文案与原来逐字相同 */
+testExtra('historyHint 不传 restored 逐字不变', () => {
+  const hint = X.historyHint({ history: { firstSeq: 9, lastSeq: 726, missing: 717 }, nodes: 40 }, 'zh');
+  const want = '本会话已被压缩过，从第 9 条开始画（窗口内还缺了 717 条）。'
+    + '缺的 717 条是压缩时修剪掉的，翻页补不回来。'
+    + '更早的记录还能往回翻（点右侧按钮），插件不会自动翻，避免给会话加压。';
+  assert.equal(hint.text, want, '不传 restored 的文案必须与 1.2.0 完全一致，实际: ' + hint.text);
+});
+
+/* 74. 渲染 smoke：pruned+both 的会话 → 「加载更早」与「从磁盘加载完整历史」两个按钮同时在 */
+testExtra('渲染 smoke both 会话出现磁盘加载按钮', () => {
+  const both = smokeResult && smokeResult.bothCapture;
+  assert.ok(both, 'smoke 未渲染 firstSeq=9/missing=658 的会话');
+  const earlier = both.nodes.find((n) => n.props && n.props['data-gt'] === 'load-earlier');
+  const disk = both.nodes.find((n) => n.props && n.props['data-gt'] === 'load-disk-history');
+  assert.ok(earlier, 'load-earlier 仍应在（不是在原来基础上替换）');
+  assert.ok(disk, 'both 会话必须给出 data-gt="load-disk-history" 按钮');
+  assert.equal(disk.type, 'button', '磁盘加载应是 button');
+  assert.equal(disk.props.disabled, false, '未加载过、没降级，按钮不该 disabled');
+  assert.equal(typeof disk.props.onClick, 'function', '磁盘加载按钮必须有 onClick');
+  assert.equal(both.nodes.some((n) => n.props && n.props['data-gt'] === 'disk-count'), false,
+    '还没加载任何一页，不该出现「已加载 N 条」');
+  // 普通会话（无缺失）不该出现磁盘按钮
+  const plain = smokeResult.plainCapture;
+  assert.ok(!plain.nodes.some((n) => n.props && n.props['data-gt'] === 'load-disk-history'),
+    '普通会话不该出现磁盘加载按钮');
 });
 
 if (extraFailures.length) {
