@@ -217,6 +217,12 @@ async function readBody(req) {
 
 /** Windows 上「用默认程序打开某个 URL/文件/目录」最省事的写法，且不经过 shell 拼接。 */
 function launchDetached(command, args, options) {
+  /* 测试/CI 用 GITTREE_NO_OPEN=1 关掉真实拉起。
+   * 为什么必须有这个开关：单测会调 POST /git-tree/launch 覆盖 dir 类型，那里会真的执行
+   * explorer.exe 打开临时目录；测试跑完把临时目录删掉，桌面上就留下一个
+   * 「位置不可用 …\test\.tmp-host-fixture 不可用」的系统对话框（真的发生过）。
+   * 生产环境不设这个变量，行为完全不变。 */
+  if (process.env.GITTREE_NO_OPEN === '1') return
   const child = spawn(command, args, {
     detached: true,
     stdio: 'ignore',
@@ -561,13 +567,45 @@ function blocksOf(record) {
   return blocks.length ? blocks : null
 }
 
-/** tool/result 的 isError：DSH 有几种写法，逐个认，别漏。 */
+/** tool/result 的 isError：DSH 有几种写法，逐个认，别漏。
+ *  实测真实落盘：失败结果挂在 data.message.isError 上（顶部同时有个 data.error）；只看 data.isError 会全判 false。 */
 function resultIsError(record) {
   const data = record && record.data ? record.data : {}
+  const message = data.message && typeof data.message === 'object' ? data.message : null
   if (data.isError === true) return true
+  if (message && message.isError === true) return true
   if (data.error != null) return true
   if (data.result && data.result.isError === true) return true
   return false
+}
+
+/**
+ * 一次工具调用的 callId。实测真实落盘：
+ *  - tool/call 带 data.callId；
+ *  - tool/result **没有** data.callId，只有 data.toolCallId 与 data.message.source.callId；
+ *  - data.id 是消息 id、不是 callId —— 拿它当配对键会把每条结果都配丢（实测 4602 条全丢）。
+ */
+function callIdOf(data) {
+  if (!data || typeof data !== 'object') return null
+  if (typeof data.callId === 'string' && data.callId) return data.callId
+  if (typeof data.toolCallId === 'string' && data.toolCallId) return data.toolCallId
+  const message = data.message && typeof data.message === 'object' ? data.message : null
+  if (message) {
+    if (typeof message.toolCallId === 'string' && message.toolCallId) return message.toolCallId
+    const source = message.source && typeof message.source === 'object' ? message.source : null
+    if (source && typeof source.callId === 'string' && source.callId) return source.callId
+  }
+  return null
+}
+
+/** 工具参数原始 JSON 串（client 的 parsedArgs 会 safeParse）。实测真实落盘用的是 data.arguments。 */
+function toolArgsRaw(data) {
+  if (!data || typeof data !== 'object') return undefined
+  if (typeof data.argsRaw === 'string') return data.argsRaw
+  if (typeof data.arguments === 'string') return data.arguments
+  if (typeof data.args === 'string') return data.args
+  if (data.args != null) return safeStringify(data.args)
+  return undefined
 }
 
 /**
@@ -615,11 +653,9 @@ function mapRecords(lines) {
 
     if (type === 'tool/call') {
       const data = record.data || {}
-      const callId = typeof data.callId === 'string' ? data.callId : (typeof data.id === 'string' ? data.id : null)
+      const callId = callIdOf(data)
       const name = typeof data.name === 'string' ? data.name : (typeof data.tool === 'string' ? data.tool : '')
-      const argsRaw = typeof data.argsRaw === 'string'
-        ? data.argsRaw
-        : (data.args != null ? safeStringify(data.args) : undefined)
+      const argsRaw = toolArgsRaw(data)
       if (callId) calls.set(callId, { name, argsRaw, seq, time })
       // 不单独产出：等 result 配对（找不到配对时在最后兜底补出来）
       continue
@@ -627,16 +663,19 @@ function mapRecords(lines) {
 
     if (type === 'tool/result') {
       const data = record.data || {}
-      const callId = typeof data.callId === 'string' ? data.callId : (typeof data.id === 'string' ? data.id : null)
+      const callId = callIdOf(data)
       const call = callId ? calls.get(callId) : null
       if (call) calls.delete(callId)
       const name = (call && call.name) || (typeof data.name === 'string' ? data.name : '')
-      const argsRaw = (call && call.argsRaw) || (typeof data.argsRaw === 'string' ? data.argsRaw : undefined)
+      const argsRaw = (call && call.argsRaw !== undefined) ? call.argsRaw : toolArgsRaw(data)
       if (!call && !name) {
         // 既没有配对 call 也没有自带名字：这条结果没有任何可展示的信息
         continue
       }
-      const node = { seq, isError: resultIsError(record) }
+      /* kind 必须是 'tool-result'：test/logic.mjs 的 buildRelayTree 实测（同一条断言在
+       * test/apps-host.mjs 里也跑）—— 无 kind / 'tool' / 'tool-call' 会被整行丢掉，
+       * 'command' 虽能出行但渲染成 xref、丢掉 argsRaw 与 isError。 */
+      const node = { kind: 'tool-result', seq, isError: resultIsError(record) }
       if (time !== null) node.time = time
       if (name) node.name = name
       if (argsRaw !== undefined) node.argsRaw = argsRaw
@@ -659,7 +698,10 @@ function mapRecords(lines) {
     if (type === 'llm/retry') {
       const node = { kind: 'model-retry', seq }
       if (time !== null) node.time = time
-      const attempt = record.data && typeof record.data.attempt === 'number' ? record.data.attempt : null
+      // 实测字段叫 retry（第几次重试）；也容忍 attempt
+      const data = record.data || {}
+      const attempt = typeof data.retry === 'number' ? data.retry
+        : (typeof data.attempt === 'number' ? data.attempt : null)
       if (attempt !== null) node.attempt = attempt
       totalRecords += 1
       push(node)
@@ -687,9 +729,10 @@ function mapRecords(lines) {
     }
   }
 
-  // 扫描结束仍未配对的 call 也要产出（不能丢数据），按 seq 排进去
+  // 扫描结束仍未配对的 call 也要产出（不能丢数据），按 seq 排进去。
+  // kind 同样必须是 'tool-result'，否则面板会把这条整行丢掉。
   for (const [callId, call] of calls) {
-    const node = { seq: call.seq, isError: false, callId }
+    const node = { kind: 'tool-result', seq: call.seq, isError: false, callId }
     if (call.time !== null) node.time = call.time
     if (call.name) node.name = call.name
     if (call.argsRaw !== undefined) node.argsRaw = call.argsRaw

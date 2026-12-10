@@ -95,6 +95,11 @@ function restoreConfig() {
 }
 process.on('exit', restoreConfig)
 
+/* 本文件会真的调 POST /git-tree/launch（覆盖 dir 类型）。不关掉真实拉起的话，
+ * explorer.exe 会打开下面的 .tmp-host-fixture 临时目录，测试跑完把目录删掉，
+ * 桌面就留下「位置不可用」的系统对话框。开关只影响拉起，不影响任何返回值。 */
+process.env.GITTREE_NO_OPEN = '1'
+
 const mod = await import(pathToFileURL(join(ROOT, 'index.js')).href)
 
 let failures = 0
@@ -621,6 +626,95 @@ const histPost = await call('/git-tree/history?sessionId=sess-hist', { method: '
 ok('POST history → 405 且 allow 含 GET',
   histPost.status === 405 && String(histPost.headers.allow || '').includes('GET'),
   JSON.stringify({ status: histPost.status, allow: histPost.headers.allow }))
+
+/* ===== 真实落盘形状：按 DSH 真写出来的样子再钉一遍 =====
+ * 上面 sess-hist 是**简化形状**（tool/result 自带 data.callId、参数叫 argsRaw）——
+ * 那种形状下映射永远绿，但真实文件不是这样：
+ *   · tool/result 没有 data.callId，只有 data.toolCallId 与 data.message.source.callId
+ *     （data.id 是消息 id，拿它配对会把每条结果都配丢）；
+ *   · 参数在 data.arguments（不叫 argsRaw/args）；
+ *   · 失败标记在 data.message.isError；
+ *   · assistant 正文在 data.message.content（不是 data.content）；
+ *   · llm/retry 的次数叫 data.retry（不叫 attempt）。
+ * 实测代价（29MB / 30688 条的真会话，三个字段读错时）：4602 条 tool/result 全丢、
+ * totalRecords 5318（应约 9898）、withArgsRaw 0、isError 0 —— 面板上一条工具行都没有。
+ * 这组 fixture 就是按真形状写的，改字段解析时它会红。
+ *
+ * kind 为什么断言 'tool-result'：用 node:vm 把 client.js 当经典脚本跑起来、真喂
+ * buildRelayTree 实测过 —— {seq,name,argsRaw}（无 kind）/ kind:'tool' / kind:'tool-call'
+ * 三者的 rows 都是 **0 行**（整行被丢）；kind:'command' 出 1 行但渲染成 xref、
+ * argsRaw 与 isError 都丢；只有 kind:'tool-result' 出 1 行且 title/detail 取自 argsRaw。 */
+const REAL_AT = new Date(NOW)
+const REAL_RECORDS = [
+  { type: 'session', version: 4, id: 'sess-real' },
+  { type: 'user/message', seq: 1, time: 1000, data: { content: [{ type: 'text', text: '真实形状的用户话' }], role: 'user', id: 'u-1' } },
+  { type: 'tool/call', seq: 2, time: 1001, data: { turn: 1, step: 1, callId: 'call_REAL_A', name: 'pwsh', arguments: '{"command":"ls -la"}' } },
+  { type: 'tool/result', seq: 3, time: 1002, data: { turn: 1, step: 1, message: { role: 'tool', source: { kind: 'tool', callId: 'call_REAL_A' }, toolCallId: 'call_REAL_A', content: [{ type: 'text', text: 'ok' }], isError: false } } },
+  { type: 'tool/call', seq: 4, time: 1003, data: { turn: 1, step: 2, callId: 'call_REAL_B', name: 'read', arguments: '{"path":"a.txt"}' } },
+  { type: 'tool/result', seq: 5, time: 1004, data: { turn: 1, step: 2, message: { role: 'tool', source: { kind: 'tool', callId: 'call_REAL_B' }, toolCallId: 'call_REAL_B', content: [{ type: 'text', text: 'boom' }], isError: true }, error: { name: 'Error', code: 'E' } } },
+  { type: 'assistant/message', seq: 6, time: 1005, data: { turn: 1, step: 3, message: { role: 'assistant', content: [{ type: 'reasoning', text: '思考不该进 blocks' }, { type: 'text', text: '真实形状的助手话' }] } } },
+  { type: 'llm/retry', seq: 7, time: 1006, data: { retry: 2, maxRetries: 10, failure: { code: 'TRANSPORT' } } },
+  { type: 'compaction/start', seq: 8, time: 1007, data: { compactionId: 'c-1', turn: 2 } },
+  { type: 'step/start', seq: 9, time: 1008, data: { turn: 1, step: 1 } },
+  { type: 'job/registered', seq: 10, time: 1009, data: { id: 'j1' } },
+  { type: 'request/header', seq: 11, time: 1010, data: { header: { tools: [] } } },
+]
+const REAL_DIR = join(SESS_PROJECT, 'sess-real')
+if (HAS_ZSTD) writeZstdSession(REAL_DIR, REAL_RECORDS, REAL_AT)
+else writePlainSession(REAL_DIR, REAL_RECORDS, REAL_AT)
+mod.resetSessionsCache()
+
+const realRes = await call('/git-tree/history?sessionId=sess-real')
+const rNodes = (realRes.body && realRes.body.nodes) || []
+const rBySeq = Object.fromEntries(rNodes.map(n => [n.seq, n]))
+ok('真实形状 fixture：GET history → 200 且 totalRecords=6（user+2 工具+assistant+retry+compaction）',
+  realRes.status === 200 && realRes.body.ok === true && realRes.body.totalRecords === 6
+  && rNodes.length === 6, JSON.stringify({ status: realRes.status, total: realRes.body.totalRecords, n: rNodes.length }))
+
+const rTools = rNodes.filter(n => n.kind === 'tool-result')
+ok('真实形状 fixture：2 个 tool/result 都配上了 call（callId 取自 data.toolCallId / data.message.source.callId）',
+  rTools.length === 2 && rTools.map(n => n.callId).sort().join(',') === 'call_REAL_A,call_REAL_B',
+  JSON.stringify(rTools.map(n => ({ seq: n.seq, callId: n.callId, name: n.name }))))
+
+ok('真实形状 fixture：tool 节点带 kind=tool-result（无 kind / tool / tool-call 会被 buildRelayTree 整行丢）',
+  rTools.length === 2 && rTools.every(n => n.kind === 'tool-result'),
+  JSON.stringify(rTools.map(n => n.kind)))
+
+const rA = rBySeq[3] || {}
+const parsedA = (() => { try { return JSON.parse(rA.argsRaw) } catch { return null } })()
+ok('真实形状 fixture：argsRaw 取自 data.arguments（={command:ls -la}）',
+  typeof rA.argsRaw === 'string' && parsedA && parsedA.command === 'ls -la', String(rA.argsRaw))
+
+const rB = rBySeq[5] || {}
+ok('真实形状 fixture：失败结果 isError===true（取自 data.message.isError），成功结果 isError===false',
+  rB.isError === true && rA.isError === false, JSON.stringify({ a: rA.isError, b: rB.isError }))
+
+ok('真实形状 fixture：tool 节点都有 name（面板标题要用它）',
+  rTools.length === 2 && rTools.every(n => typeof n.name === 'string' && n.name.length > 0),
+  JSON.stringify(rTools.map(n => n.name)))
+
+const rAsst = rBySeq[6] || {}
+ok('真实形状 fixture：assistant 正文取自 data.message.content，且 reasoning 不进 blocks',
+  rAsst.kind === 'assistant' && Array.isArray(rAsst.blocks)
+  && rAsst.blocks.length === 1 && rAsst.blocks[0].text === '真实形状的助手话',
+  JSON.stringify(rAsst.blocks))
+
+ok('真实形状 fixture：llm/retry 的 attempt 取自 data.retry（=2）', (rBySeq[7] || {}).attempt === 2,
+  JSON.stringify(rBySeq[7]))
+
+ok('真实形状 fixture：step/start、job/registered、request/header 都不产出节点',
+  rBySeq[9] === undefined && rBySeq[10] === undefined && rBySeq[11] === undefined,
+  JSON.stringify({ 9: Boolean(rBySeq[9]), 10: Boolean(rBySeq[10]), 11: Boolean(rBySeq[11]) }))
+
+const rSeqs = rNodes.map(n => n.seq)
+ok('真实形状 fixture：nodes 按 seq 升序', JSON.stringify(rSeqs) === JSON.stringify([...rSeqs].sort((a, b) => a - b)), rSeqs.join(','))
+
+// 同一个会话再问一次：节点缓存（键 = 文件指纹）不能改变任何语义
+const realAgain = await call('/git-tree/history?sessionId=sess-real')
+ok('真实形状 fixture：命中节点缓存后返回的节点与首次一致（缓存不改语义）',
+  JSON.stringify((realAgain.body && realAgain.body.nodes) || []) === JSON.stringify(rNodes)
+  && (realAgain.body || {}).totalRecords === 6,
+  JSON.stringify({ n: ((realAgain.body && realAgain.body.nodes) || []).length, total: (realAgain.body || {}).totalRecords }))
 
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
