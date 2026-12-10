@@ -11,28 +11,83 @@
  * 不能证明「真实数据认得出来」。本脚本就是那个端到端。
  *
  * ## 用法
- *   node F:/cache/temp/verify-history-real.mjs
- * 退出码：0 = 真实数据认得出来；1 = 有问题
+ *   node scripts/verify-history-real.mjs
+ *   node scripts/verify-history-real.mjs --root <会话根目录>
+ *   node scripts/verify-history-real.mjs --session <sessionId>
+ *
+ * 会话根默认取 `~/.dsh/sessions`（可用 --root 覆盖），仓库位置按脚本自身路径推导。
+ * 退出码：0 = 真实数据认得出来；1 = 有问题；2 = 找不到真实会话（测不了）
  */
 
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { Writable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 
-const REPO = 'D:/Users/陶鑫旺/Documents/deepseek-harness/default-workspace/dsh-git-tree'
-const SESS_ROOT = 'C:/Users/UserX/.dsh/sessions/--D-Users-~9676~946B~65FA-Documents-deepseek-harness-default-workspace--'
+/* 路径全部推导，不写死：这个脚本是要进公开仓库的，任何本机路径都是泄漏。
+ * 仓库 = 本文件所在目录的上一级；会话根 = ~/.dsh/sessions（可用 --root 覆盖）。 */
+const HERE = dirname(fileURLToPath(import.meta.url))
+const REPO = dirname(HERE)
+const SESS_ROOT = (() => {
+  const at = process.argv.indexOf('--root')
+  if (at >= 0 && process.argv[at + 1]) return resolve(process.argv[at + 1])
+  return join(homedir(), '.dsh', 'sessions')
+})()
 
-/* ---------- 找最大的真实会话（最有说服力） ---------- */
-const dirs = readdirSync(SESS_ROOT, { withFileTypes: true }).filter(d => d.isDirectory())
-let biggest = null
-for (const d of dirs) {
-  const f = join(SESS_ROOT, d.name, 'session.v4.jsonl.zstd')
-  if (!existsSync(f)) continue
-  const size = statSync(f).size
-  if (!biggest || size > biggest.size) biggest = { id: d.name, file: f, size }
+/* ---------- 找最大的真实会话（最有说服力） ----------
+ * 真实布局是 <root>/<项目 hash>/<sessionId>/session*.jsonl[.zstd]，
+ * 会话目录在第二层，别只扫一层（扫一层永远找不到）。
+ * 所以这里按「任意一层是项目、下一层是会话」去遍历，同时支持直接传 --session。 */
+const SESSION_FILE_RE = /^session.*\.jsonl(?:\.zstd)?$/i
+function scanDir(root, depth) {
+  const out = []
+  let entries
+  try {
+    entries = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const dir = join(root, entry.name)
+    let files
+    try {
+      files = readdirSync(dir)
+    } catch {
+      continue
+    }
+    const sessionFiles = files.filter((f) => SESSION_FILE_RE.test(f))
+    if (sessionFiles.length) {
+      for (const f of sessionFiles) {
+        const file = join(dir, f)
+        try {
+          const size = statSync(file).size
+          out.push({ id: entry.name, dir, file, size })
+        } catch { /* 读不到就跳过 */ }
+      }
+    } else if (depth > 0) {
+      out.push(...scanDir(dir, depth - 1))
+    }
+  }
+  return out
 }
-if (!biggest) { console.log('没有找到真实会话文件'); process.exit(1) }
+
+const wanted = (() => {
+  const at = process.argv.indexOf('--session')
+  return at >= 0 && process.argv[at + 1] ? process.argv[at + 1] : null
+})()
+
+const all = scanDir(SESS_ROOT, 2).filter((s) => !wanted || s.id === wanted)
+let biggest = null
+for (const s of all) {
+  if (!biggest || s.size > biggest.size) biggest = s
+}
+if (!biggest) {
+  console.log('在 ' + SESS_ROOT + ' 下没有找到真实会话文件（布局应是 <root>/<project>/<sessionId>/session*.jsonl[.zstd]）')
+  console.log('可用 --root <会话根> 或 --session <sessionId> 指定。这是「测不了」，不是验证失败。')
+  process.exit(2)
+}
 
 // 会话 id 对 history 路由来说就是目录名
 const sessionId = biggest.id
