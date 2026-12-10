@@ -115,6 +115,18 @@
 
 > 出处：`client.js` 的 `missingKind(history)`（`pruned` / `both` 才给按钮）、`historyHint()`（说明条从「补不回来」改成「已从磁盘补回 N 条」）、`historyBudget(loadedCount)`（1200 / 2400 / 3000 行三档）、`index.js` 的 `GET /git-tree/history` handler（分页、`nextBefore`、`hasMore`、`totalRecords`、`truncated`、`degraded`、500 `unreadable`）。
 
+## 10. 「会话」视图是空的 / 一直加载中
+
+**症状**：点了顶栏的「会话」开关，列表空着一直转圈，或者有行但每一行的燃烧分都是满格/空条。
+
+**原因**：三种，按代价从低到高查——① **Host 还是老代码**：`/git-tree/health` 里有 `sessions` 字段只说明 v1.2.0 起就有那条路由，**不代表**有 `burn`，会话视图要 v1.4.0 的 Host；② **这次没算完**：`/git-tree/sessions` 的 `partial: true` 表示有会话超了解压预算或解不动，它们的统计字段是 `null`，下一次扫描会补上；③ **本机没有 zstd**：Node < 22.15 时含 `.zstd` 的会话 `records` 全为 `null`、`burn` 全按 0 计——这是「算不出来」，不是「很轻」。
+
+**怎么办**：直接打开 `GET /git-tree/sessions`，看 `sessions[]` 每一项里**有没有 `burn` 键**。没有 → Host 是老代码，重启 DSH（顺带核 `/git-tree/health` 的 `version`）；有 `burn` 但 `records` 全 `null` → `node -v` 确认 ≥ 22.15；有 `burn`、列表非空、`partial: true` → 正常，没算完的会话排在末尾，过一会儿再刷新（结果缓存 30 秒）。列表为空且 `total` 为 0 → 会话根没扫到，看响应里的 `root` 指到哪、`missing` 是否为 0。
+
+> English: an empty or forever-loading Sessions view has three causes, cheapest first: an old Host (the `sessions` key in `/git-tree/health` predates `burn`; only a 1.4.0 Host has it), an unfinished scan (`partial: true` — some sessions timed out, their stats are `null` and fill in on the next scan), or Node < 22.15 without zstd (`records` all `null`, so `burn` reads 0 — that is "not measured", not "light"). Open `GET /git-tree/sessions` and check whether each entry has a `burn` key.
+
+> 出处：`index.js` 的 `GET /git-tree/sessions` handler（下发 `burn` / `total` / `missing` / `scanned`）、`scanSessions()`（算出 `total` / `missing`）、`enrichSessions()`（超预算的会话字段置 `null` 并置 `partial`）、`measureSession()`（本机无 zstd 时降级）、`sessionsSnapshot()`（30 秒缓存）；公式与权重见 [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) 第 12 节。
+
 ## 出处怎么查
 
 上文的 `> 出处：` 只写符号名（函数、常量、`STRINGS` 键、路由 handler），因为行号随版本与提交漂移：`grep -n "function missingKind" client.js` 比记住行号可靠。文档本身也要跟着代码走——改了行为就把对应那节一起改。

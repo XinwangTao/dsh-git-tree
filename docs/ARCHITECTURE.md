@@ -30,7 +30,7 @@ profile/package.json
     }
          │
          ├─ cordis.patch.yml:  - insert: [{ id: dsh-git-tree, name: "@local/dsh-git-tree" }]
-         │        └─ Host 进程 import index.js → apply(ctx) → 注册 4 条 /git-tree/* 路由
+         │        └─ Host 进程 import index.js → apply(ctx) → 注册 /git-tree/* 路由（现为七条）
          │
          └─ dsh.client → 页面加载 client.js（经典脚本）→
               __ModuleLoader__.load → factory(require) → require('react') →
@@ -224,3 +224,31 @@ Host 侧的字段与安全细节见 [`SECURITY.md`](SECURITY.md)；配置字段�
 - **Host**：解压边读边筛，不把整个解压结果攒在内存里；6 秒 deadline，超预算就返回**已经收集到的部分**并如实标 `truncated` / `hasMore`，不假装读完了。
 - **浏览器**：`historyBudget(loadedCount)` 决定行数上限 —— ≤2000 条用 1200 行，≤5000 条用 2400 行，再多也是 3000 行封顶（**不再涨**，防 DOM 爆掉）。
 - **原则**：一次点击只加载一页，翻几次由用户决定 —— 和 v1.1.1 的「加载更早的事件」同一条原则：**插件绝不自动加压**。
+
+## 12. 会话间的燃烧度 / Burn across sessions
+
+第 11 节解决的是「**这一个**会话看不全」；这一节解决另一个问题：**本机几百个会话里，哪个最烧。**
+
+本机实测：**312 个会话**，最烧的那个 `records=30688`、`compactions=107`。
+
+### 为什么这两件事是一起的
+
+`/git-tree/sessions` 从 v1.2.0 起就在返回 `records` / `compactions` / `toolCalls`，但面板从来没消费过它们 —— 面板只画当前会话。v1.4.0 把这条线接通：Host 在响应里加 `burn`（0–100），面板加一个「会话」视图消费它。
+
+### burn 公式与权重
+
+```text
+burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions + 0.2*toolCalls/maxToolCalls))
+```
+
+三个权重对应三种不同的「烧」：`records`（0.5）是**上下文消耗**，直接就是被塞进模型的东西；`compactions`（0.3）是**压力**，压缩是上下文撑爆之后打的补丁；`toolCalls`（0.2）是**工作量**，同样多轮对话里调用越多越实。记录数给最高权重，因为它是「烧掉多少上下文」最接近的代理量。
+
+### 三条必须守住的规则
+
+1. **分母按全部扫描到的会话算，不按分页子集**。若用 `limit` 之后那一页算最大值，同一个会话的 `burn` 会随 `limit` 变化 —— 分数就不再是可比较的量，界面一换页次就自相矛盾。
+2. **`null` 排在末尾，永远**。`null` 是「没算出来」（超预算 / 本机没有 zstd / 读不到），不是「很轻」；把它混进升序里会排到最前面，正好把人引向最错的方向。
+3. **面板只在进入「会话」视图时请求，关闭后不轮询**。会话视图要列全部会话，比画当前会话的事件树贵得多 —— 和 v1.1.1「一次点击只翻一页」、v1.3.0「不自动连续翻」是同一条原则：**插件绝不自动给会话加压**。
+
+### 一个典型的信息丢失点
+
+`scanSessions()` 内部一直算着 `total` / `missing`，但路由只下发了 `sessions` / `truncated` / `partial`，于是界面永远显示不出「200 / 312」这种「这一页之外还有多少」的事实。v1.4.0 把它们一并下发。这类「内部算好了、响应里没带」的字段是最典型的丢失点：加字段时要拿 Host 的内部返回值与响应体逐个核，不能只看面板有没有报错。

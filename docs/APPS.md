@@ -211,7 +211,7 @@
 | `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version, sessions }` |
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
-| `/git-tree/sessions` | exact | GET | —（最多 200 个会话，结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, sessions[] }` |
+| `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&q=<substring>`（全省略 = `burn` / `desc` / 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, sessions[] }` |
 | `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session }` |
 | `/git-tree/history` | exact | GET | `?sessionId=<id>&before=<seq>&limit=<n>`（`before` 省略 = 最新一页；`limit` 默认 500、最大 2000） | 200 `{ ok, sessionId, nodes[], nextBefore, hasMore, totalRecords, truncated }` |
 
@@ -221,12 +221,33 @@
 - `source` 是 `user` / `example` / `none`；`error` 是最近一次解析错误（正常为 `null`）。
 - `/git-tree/health` 的 `version` 读自 `package.json`，读不到时为 `null`；`count` 是本次快照的条目数。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
-- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls`；`root` 是扫描根，`truncated` 表示总数超过 200、只回了前 200 个，`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）。
+- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）。
 - `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
 - `/git-tree/launch` 成功时 `launched` 形状：`{ app, path }` 或 `{ app, project, path }`（带项目时）。请求里的 `cwd` 必须是绝对且存在的目录，否则被忽略（不报错）。
 - 七条路由都先过 DSH 的 `connection.requestRejection` 信任栅栏：未认证/跨源请求在业务逻辑之前就被拒。
+
+### `/git-tree/sessions` 的查询参数与 `burn`
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `sort` | `burn` | 排序键：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` |
+| `order` | `desc` | `desc` 大的在前、`asc` 小的在前 |
+| `limit` | 200 | 本次最多返回多少个会话（夹在 1–500 之间，超出上限按 500）；被截断时 `truncated` 为 `true` |
+| `q` | 空 | 对 `title` 与 `id` 做**不区分大小写**的子串匹配 |
+
+参数非法**不报错、不返回 400**：未知的 `sort` / `order`、不是正整数的 `limit`、空字符串 `q` 一律回落默认值，HTTP 仍是 200。这条路由是只读清单，没有自己的错误码（`bad-request` / `not-found` 只属于 `/stats` 与 `/history` 的 `sessionId` 校验）。
+
+每个会话多一个 `burn`（0–100 的燃烧分），公式原样如下：
+
+```text
+burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions + 0.2*toolCalls/maxToolCalls))
+```
+
+- 权重对应三种「烧」：`records`（0.5）上下文消耗、`compactions`（0.3）压缩压力、`toolCalls`（0.2）工作量。
+- `null` 参与计算时按 **0** 计；三个分母按**本次扫描到的全部会话**取最大值，不是按 `limit` 之后的那一页 —— 否则同一个会话的 `burn` 会随 `limit` 变化。
+- 排序时被比较字段为 `null` 的行**一律排在末尾**（不论 `desc` 还是 `asc`）：`null` 的含义是「没算出来」，不是「很轻」，排进比较里等于把「未知」当成「0」。按 `burn` 排时，`records` 为 `null` 的会话同样当 `null` 处理、排末尾（它的 `burn` 虽然按 0 算出来了，但那是「没算出来」，不该混进真实分数里）；`mtime` / `bytes` 扫盘时必有值，不会 `null`。
 
 错误码（`/launch` 失败体统一为 `{ ok: false, code, message }`；图标路由的 404 只有 `{ code: "not-found" }`）：
 

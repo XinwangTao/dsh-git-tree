@@ -2,6 +2,33 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.4.0] - 2026-12-10
+
+1.3.0 让面板读得到磁盘上的完整历史，但它只解决「当前这个会话看不全」。1.4.0 回答另一个问题：**本机几百个会话里，哪个最烧**。
+
+### Added
+
+- **`GET /git-tree/sessions` 扩展成能排序、能搜索、带燃烧分**（Host）：新增查询参数 `sort`（`burn` 默认 / `mtime` / `records` / `compactions` / `toolCalls` / `bytes`）、`order`（`desc` 默认 / `asc`）、`limit`、`q`（对 `title` 与 `id` 做不区分大小写的子串匹配）。响应新增 `total`（扫描到的会话总数）、`missing`（列目录读不到的项数）、`scanned`（本次统计过的会话数）；每个会话新增 `burn`（0–100）。参数非法只回落默认值，不返回 400。
+- **`burn` 燃烧分**：`burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions + 0.2*toolCalls/maxToolCalls))`。三个权重分别对应上下文消耗、压缩压力、工作量；`null` 参与计算时按 0 计；三个分母按**全部扫描到的会话**取最大值，不按分页子集（否则同一个会话的分数会随 `limit` 变）；排序时 `null` 一律排在末尾（`null` 是「没算出来」，不是「很轻」）。
+- **面板「会话」视图**：顶栏多一个「会话」开关。打开后**不渲染事件树**（省 DOM），改为列出本机所有会话：标题 / `records` / `compactions` / `toolCalls` / 相对时间 / 燃烧分色条；可按上述任一维度排序、可搜索，点一行切到该会话。进入视图才发请求，关闭后不轮询。
+
+### Changed
+
+- **文档**：`docs/ARCHITECTURE.md` 新增第 12 节「会话间的燃烧度」；`docs/APPS.md` 补 `/git-tree/sessions` 的查询参数、`burn` 公式与新增响应字段；`docs/TROUBLESHOOTING.md` 新增第 10 条「会话视图是空的 / 一直加载中」；README 补会话视图说明并把版本徽章升到 1.4.0。
+
+### Verified
+
+- 本机实测 **312 个会话**；最烧的那个 `records=30688`、`compactions=107`，与 1.3.0 一节里那份 30688 条记录 / 107 次压缩的真实会话数字一致。
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`（全仓 31 个文件，exit 0）；四份文档里引用的本地图片逐条 `existsSync` 全部可达（0 缺失）。
+
+### 已知限制
+
+- **新字段要重启 DSH 才生效**（Host 半边）：未重启的实例 `/git-tree/sessions` 响应里没有 `burn`，也没有 `total` / `missing` / `scanned`，面板的「会话」视图拿不到排序与色条。
+- **`burn` 是相对分数**：三个分母来自本机当前扫描到的会话，换机器或会话集变化后同一会话的分数会变；它不是绝对 token 数，只适合在本机横向比较。
+- 本机 Node < 22.15 时 `.zstd` 会话的 `records` / `compactions` / `toolCalls` 仍是 `null`、`burn` 按 0 计 —— 界面显示的是「算不出来」，不是「很轻」。
+
+---
+
 ## [1.3.0] - 2026-12-10
 
 1.2.0 让长会话「找得到、导得出」，1.3.0 让被压缩修剪掉的历史「拿得回来」：Host 新增一条按页读磁盘的分页路由，面板多一条「从磁盘加载完整历史」的通道。

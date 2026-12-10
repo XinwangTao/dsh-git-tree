@@ -1,7 +1,7 @@
 # GitTree · DSH 右侧栏的多泳道事件树
 
 [![CI](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml/badge.svg)](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml)
-![version](https://img.shields.io/badge/version-1.3.0-3B82F6)
+![version](https://img.shields.io/badge/version-1.4.0-3B82F6)
 ![license](https://img.shields.io/badge/license-MIT-10B981)
 ![node](https://img.shields.io/badge/node-%E2%89%A520-339933)
 ![platform](https://img.shields.io/badge/platform-DSH%20desktop-8B5CF6)
@@ -16,11 +16,12 @@
 
 ## 它解决什么 / Why you want it
 
-> English: In a long session with several concurrent subagents you only see "running" — not who is doing what, how far along it is, or when it merges back. GitTree lays that out as a map: one lane per executor, time flowing downward, explicit fork/merge curves, and errors that are red at a glance.
+> English: In a long session with several concurrent subagents you only see "running" — not who is doing what, how far along it is, or when it merges back. GitTree lays that out as a map: one lane per executor, time flowing downward, explicit fork/merge curves, and errors that are red at a glance. Across the whole machine it also answers "which of my sessions burned the most": a 0–100 burn score ranks every session by records, compactions and tool calls.
 
 - **多子代理并行时看不清顺序**：同一轮里开 5 个子 Agent，界面上只有「正在运行」——谁先派、谁还在跑、什么时候合流，全靠盯滚动日志。
 - **长会话翻不到关键节点**：几千条工具结果之后，那次派发、那次审查、那次报错早就滚出视野。
 - **想把执行过程导出去复盘**：逐条截图截不全，日志是流水账；GitTree 能导 Markdown 摘要、独立 SVG 蓝图，或**结构化 JSON**（给脚本消费）。
+- **本机几百个会话，不知道哪个最烧**：顶栏的「会话」视图把每个会话的记录数、压缩次数、工具调用量加权成一个 **0–100 的燃烧分**，按它排序——先看最烧的那个，再决定从哪复盘。
 
 回头复盘一次「6 个子 Agent 并行审代码」时，这张图就是这次任务的执行档案。
 
@@ -134,7 +135,7 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 ## 界面 / What you see
 
-> English: Top bar (language, counter, search, four view buttons, export) → launcher bar → lane cards → the event canvas with the bottom statistics/legend; long sessions keep a tail window and can page history backwards.
+> English: Top bar (language, counter, search, four view buttons plus a Sessions toggle, export) → launcher bar → lane cards → the event canvas with the bottom statistics/legend; long sessions keep a tail window and can page history backwards.
 
 下面几张实拍截图各讲一件事，按从上到下的面板顺序排：整体面板、示例配置提示条、演示模式、搜索、导出、英文界面；`docs/shots/` 里另有两张长会话的实拍（压缩后只剩几十行、以及能翻回去的那次），放在「已知限制」一节。
 
@@ -142,12 +143,14 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 从上到下的结构：
 
-1. **顶栏**：`GitTree` 名字、事件/泳道计数（有搜索时显示「命中 N / 共 M 个事件」）、语言切换（中/EN）、四个视图按钮 `聚焦`（对某条泳道，再点变 `全部`）、`总览`（行高压成点阵概览）、`演示`（静态样例）、`跟随`（自动滚到最新；向上翻会暂停并出现「↓ 最新事件」胶囊），以及导出入口。
+1. **顶栏**：`GitTree` 名字、事件/泳道计数（有搜索时显示「命中 N / 共 M 个事件」）、语言切换（中/EN）、四个视图按钮 `聚焦`（对某条泳道，再点变 `全部`）、`总览`（行高压成点阵概览）、`演示`（静态样例）、`跟随`（自动滚到最新；向上翻会暂停并出现「↓ 最新事件」胶囊），外加一个 `会话` 开关（把事件树换成全会话清单，见下），以及导出入口。
 2. **搜索**：搜索框对行标题、详情、工具名、调用 id 做大小写不敏感的子串匹配；`Esc` 清空；0 命中时给说明和「清除搜索」按钮；搜索期间自动暂停跟随。
 3. **工具条**：来自 `apps.json`，点图标启动本机软件/打开链接（见下方「配置工具条」一节）。条目下有 `projects[]` 时先弹项目菜单，最后一行是「只打开应用（不带项目）」。
 4. **泳道卡片**：主会话 + 每条子 Agent 一张，左边框是泳道色，标注「运行中/已结束」。点卡片聚焦该泳道（其它变暗），再点回到全部。
 5. **事件画布**：SVG 画泳道竖线与分叉/合流曲线，行是绝对定位的 DOM。悬停看 tooltip（图形名 / 泳道名+色条 / 时间 / 标题 / 详情 / 错误摘要），点行尝试在对话里滚到对应位置。
 6. **底部**：事件数 · 泳道数 · 时间跨度 · 错误数 · 最常用工具 Top5，加图形图例；只加载了尾部一页时，还有「加载更早的子代理」按钮往回翻。
+
+**「会话」视图**：顶栏打开 `会话` 后不再画事件树（省 DOM），改为列出本机所有会话——标题、`records`、`compactions`、`toolCalls`、相对时间，以及一条 0–100 的燃烧分色条；可按任一维度排序、可搜索，点一行切到那个会话。进入视图才发请求、关掉就停，不给会话额外加压；它只回答「哪个会话最烧」，不改任何会话数据。
 
 **工具条配置提示条**：没有 `apps.json`（回退示例配置）或配置解析失败时，工具条下方会出现一条提示条（`role="status"`，右侧「知道了」关闭）：info 说明当前用的是插件自带的示例配置、怎么改成自己的；解析失败时变成 warn 并带上错误原文。它只解释「工具条为什么是这样」，不会替你创建或修改配置文件。
 
@@ -165,7 +168,7 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 **中英双语**：界面默认跟随浏览器语言（`navigator.language` 以 `zh` 开头用中文，否则英文），顶栏 `EN` / `中` 按钮可即时切换并记住；所有文案集中在 `client.js` 顶部的 `STRINGS` 表，测试保证两套键集完全相等——**连树行标题也是双语的**（`Subagent reviewer` / `Task …` / `Merge …` / `reviewed 4 items`）。
 
-**English.** The panel stacks a top bar (counter, search, language switch, Focus/Overview/Demo/Follow, export), the launcher bar, lane cards, and the event canvas. Click a lane card to focus that lane; click again to clear. Hover a row for a tooltip, click it to try to scroll the conversation to that event. The footer shows event/lane counts, time span, error count and the top-5 tools. Long sessions keep only a tail window, and a "load earlier subagents" button pages history backwards. Export produces either a Markdown digest (copy or download) or a standalone SVG blueprint. When the launcher bar falls back to the bundled example config, or the config fails to parse, an inline notice bar under the launcher says so (info for the example config, warn carrying the parse error) and can be dismissed.
+**English.** The panel stacks a top bar (counter, search, language switch, Focus/Overview/Demo/Follow, export), the launcher bar, lane cards, and the event canvas. Click a lane card to focus that lane; click again to clear. Hover a row for a tooltip, click it to try to scroll the conversation to that event. The footer shows event/lane counts, time span, error count and the top-5 tools. Long sessions keep only a tail window, and a "load earlier subagents" button pages history backwards. Export produces either a Markdown digest (copy or download) or a standalone SVG blueprint. When the launcher bar falls back to the bundled example config, or the config fails to parse, an inline notice bar under the launcher says so (info for the example config, warn carrying the parse error) and can be dismissed. A `Sessions` toggle replaces the tree with a ranked list of every session on this machine — title, records, compactions, tool calls, relative time and a 0–100 burn bar — sortable and searchable, click through to a session, and only fetched while that view is open.
 
 ## 图形词典 / Glyph dictionary
 
