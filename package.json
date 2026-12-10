@@ -57,6 +57,7 @@
     "pii": "node scripts/pii-scan.mjs",
     "verify:live": "node scripts/verify-live.mjs",
     "verify:live:json": "node scripts/verify-live.mjs --json",
+    "verify:history": "node scripts/verify-history-real.mjs",
     "install:plugin": "node scripts/install.mjs"
   },
   "dsh": {
