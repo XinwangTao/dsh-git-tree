@@ -156,7 +156,18 @@ if (pkgVersion && pkgVersion !== latestTag) {
   if (bad) fails.push({ id: 'F4', detail: bad })
 }
 
-/* ---------- WARN 层：逐提交关键词（尽力而为，不判失败） ---------- */
+/* ---------- WARN 层：逐提交关键词（尽力而为，不判失败） ----------
+ * 另读 docs/CHANGELOG-AUDIT-BASELINE.json：人工已核对过的条目不再重复报警。
+ * 理由见那份文件的 $comment —— 同一个 12 条报警重复出现几次，人就会习惯性忽略。
+ * 基线只压「重复噪音」，不压「新增」：不在基线里的未匹配项照样列出来。
+ */
+const BASELINE_PATH = 'docs/CHANGELOG-AUDIT-BASELINE.json'
+let baselined = new Map()
+try {
+  const j = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'))
+  for (const e of j.entries || []) baselined.set(e.hash, e)
+} catch { /* 没有基线文件就全量报警，不静默跳过 */ }
+
 const EXEMPT_PREFIXES = ['chore:', 'style:', 'ci:', 'build:', 'release:']
 
 function candidates(subject) {
@@ -184,6 +195,7 @@ function howMentioned(commit, body) {
 }
 
 const perVersion = []
+const staleBaseline = []
 for (let i = 1; i < tags.length; i++) {
   const prev = tags[i - 1]
   const cur = tags[i]
@@ -198,11 +210,18 @@ for (let i = 1; i < tags.length; i++) {
       return { ...c, status: 'exempt' }
     }
     const how = howMentioned(c, body)
-    if (how) return { ...c, status: 'matched', how }
+    if (how) {
+      // 曾被人工核过、现在能被匹配器命中了 ⇒ 基线该缩小
+      const b = baselined.get(c.hash)
+      return { ...c, status: 'matched', how, staleBaseline: b ? b.verdict : null }
+    }
+    const b = baselined.get(c.hash)
+    if (b) return { ...c, status: 'audited', verdict: b.verdict, note: b.note }
     return { ...c, status: 'unmatched' }
   })
   for (const r of rows) {
     if (r.status === 'unmatched') warns.push({ version: ver, hash: r.hash, subject: r.subject })
+    if (r.staleBaseline) staleBaseline.push({ version: ver, hash: r.hash, verdict: r.staleBaseline })
   }
   perVersion.push({ version: ver, prev, cur, rows })
 }
@@ -237,20 +256,28 @@ if (asJson) {
   for (const p of perVersion) {
     const m = p.rows.filter((r) => r.status === 'matched').length
     const e = p.rows.filter((r) => r.status === 'exempt').length
+    const a = p.rows.filter((r) => r.status === 'audited').length
     const u = p.rows.filter((r) => r.status === 'unmatched').length
-    console.log(`  v${p.version}  ${p.rows.length} 笔：${m} 匹配 / ${e} 豁免 / ${u} 未匹配`)
+    console.log(`  v${p.version}  ${p.rows.length} 笔：${m} 匹配 / ${e} 豁免 / ${a} 已人工核过 / ${u} **新增未匹配**`)
     for (const r of p.rows.filter((x) => x.status === 'unmatched')) {
-      console.log(`       ? ${r.hash}  ${r.subject.slice(0, 64)}`)
+      console.log(`       NEW  ${r.hash}  ${r.subject.slice(0, 64)}`)
     }
   }
   console.log('')
   if (warns.length) {
-    console.log(`  ⚠️ ${warns.length} 笔提交没能自动匹配到 CHANGELOG 文字。`)
+    console.log(`  ⚠️ ${warns.length} 笔**新增**未匹配提交（不在人工审计基线里）。`)
     console.log('     **这不等于漏记，也不等于已记载** —— 中文提交 + 散文 CHANGELOG 下')
-    console.log('     关键词匹配本就不可靠，请人工扫一眼上面几行。')
-    console.log('     加 --strict 可把它当失败处理。')
+    console.log('     关键词匹配本就不可靠。请人工扫一眼，然后二选一：')
+    console.log(`       ① 真漏记 → 补进对应版本的 CHANGELOG`);
+    console.log(`       ② 误报   → 记进 ${BASELINE_PATH}（必须写依据）`)
+    console.log('     加 --strict 可把新增未匹配当失败处理。')
   } else {
-    console.log('  ✅ 所有提交都匹配到了 CHANGELOG 文字')
+    console.log(`  ✅ 没有新增未匹配提交（${baselined.size} 笔历史未匹配已人工核对并记入基线）`)
+  }
+  if (staleBaseline.length) {
+    console.log('')
+    console.log(`  ℹ️  ${staleBaseline.length} 笔基线条目现在能被匹配器命中了，可以从基线移除（让基线保持最小）：`)
+    for (const s of staleBaseline) console.log(`       ${s.hash}  v${s.version}  (${s.verdict})`)
   }
   console.log('')
   console.log(failed

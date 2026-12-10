@@ -331,6 +331,11 @@ dsh-git-tree/
    `npm test` 对它只做 `node --check`（语法），**不执行** —— 这一点的诚实表述是：
    `npm test` 的绿灯**不覆盖**这条检查，得单独跑。
 
+   参数：`--root <会话根目录>`（默认 `~/.dsh/sessions`）、`--session <sessionId>`（只看某一个）。
+   退出码三态，与 `verify-live` 同一套契约：**0** = 检查通过、**1** = 检查发现不一致、
+   **2** = 测不了（找不到真实会话 / 缺 `zstd` 解压能力）—— 「测不了」与「检查失败」必须分开，
+   否则一个没有会话文件的机器上会得到一条看起来像「插件坏了」的红。
+
 ## 贡献 / Contributing
 
 > English: Read `CONTRIBUTING.md` first — three hard rules (classic script, keep the DEBUG seam and tests in sync, always add both zh and en strings), then `npm test` + `npm run pii` before a PR.

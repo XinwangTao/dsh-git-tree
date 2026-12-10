@@ -1,0 +1,96 @@
+{
+  "$comment": [
+    "CHANGELOG 人工审计基线。由 scripts/check-changelog-completeness.mjs 读取。",
+    "",
+    "## 为什么需要这个文件",
+    "",
+    "闸门的 WARN 层用关键词匹配，在「中文提交 + 散文 CHANGELOG」下结构性失准：",
+    "2026-12-10 实测 12 笔未匹配，4 个独立审计员逐笔人工核对后确认",
+    "**9 笔是误报、3 笔是真漏记**。也就是说匹配器的价值不在判定，而在**提示人去看**。",
+    "",
+    "但如果不记录「这些已经看过了」，每次 npm test 都会报同样十几条，",
+    "几次之后人就会习惯性忽略它 —— 那等于把闸门变成噪音。",
+    "",
+    "所以：已人工核对过的记进这里，闸门只对**新增的**未匹配项大声报警。",
+    "",
+    "## 规矩",
+    "",
+    "1. 每条必须写 verdict 与依据。verdict 只能是：",
+    "   COVERED  = CHANGELOG 已用别的措辞写清（误报）",
+    "   TRIVIAL  = 纯文档/格式/版本号，不值得单独进 CHANGELOG",
+    "   MISSING  = 真漏记 —— 这种必须**先补 CHANGELOG** 再记进基线，",
+    "              并在 note 里写清补在哪一版。不许只记基线不补。",
+    "2. 基线要能缩小：如果某条后来能被匹配器命中，闸门会提示「可以移除」。",
+    "3. 不许为了让闸门变绿往这里塞没核过的条目。未核过就让它报警。"
+  ],
+  "auditedAt": "2026-12-10",
+  "auditMethod": "4 个独立审计员按版本区间并行逐笔人工核对（git show 看实质改动 + 读对应 CHANGELOG 段）",
+  "entries": [
+    {
+      "hash": "bfe5115",
+      "version": "1.1.1",
+      "verdict": "COVERED",
+      "note": "这笔本身就在写 CHANGELOG：paged 路径「339 行 → 443 行，0.6 秒」与两张截图都记了"
+    },
+    {
+      "hash": "2332f32",
+      "version": "1.1.1",
+      "verdict": "COVERED",
+      "note": "1.1.1 段的内容来源（CHANGELOG +54 行），Changed 逐条对应它改的文档"
+    },
+    {
+      "hash": "000e516",
+      "version": "1.1.1",
+      "verdict": "COVERED",
+      "note": "Security 段精确到实现：裸字符串前缀比较 → 比到目录分隔符，含变异测试实跑结论"
+    },
+    {
+      "hash": "57d6efa",
+      "version": "1.1.1",
+      "verdict": "MISSING",
+      "note": "真漏记，已补：apps.json 缓存键 path+mtime → path+mtime+size（补进 1.1.1 的 Fixed；并修正 1.1.0 里「按 mtime 自动重读」的旧措辞）"
+    },
+    {
+      "hash": "9c3750f",
+      "version": "1.3.0",
+      "verdict": "COVERED",
+      "note": "1.3.0 主功能，Added 两条 + Changed 两条逐项对上（路由参数、按钮、historyBudget、6 秒 deadline）"
+    },
+    {
+      "hash": "62e72a5",
+      "version": "1.3.0",
+      "verdict": "TRIVIAL",
+      "note": "文档 + 版本号；Changed 已逐条列出它改的四个文档，版本号属发版机制"
+    },
+    {
+      "hash": "114f6a2",
+      "version": "1.3.0",
+      "verdict": "COVERED",
+      "note": "Verified 段写清了「为什么修 + 修后指标」；另半条 GITTREE_NO_OPEN 曾未记，已补进 1.3.0 的 Changed"
+    },
+    {
+      "hash": "621387c",
+      "version": "1.4.0",
+      "verdict": "COVERED",
+      "note": "1.4.0 主功能，Added 三条对应（sort/order/limit/q + total/missing/scanned、burn 公式与分母口径、面板会话视图）"
+    },
+    {
+      "hash": "792ce5f",
+      "version": "1.4.0",
+      "verdict": "COVERED",
+      "note": "事后修补，最终行为已被 Added 的「可按任一维度排序、可搜索」与 q 参数说明覆盖；placeholder/防抖属发布说明粒度以下"
+    },
+    {
+      "hash": "3f712ab",
+      "version": "1.4.0",
+      "verdict": "COVERED",
+      "note": "该提交本身就是发布说明；它改的另 4 个文件被 Changed 逐条列出"
+    },
+    {
+      "hash": "e227957",
+      "version": "1.4.0",
+      "verdict": "MISSING",
+      "note": "真漏记，已补：verify:history 上一版写死本机绝对路径且只扫一层 → 永远找不到会话；现已改可公开运行 + --root/--session + exit 2 契约（补进 1.4.0 的 Changed）"
+    }
+  ]
+}
