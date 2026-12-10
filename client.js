@@ -112,6 +112,13 @@
       btnLoadEarlier: '加载更早的事件',
       btnNoMore: '没有更早的可加载页',
       btnLoading: '加载中…',
+      // 从磁盘加载完整历史（GET /git-tree/history）：被压缩修剪的记录在磁盘上还在，能一页页补回来
+      btnLoadDisk: '从磁盘加载完整历史',
+      diskLoaded: '已加载 {n} 条',
+      diskAll: '磁盘历史已全部加载',
+      diskDegraded: '本机 Node 版本解不动 zstd，读不了磁盘历史。',
+      diskFailed: '从磁盘读历史失败（Host 没有这个路由），按钮已隐藏。',
+      historyRestored: '已从磁盘补回 {n} 条。',
       emptyTitle: '还没有事件',
       emptyHint: '开始一次对话后，这里会出现分叉的事件树',
       legendLine1: '◯ 提交 · ● 推送 · ◉ 审查 · ✓ 测试 · ✕ 失败 · ◇ 派发 · ◎ 合流',
@@ -262,6 +269,13 @@
       btnLoadEarlier: 'Load earlier events',
       btnNoMore: 'No earlier page left',
       btnLoading: 'Loading…',
+      // load full history from disk (GET /git-tree/history): pruned records still sit on disk
+      btnLoadDisk: 'Load full history from disk',
+      diskLoaded: '{n} loaded',
+      diskAll: 'Disk history fully loaded',
+      diskDegraded: 'This Node build cannot decompress zstd, so the on-disk history cannot be read.',
+      diskFailed: 'Reading history from disk failed (the host has no such route); the button was hidden.',
+      historyRestored: 'Restored {n} records from disk.',
       emptyTitle: 'No events yet',
       emptyHint: 'Start a conversation and the branching event tree appears here',
       legendLine1: '◯ commit · ● push · ◉ review · ✓ test · ✕ fail · ◇ handoff · ◎ merge',
@@ -2154,6 +2168,53 @@
     return 'none';
   }
 
+  /* 把 Host 分页返回的旧节点并进当前窗口（纯函数，返回新数组，绝不改入参）。
+   * 规则：① 有 seq 的按 seq 去重，**同 seq 保留已存在的那个**（实时节点可能比磁盘那份新）；
+   * ② 结果按 seq 升序（树要按时间从早到晚铺）；
+   * ③ 没有 seq 的节点全部保留，放最前面并保持各自相对顺序（不去重，因为没法判重）。
+   * key 用归一化后的数字，字符串 seq（"12"）也算有 seq，避免同一记录因类型不同并存两份。 */
+  function historySeqOf(node) {
+    const s = node ? node.seq : undefined;
+    if (typeof s === 'number' && isFinite(s)) return s;
+    if (typeof s === 'string' && s.trim() !== '') {
+      const n = Number(s);
+      if (isFinite(n)) return n;
+    }
+    return null;
+  }
+
+  function mergeHistoryNodes(current, incoming) {
+    const cur = Array.isArray(current) ? current : EMPTY;
+    const inc = Array.isArray(incoming) ? incoming : EMPTY;
+    const loose = [];                 // 没有 seq 的：保持相对顺序，放最前
+    const bySeq = new Map();          // seq → 节点（先来的赢）
+    const push = function (list) {
+      for (let i = 0; i < list.length; i += 1) {
+        const node = list[i];
+        if (!node || typeof node !== 'object') continue;
+        const seq = historySeqOf(node);
+        if (seq === null) { loose.push(node); continue; }
+        if (!bySeq.has(seq)) bySeq.set(seq, node);
+      }
+    };
+    push(cur);   // current 先入，冲突时它就是「已存在的那个」
+    push(inc);
+    const seqs = [];
+    bySeq.forEach(function (_v, k) { seqs.push(k); });
+    seqs.sort(function (a, b) { return a - b; });
+    const out = loose.slice();
+    for (let i = 0; i < seqs.length; i += 1) out.push(bySeq.get(seqs[i]));
+    return out;
+  }
+
+  /* 行数护栏：从磁盘补回多少条，就按档位给多少行上限；到 3000 为止不再涨（再涨 DOM 会卡死）。 */
+  function historyBudget(loadedCount) {
+    const n = num(loadedCount, 0);
+    if (n <= 2000) return { maxRows: 1200, warnAt: 2000 };
+    if (n <= 5000) return { maxRows: 2400, warnAt: 5000 };
+    return { maxRows: 3000, warnAt: 5000 };
+  }
+
   function historyHint(ctx, lang) {
     const c = ctx && typeof ctx === 'object' ? ctx : {};
     const compactions = num(c.compactions, 0);
@@ -2171,12 +2232,18 @@
         const missing = num(h.missing, 0);
         const firstSeq = num(h.firstSeq, 0);
         const gap = missing > 0 ? t(lang, 'historyGap', { n: missing }) : '';
-        // pruned / both 时明确说「这些补不回来」，否则用户会一直点「加载更早」白等
-        const lost = missing > 0 ? t(lang, 'historyLost', { n: missing }) : '';
+        /* 已经从磁盘补回的条数（/git-tree/history 真读过一页以上）：>0 时不再说「补不回来」，
+         * 换成「已从磁盘补回 N 条」—— 同一条缺失只说一次，说的还是当下的处置而不是死结论。 */
+        const restored = num(c.restored, 0);
+        // pruned / both 且没从磁盘补过：如实说「这些补不回来」，否则用户会一直点「加载更早」白等
+        const lost = missing > 0
+          ? (restored > 0 ? ' ' + t(lang, 'historyRestored', { n: restored }) : t(lang, 'historyLost', { n: missing }))
+          : '';
         const canPage = kind === 'paged' || kind === 'both';
         // noMore：组件探测过「点了也翻不动」后传进来，用终态文案替换「还能往回翻」
+        // restored > 0 时已经说明了磁盘补回多少，不再叠一句「补不回来」自相矛盾
         const page = c.noMore === true
-          ? ' ' + t(lang, 'historyNoMore')
+          ? (restored > 0 ? '' : ' ' + t(lang, 'historyNoMore'))
           : (canPage ? ' ' + t(lang, 'historyPaged') : '');
         return {
           level: 'info',
@@ -2215,6 +2282,7 @@
     '.gt-history-hint-text { flex:1 1 auto; min-width:0; }',
     '.gt-history-hint-btn { flex:0 0 auto; padding:1px 7px; font-size:10.5px; }',
     '.gt-history-hint-btn:disabled { opacity:.55; cursor:default; }',
+    '.gt-history-hint-count, .gt-history-hint-note { flex:0 0 auto; font-size:10.5px; opacity:.85; }',
     '.gt-body { position:relative; flex:1 1 auto; min-height:0; display:flex; }',
     '.gt-scroll { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; }',
     '.gt-canvas { position:relative; }',
@@ -2664,6 +2732,27 @@
           const setOlderDead = olderDeadState[1];
           const nodeCountRef = React.useRef(0);
           const olderTimerRef = React.useRef(0);
+          /* 从磁盘补回的历史（GET /git-tree/history）：diskNodes 单独存，渲染时与实时节点合流。
+           * diskNext = 下一页的 before；diskMore=false 是「磁盘历史已全部加载」的终态；
+           * diskDead = 路由不可用 / 返回坏了 / 本机 Node 没有 zstd —— 一次结论，按钮隐藏并说明。 */
+          const diskNodesState = React.useState(EMPTY);
+          const diskNodes = diskNodesState[0];
+          const setDiskNodes = diskNodesState[1];
+          const diskNextState = React.useState(null);
+          const diskNext = diskNextState[0];
+          const setDiskNext = diskNextState[1];
+          const diskMoreState = React.useState(true);
+          const diskMore = diskMoreState[0];
+          const setDiskMore = diskMoreState[1];
+          const diskLoadingState = React.useState(false);
+          const diskLoading = diskLoadingState[0];
+          const setDiskLoading = diskLoadingState[1];
+          const diskDeadState = React.useState(false);
+          const diskDead = diskDeadState[0];
+          const setDiskDead = diskDeadState[1];
+          const diskReasonState = React.useState('');
+          const diskReason = diskReasonState[0];
+          const setDiskReason = diskReasonState[1];
 
           // 导出菜单：点菜单外区域或按 Esc 关闭。只在打开时挂 document 监听，关掉就摘，
           // 不常驻 —— 面板被卸载/重挂时也不会留下野监听。
@@ -2835,6 +2924,10 @@
             }).join(','),
             outlineSignature(outlineSrc),
             callsSignature(callSrc),
+            /* 磁盘历史一旦并进来，签名必须跟着变，否则加载完不会重建树（最容易漏的一处）：
+             * 条数 + 最后一个磁盘节点的 seq（同一页内容变了也能兜住）。 */
+            diskNodes.length,
+            diskNodes.length ? String(historySeqOf(diskNodes[diskNodes.length - 1]) === null ? '' : historySeqOf(diskNodes[diskNodes.length - 1])) : '',
             lang,
             demo ? 'demo' : 'live',
             heavy ? 'heavy' : 'light',
@@ -2843,12 +2936,19 @@
           const tree = React.useMemo(function () {
             const cached = treeCacheRef.current;
             if (cached && cached.tree && cached.sig === treeSig) return cached.tree;
+            /* 行数上限：真从磁盘补回历史后，按已加载条数抬档（historyBudget 有硬上限 3000，
+             * 防止 DOM 爆掉）；还没补的时候维持原来的降档逻辑（重会话 600 / 常规 1200）。 */
+            const rowCap = diskNodes.length > 0
+              ? historyBudget(diskNodes.length).maxRows
+              : (heavy ? HEAVY_MAX_ROWS : MAX_ROWS);
+            /* 磁盘历史在前、实时节点在后：同一 seq 保留实时那份（mergeHistoryNodes 的「已存在优先」） */
+            const treeNodes = diskNodes.length > 0 ? mergeHistoryNodes(diskNodes, sourceNodes) : sourceNodes;
             const built = buildRelayTree(
-              sourceNodes, sourceRunning, sourceCatalog,
+              treeNodes, sourceRunning, sourceCatalog,
               outlineSrc,
               callSrc,
               lang,
-              { maxRows: heavy ? HEAVY_MAX_ROWS : MAX_ROWS, demo: demo === true },
+              { maxRows: rowCap, demo: demo === true },
             );
             treeCacheRef.current = { sig: treeSig, tree: built };
             return built;
@@ -2868,10 +2968,20 @@
             nodes: nodeArr,
             heavy: heavy,
             noMore: olderDead,
+            restored: diskNodes.length,
           }, lang);
           // 窗口起点不在会话开头 = 更早的历史被 DSH 修剪了，但客户端真的能往回翻
           // olderDead：探测过「翻不动」，按钮保留但禁用（让人看到「点过了、没有更多」而不是按钮凭空消失）
           const canLoadEarlier = !!history && num(history.firstSeq, 0) > 1;
+          /* 「从磁盘加载完整历史」的可见条件：有 sessionId（否则路由没法定位会话）、
+           * 缺失是被压缩修剪掉的（pruned / both）、确实缺了东西、并且没被判定死亡（失败 / 无 zstd）。
+           * 一旦点了失败就置 diskDead 隐藏按钮 —— 不挂死按钮。 */
+          const diskMissing = history ? num(history.missing, 0) : 0;
+          const canLoadDiskHistory = !!props.sessionId && diskMissing > 0
+            && (missingKind(history) === 'pruned' || missingKind(history) === 'both') && !diskDead;
+          const diskNote = diskDead
+            ? (diskReason === 'degraded' ? tt('diskDegraded') : tt('diskFailed'))
+            : '';
           // 降档时提示条已经说了「行数上限 N 行」，再挂一条「已折叠 M 个事件」就是同一句话说两遍
           const showTrunc = truncated > 0 && !heavy;
 
@@ -2890,6 +3000,9 @@
                 heavy: heavy === true,
                 hint: hint ? hint.text : null,
                 noMore: olderDead === true,
+                // 从磁盘补回的条数：真实环境里「按钮点了到底有没有用」只能靠它验
+                diskLoaded: diskNodes.length,
+                diskMore: diskMore === true,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案
@@ -3650,6 +3763,69 @@
             } catch (err) { setOlderLoading(false); }
           };
 
+          /* 「从磁盘加载完整历史」：消费 Host 的 GET /git-tree/history（一页最多 2000 条，这里固定 500）。
+           * 一次点击只翻一页，绝不自动连续翻（自动翻会把会话压力又加回来）。
+           * 失败一律静默降级：按钮隐藏 + 提示条说明，绝不让面板白屏或抛错。 */
+          const DISK_PAGE_LIMIT = 500;
+          const loadDiskOnce = function () {
+            if (diskLoading || diskDead) return;
+            const sid = props.sessionId;
+            if (!sid) { setDiskDead(true); setDiskReason('failed'); return; }
+            let fetchFn = null;
+            try {
+              if (typeof fetch === 'function') fetchFn = fetch;
+              else if (typeof window !== 'undefined' && typeof window.fetch === 'function') fetchFn = window.fetch;
+            } catch (err) { fetchFn = null; }
+            if (!fetchFn) { setDiskDead(true); setDiskReason('failed'); return; }
+            setDiskLoading(true);
+            const url = '/git-tree/history?sessionId=' + encodeURIComponent(String(sid))
+              + (diskNext === null || diskNext === undefined ? '' : '&before=' + encodeURIComponent(String(diskNext)))
+              + '&limit=' + DISK_PAGE_LIMIT;
+            let req = null;
+            try {
+              req = fetchFn(url, { credentials: 'same-origin' });
+            } catch (err) {
+              setDiskLoading(false);
+              setDiskDead(true);
+              setDiskReason('failed');
+              return;
+            }
+            if (!req || typeof req.then !== 'function') {
+              setDiskLoading(false);
+              setDiskDead(true);
+              setDiskReason('failed');
+              return;
+            }
+            req.then(function (res) {
+              if (!res || res.status !== 200) throw new Error('history route failed');
+              return res.json();
+            }).then(function (data) {
+              setDiskLoading(false);
+              // degraded：数据本身在磁盘上，只是本机 Node 解不动 zstd —— 如实说明，别假装没这回事
+              if (data && data.degraded === true) {
+                setDiskDead(true);
+                setDiskReason('degraded');
+                return;
+              }
+              if (!data || data.ok !== true || !Array.isArray(data.nodes)) {
+                setDiskDead(true);
+                setDiskReason('failed');
+                return;
+              }
+              const page = data.nodes;
+              setDiskNodes(function (prev) { return mergeHistoryNodes(prev, page); });
+              const nb = data.nextBefore;
+              if (typeof nb === 'number' && isFinite(nb)) setDiskNext(nb);
+              else setDiskNext(null);
+              // nextBefore 拿不到就没有下一页可翻，别让同一页被反复拉（hasMore 说了有也不算）
+              setDiskMore(data.hasMore === true && typeof nb === 'number' && isFinite(nb));
+            }).catch(function () {
+              setDiskLoading(false);
+              setDiskDead(true);
+              setDiskReason('failed');
+            });
+          };
+
           // 卸载时清掉「加载中」复原定时器，别让回调打到已卸载的组件上
           React.useEffect(function () {
             return function () {
@@ -4233,6 +4409,33 @@
                     disabled: olderLoading || olderDead,
                     onClick: loadEarlierOnce,
                   }, olderLoading ? tt('btnLoading') : (olderDead ? tt('btnNoMore') : tt('btnLoadEarlier')))
+                  : null,
+                /* 压缩修剪掉的记录在磁盘上还在（/git-tree/history）：一页 500 条，点一次翻一页。
+                 * 失败 / 降级（本机 Node 没有 zstd）就让按钮消失并在提示条说明，绝不挂死按钮。 */
+                canLoadDiskHistory
+                  ? h('button', {
+                    className: 'gt-btn gt-history-hint-btn',
+                    type: 'button',
+                    'data-gt': 'load-disk-history',
+                    // 无障碍名称必须跟可见文案一致
+                    'aria-label': diskLoading ? tt('btnLoading') : (diskMore ? tt('btnLoadDisk') : tt('diskAll')),
+                    title: diskLoading ? tt('btnLoading') : (diskMore ? tt('btnLoadDisk') : tt('diskAll')),
+                    'aria-disabled': (diskLoading || !diskMore) ? 'true' : undefined,
+                    disabled: diskLoading || !diskMore,
+                    onClick: loadDiskOnce,
+                  }, diskLoading ? tt('btnLoading') : (diskMore ? tt('btnLoadDisk') : tt('diskAll')))
+                  : null,
+                diskNodes.length > 0
+                  ? h('span', {
+                    className: 'gt-history-hint-count',
+                    'data-gt': 'disk-count',
+                  }, tt('diskLoaded', { n: diskNodes.length }))
+                  : null,
+                diskNote
+                  ? h('span', {
+                    className: 'gt-history-hint-note',
+                    'data-gt': 'disk-note',
+                  }, diskNote)
                   : null)
               : null,
             /* 错误导航条：放在底部图例**上方**一行。
@@ -4605,6 +4808,8 @@
       HEAVY_RECHECK_MS: HEAVY_RECHECK_MS,
       historyHint: historyHint,
       missingKind: missingKind,
+      mergeHistoryNodes: mergeHistoryNodes,
+      historyBudget: historyBudget,
       nodeTailSig: nodeTailSig,
       outlineSignature: outlineSignature,
       callsSignature: callsSignature,

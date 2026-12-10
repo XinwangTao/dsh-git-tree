@@ -334,6 +334,14 @@ const SESSIONS_CONCURRENCY = 4                      // 同时处理的会话数�
 const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/           // 防目录穿越：sessionId 只允许这几种字符
 const SESSION_FILE_RE = /^session.*\.jsonl(?:\.zstd)?$/i
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+const HISTORY_DEFAULT_LIMIT = 500                    // /history 默认一页多少条节点
+const HISTORY_MAX_LIMIT = 2000                       // 上限：再多浏览器也渲染不动
+const HISTORY_BUDGET_MS = 6 * 1000                   // 解压+映射的总预算；超时返回已收集的部分
+/* 节点缓存：解压 + 映射一个大会话要 4~6 秒（实测 15k 条记录 / 17k 个 zstd 帧），
+ * 而翻页是用户会连续点的动作 —— 每次都重算等于每点一次卡 5 秒。
+ * 键带文件 mtime+size，会话一追加就自动失效；只留最近 2 个会话，防止内存无限涨。 */
+const HISTORY_CACHE_MAX = 2
+const historyCache = new Map() // key -> { nodes, totalRecords, timedOut, degraded, bytes, at }
 /** Node < 22.15 没有 zstd 就只统计不解压（字段全体 null + partial），绝不伪造成 0。 */
 const zstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? zlib.zstdDecompressSync : null
 
@@ -530,6 +538,230 @@ async function feedZstd(filePath, deadline, counter) {
     if ((++frames & 63) === 0) await new Promise((done) => setImmediate(done))
   }
   return true
+}
+
+
+/* ===== 完整历史：把原始 JSONL 记录映射成面板能直接消费的 ConversationNode =====
+ * 为什么需要：浏览器半边只读得到 legacy.nodes 的当前窗口（那个 107 次压缩的会话
+ * 只有 276 行），而磁盘上其实有 3 万多条。数据一直都在，差的只是「浏览器拿不到磁盘」。
+ * 这里只做映射，不做截断 —— 分页由 feedHistory 负责。 */
+
+/** 从 message 记录里拼文本块（user/assistant 共用）。 */
+function blocksOf(record) {
+  const data = record && record.data ? record.data : {}
+  const message = data.message && typeof data.message === 'object' ? data.message : data
+  const content = Array.isArray(message.content) ? message.content : []
+  const blocks = []
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue
+    if (part.type === 'text' && typeof part.text === 'string' && part.text) {
+      blocks.push({ kind: 'text', text: part.text })
+    }
+  }
+  return blocks.length ? blocks : null
+}
+
+/** tool/result 的 isError：DSH 有几种写法，逐个认，别漏。 */
+function resultIsError(record) {
+  const data = record && record.data ? record.data : {}
+  if (data.isError === true) return true
+  if (data.error != null) return true
+  if (data.result && data.result.isError === true) return true
+  return false
+}
+
+/**
+ * 把一个会话的记录数组映射成节点数组。
+ * 返回 { nodes, totalRecords }：totalRecords 是「能识别成事件的记录数」，不是原始行数。
+ * 单条坏数据只跳过该条，绝不让整次映射失败（真实文件里确实有坏行）。
+ */
+function mapRecords(lines) {
+  const nodes = []
+  const calls = new Map() // callId -> 待配对的 tool/call
+  let totalRecords = 0
+
+  const push = (node) => {
+    if (node && typeof node.seq === 'number') nodes.push(node)
+  }
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    // 便宜的子串预筛：3 万行里每行都 JSON.parse 太亏
+    if (!/"(user\/message|assistant\/message|tool\/call|tool\/result|compaction\/start|llm\/retry|turn\/error|command)"/.test(trimmed)) {
+      continue
+    }
+    let record
+    try {
+      record = JSON.parse(trimmed)
+    } catch {
+      continue // 坏行：跳过，继续
+    }
+    if (!record || typeof record !== 'object') continue
+    const type = record.type
+    const seq = typeof record.seq === 'number' ? record.seq : null
+    const time = typeof record.time === 'number' ? record.time : null
+    if (seq === null) continue
+
+    if (type === 'user/message' || type === 'assistant/message') {
+      const blocks = blocksOf(record)
+      const node = { kind: type === 'user/message' ? 'user' : 'assistant', seq }
+      if (time !== null) node.time = time
+      if (blocks) node.blocks = blocks
+      totalRecords += 1
+      push(node)
+      continue
+    }
+
+    if (type === 'tool/call') {
+      const data = record.data || {}
+      const callId = typeof data.callId === 'string' ? data.callId : (typeof data.id === 'string' ? data.id : null)
+      const name = typeof data.name === 'string' ? data.name : (typeof data.tool === 'string' ? data.tool : '')
+      const argsRaw = typeof data.argsRaw === 'string'
+        ? data.argsRaw
+        : (data.args != null ? safeStringify(data.args) : undefined)
+      if (callId) calls.set(callId, { name, argsRaw, seq, time })
+      // 不单独产出：等 result 配对（找不到配对时在最后兜底补出来）
+      continue
+    }
+
+    if (type === 'tool/result') {
+      const data = record.data || {}
+      const callId = typeof data.callId === 'string' ? data.callId : (typeof data.id === 'string' ? data.id : null)
+      const call = callId ? calls.get(callId) : null
+      if (call) calls.delete(callId)
+      const name = (call && call.name) || (typeof data.name === 'string' ? data.name : '')
+      const argsRaw = (call && call.argsRaw) || (typeof data.argsRaw === 'string' ? data.argsRaw : undefined)
+      if (!call && !name) {
+        // 既没有配对 call 也没有自带名字：这条结果没有任何可展示的信息
+        continue
+      }
+      const node = { seq, isError: resultIsError(record) }
+      if (time !== null) node.time = time
+      if (name) node.name = name
+      if (argsRaw !== undefined) node.argsRaw = argsRaw
+      if (callId) node.callId = callId
+      totalRecords += 1
+      push(node)
+      continue
+    }
+
+    if (type === 'compaction/start') {
+      const node = { kind: 'compaction', seq }
+      if (time !== null) node.time = time
+      const reason = record.data && typeof record.data.reason === 'string' ? record.data.reason : null
+      if (reason) node.reason = reason
+      totalRecords += 1
+      push(node)
+      continue
+    }
+
+    if (type === 'llm/retry') {
+      const node = { kind: 'model-retry', seq }
+      if (time !== null) node.time = time
+      const attempt = record.data && typeof record.data.attempt === 'number' ? record.data.attempt : null
+      if (attempt !== null) node.attempt = attempt
+      totalRecords += 1
+      push(node)
+      continue
+    }
+
+    if (type === 'turn/error') {
+      const data = record.data || {}
+      const node = { kind: 'turn-error', seq }
+      if (time !== null) node.time = time
+      if (typeof data.message === 'string') node.message = data.message
+      if (typeof data.code === 'string') node.code = data.code
+      totalRecords += 1
+      push(node)
+      continue
+    }
+
+    if (type === 'command') {
+      const data = record.data || {}
+      const node = { kind: 'command', seq }
+      if (time !== null) node.time = time
+      if (typeof data.command === 'string') node.command = data.command
+      totalRecords += 1
+      push(node)
+    }
+  }
+
+  // 扫描结束仍未配对的 call 也要产出（不能丢数据），按 seq 排进去
+  for (const [callId, call] of calls) {
+    const node = { seq: call.seq, isError: false, callId }
+    if (call.time !== null) node.time = call.time
+    if (call.name) node.name = call.name
+    if (call.argsRaw !== undefined) node.argsRaw = call.argsRaw
+    nodes.push(node)
+  }
+
+  nodes.sort((a, b) => a.seq - b.seq)
+  return { nodes, totalRecords: totalRecords || nodes.length }
+}
+
+/** JSON.stringify 的安全版：循环引用/不可序列化时退化成空串，不让整条路由挂掉。 */
+function safeStringify(value) {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return undefined
+  }
+}
+
+/** 读一个会话文件的所有行（zstd 多帧 / 纯 jsonl 都吃）。超预算返回 { lines, timedOut:true }。 */
+async function readSessionLines(files, deadline) {
+  const lines = []
+  const collect = (text) => {
+    const parts = text.split('\n')
+    for (const part of parts) if (part.trim()) lines.push(part)
+  }
+  for (const file of files) {
+    if (Date.now() > deadline) return { lines, timedOut: true }
+    if (file.zstd) {
+      if (!zstdDecompress) return { lines: [], timedOut: false, degraded: true }
+      let buffer
+      try {
+        buffer = await readFile(file.path)
+      } catch {
+        continue
+      }
+      const starts = []
+      for (let at = buffer.indexOf(ZSTD_MAGIC, 0); at >= 0; at = buffer.indexOf(ZSTD_MAGIC, at + 4)) starts.push(at)
+      if (!starts.length) continue
+      let index = 0
+      let frames = 0
+      while (index < starts.length) {
+        if (Date.now() > deadline) return { lines, timedOut: true }
+        const start = starts[index]
+        let end = index
+        let text = null
+        while (end < starts.length) {
+          if (Date.now() > deadline) return { lines, timedOut: true }
+          const stop = end + 1 < starts.length ? starts[end + 1] : buffer.length
+          try {
+            text = zstdDecompress(buffer.subarray(start, stop)).toString('utf8')
+            break
+          } catch {
+            end += 1
+          }
+        }
+        if (text === null) return { lines, timedOut: false, degraded: true }
+        collect(text)
+        index = end + 1
+        if ((++frames & 63) === 0) await new Promise((done) => setImmediate(done))
+      }
+    } else {
+      let text
+      try {
+        text = await readFile(file.path, 'utf8')
+      } catch {
+        continue
+      }
+      collect(text)
+    }
+  }
+  return { lines, timedOut: false }
 }
 
 const NO_STATS = { title: null, records: null, compactions: null, toolCalls: null }
@@ -790,4 +1022,90 @@ export function apply(ctx) {
       sendJson(res, 200, { ok: true, session: publicSession(found) })
     },
   }), 'git-tree: GET /git-tree/stats')
+
+  // 完整历史：从磁盘解压会话文件，映射成面板能直接消费的节点，分页返回。
+  // 浏览器半边只能读 legacy.nodes 的当前窗口（那个 107 次压缩的会话只有 276 行），
+  // 磁盘上却有 3 万多条 —— 这条路由就是把「Host 能读盘」这个能力借给面板。
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: `${ROUTE}/history`,
+    handler: async (req, res) => {
+      if (fence(req, res)) return
+      if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
+      const url = new URL(String(req.url), 'http://localhost')
+      const id = url.searchParams.get('sessionId') || ''
+      // 白名单正则就是穿越防护的第一道：../ 与绝对路径都进不来
+      if (!id || !SESSION_ID_RE.test(id)) return sendJson(res, 400, { code: 'bad-request' })
+      const limitRaw = Number(url.searchParams.get('limit'))
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), HISTORY_MAX_LIMIT) : HISTORY_DEFAULT_LIMIT
+      const beforeRaw = Number(url.searchParams.get('before'))
+      const before = Number.isFinite(beforeRaw) && beforeRaw > 0 ? Math.floor(beforeRaw) : null
+
+      const root = sessionsRoot()
+      let snapshot
+      try {
+        snapshot = await sessionsSnapshot()
+      } catch {
+        return sendJson(res, 404, { code: 'not-found' })
+      }
+      const found = snapshot.all.find(session => session.id === id)
+      if (!found) return sendJson(res, 404, { code: 'not-found' })
+      // 第二道（安全底线）：解析后必须真的在会话根内，比到「根 + 分隔符」
+      if (!resolve(found.dir).startsWith(root + sep)) return sendJson(res, 404, { code: 'not-found' })
+      if (!found.files || !found.files.length) {
+        return sendJson(res, 200, { ok: true, sessionId: id, nodes: [], nextBefore: null, hasMore: false, totalRecords: 0, truncated: false })
+      }
+      // 缓存键：会话 id + 所有文件的 mtime/size 指纹。会话一旦追加就变了，自动失效。
+      const fingerprint = found.files.map(f => f.path + ':' + f.mtime + ':' + f.size).join('|')
+      const cachedEntry = historyCache.get(fingerprint)
+      let mapped
+      let timedOut = false
+      if (cachedEntry) {
+        mapped = { nodes: cachedEntry.nodes, totalRecords: cachedEntry.totalRecords }
+        timedOut = cachedEntry.timedOut === true
+      } else {
+        const deadline = Date.now() + HISTORY_BUDGET_MS
+        let read
+        try {
+          read = await readSessionLines(found.files, deadline)
+        } catch (error) {
+          return sendJson(res, 500, { code: 'unreadable', message: error instanceof Error ? error.message : String(error) })
+        }
+        if (read.degraded) {
+          // 本机 Node 解不动 zstd：不假装成功，也不 500
+          return sendJson(res, 200, {
+            ok: true, sessionId: id, nodes: [], nextBefore: null,
+            hasMore: false, totalRecords: 0, truncated: false, degraded: true,
+          })
+        }
+        mapped = mapRecords(read.lines)
+        timedOut = read.timedOut === true
+        // 写缓存（只留最近 N 个会话）
+        if (historyCache.size >= HISTORY_CACHE_MAX) {
+          const oldest = historyCache.keys().next().value
+          if (oldest !== undefined) historyCache.delete(oldest)
+        }
+        historyCache.set(fingerprint, {
+          nodes: mapped.nodes, totalRecords: mapped.totalRecords, timedOut : timedOut, at: Date.now(),
+        })
+        if (historyCache.size > HISTORY_CACHE_MAX) historyCache.delete(historyCache.keys().next().value)
+      }
+      const all = mapped.nodes
+      // before 省略 = 最新一页；否则取 seq < before 的
+      const pool = before === null ? all : all.filter(node => node.seq < before)
+      const page = pool.slice(-limit)
+      const oldest = page.length ? page[0].seq : null
+      const hasMore = oldest !== null ? all.some(node => node.seq < oldest) : false
+      sendJson(res, 200, {
+        ok: true,
+        sessionId: id,
+        nodes: page,
+        nextBefore: hasMore && oldest !== null ? oldest : null,
+        hasMore,
+        totalRecords: mapped.totalRecords,
+        truncated: timedOut || (pool.length > page.length && before === null),
+      })
+    },
+  }), 'git-tree: GET /git-tree/history')
 }
+
