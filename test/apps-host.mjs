@@ -457,7 +457,9 @@ process.env.GITTREE_SESSIONS_ROOT = SESS_ROOT
 mod.resetSessionsCache()
 
 // 44) 清单路由的基本形状
-const sessionsRes = await call('/git-tree/sessions')
+/* 显式带 sort=mtime：契约把 /sessions 的默认排序改成了 burn（燃烧分），
+ * 这里要验的是「按 mtime 降序」这条老行为，所以把排序键写明，断言强度不变。 */
+const sessionsRes = await call('/git-tree/sessions?sort=mtime&order=desc')
 ok('GET sessions → 200 且 ok/root(绝对)/sessions(数组) 都对',
   sessionsRes.status === 200 && sessionsRes.body.ok === true
   && isAbsolute(sessionsRes.body.root) && Array.isArray(sessionsRes.body.sessions),
@@ -537,6 +539,133 @@ ok('清单里的 id 都是白名单字符（可直接喂给 stats）',
   (many.body.sessions || []).every(s => /^[A-Za-z0-9._-]+$/.test(s.id) && typeof s.mtime === 'number'),
   (many.body.sessions || [])[0] && (many.body.sessions || [])[0].id)
 
+
+// ===== /git-tree/sessions 的燃烧分、排序、筛选与 total/missing/scanned =====
+/* 一组数字完全确定的 fixture（纯 .jsonl，不依赖 zstd，Node 20 也能跑）：
+ *   burn-big   10 条 / 4 次压缩 / 5 次 tool   标题「烧得最凶的会话」
+ *   burn-mid    5 条 / 2 次压缩 / 1 次 tool   标题「Mid 标题 NAME」
+ *   burn-small  2 条 / 0 / 0                  标题「小会话」
+ *   burn-tiny   1 条 / 0 / 0                  无标题
+ *   burn-empty  空目录                        统计全 null
+ * 分母 = 10 / 4 / 5，用冻结公式手算：
+ *   big   = round(100*(0.5*1   + 0.3*1   + 0.2*1))   = 100
+ *   mid   = round(100*(0.5*0.5 + 0.3*0.5 + 0.2*0.2)) = 44
+ *   small = round(100*(0.5*0.2))                     = 10
+ *   tiny  = round(100*(0.5*0.1))                     = 5
+ *   empty = 三项 null 按 0 计入                      = 0（排序时当 null 放末尾） */
+const BURN_ROOT = join(FIXTURE_DIR, 'sessions-burn')
+const BURN_PROJECT = join(BURN_ROOT, '--burn-project--')
+const burnRecords = (n, compactions, tools, title) => {
+  const rows = title ? [{ type: 'user/message', data: { content: [{ type: 'text', text: title }] } }] : []
+  while (rows.length < n - compactions - tools) rows.push({ type: 'step/start', data: {} })
+  for (let i = 0; i < tools; i += 1) rows.push({ type: 'tool/call', data: { i } })
+  for (let i = 0; i < compactions; i += 1) rows.push({ type: 'compaction/start', data: {} })
+  return rows
+}
+const BURN_SESSIONS = [
+  ['burn-big', 10, 4, 5, '烧得最凶的会话', 5000],
+  ['burn-mid', 5, 2, 1, 'Mid 标题 NAME', 4000],
+  ['burn-small', 2, 0, 0, '小会话', 3000],
+  ['burn-tiny', 1, 0, 0, null, 2000],
+]
+mkdirSync(BURN_PROJECT, { recursive: true })
+for (const [id, n, compactions, tools, title, ago] of BURN_SESSIONS) {
+  writePlainSession(join(BURN_PROJECT, id), burnRecords(n, compactions, tools, title), new Date(NOW - ago))
+}
+// 空目录：只建目录不写文件（records 保持 null），mtime 明确给最新，证明「null 排末尾」不是靠 mtime
+const BURN_EMPTY = join(BURN_PROJECT, 'burn-empty')
+mkdirSync(BURN_EMPTY, { recursive: true })
+utimesSync(BURN_EMPTY, new Date(NOW - 1000), new Date(NOW - 1000))
+
+process.env.GITTREE_SESSIONS_ROOT = BURN_ROOT
+mod.resetSessionsCache()
+
+const listIds = (body) => ((body && body.sessions) || []).map(s => s.id).join(',')
+const burnRes = await call('/git-tree/sessions')
+const bd = burnRes.body || {}
+
+// 55) 三个新字段：类型 + 语义（total 是扫描总数，scanned 是「真统计出数字」的个数）
+ok('sessions 带 total/missing/scanned 且都是整数',
+  burnRes.status === 200 && Number.isInteger(bd.total) && Number.isInteger(bd.missing) && Number.isInteger(bd.scanned),
+  JSON.stringify({ total: bd.total, missing: bd.missing, scanned: bd.scanned }))
+ok('total=5（扫到的目录）/ missing=0 / scanned=4（空目录没统计出数字，不充数）',
+  bd.total === 5 && bd.missing === 0 && bd.scanned === 4,
+  JSON.stringify({ total: bd.total, missing: bd.missing, scanned: bd.scanned }))
+
+// 56) 默认按 burn 降序，统计为 null 的空目录排末尾
+ok('默认 sort=burn：燃烧分从大到小，空目录排末尾',
+  listIds(bd) === 'burn-big,burn-mid,burn-small,burn-tiny,burn-empty', listIds(bd))
+
+// 57) burn 的取值范围与手算值（不是只断言范围，而是钉死公式结果）
+const burnOf = Object.fromEntries(((bd.sessions) || []).map(s => [s.id, s.burn]))
+ok('burn 是 0..100 的整数',
+  (bd.sessions || []).every(s => Number.isInteger(s.burn) && s.burn >= 0 && s.burn <= 100),
+  JSON.stringify(burnOf))
+ok('burn 按冻结公式手算：big=100 / mid=44 / small=10 / tiny=5 / empty=0',
+  burnOf['burn-big'] === 100 && burnOf['burn-mid'] === 44 && burnOf['burn-small'] === 10
+  && burnOf['burn-tiny'] === 5 && burnOf['burn-empty'] === 0,
+  JSON.stringify(burnOf))
+
+// 58) order=asc 是反序，但 null 仍在末尾（null 不是最小的数）
+const burnAsc = await call('/git-tree/sessions?sort=burn&order=asc')
+ok('order=asc 与 order=desc 反序，且统计为 null 的空目录仍在末尾',
+  listIds(burnAsc.body) === 'burn-tiny,burn-small,burn-mid,burn-big,burn-empty', listIds(burnAsc.body))
+
+// 59) 其它排序键
+const byMtime = await call('/git-tree/sessions?sort=mtime&order=asc')
+ok('sort=mtime&order=asc 按 mtime 升序',
+  listIds(byMtime.body) === 'burn-big,burn-mid,burn-small,burn-tiny,burn-empty', listIds(byMtime.body))
+const byRecords = await call('/git-tree/sessions?sort=records&order=desc')
+ok('sort=records&order=desc 按 records 降序（null 末尾）',
+  listIds(byRecords.body) === 'burn-big,burn-mid,burn-small,burn-tiny,burn-empty', listIds(byRecords.body))
+const recordsAsc = await call('/git-tree/sessions?sort=records&order=asc')
+const recordsAscList = recordsAsc.body.sessions || []
+ok('order=asc 时 records=null 的空目录也不排到前面',
+  recordsAscList.length === 5 && recordsAscList[4].id === 'burn-empty' && recordsAscList[4].records === null,
+  listIds(recordsAsc.body))
+
+// 60) 未知排序键回落 burn，不报错
+const bogusSort = await call('/git-tree/sessions?sort=nope&order=nope')
+ok('未知 sort/order 回落 burn 降序（200，不 400/500）',
+  bogusSort.status === 200 && listIds(bogusSort.body) === listIds(bd),
+  'status=' + bogusSort.status + ' ' + listIds(bogusSort.body))
+
+// 61) limit 不改变 total，也不改变 burn（分母按全部扫描到的会话算）
+const limited = await call('/git-tree/sessions?limit=2')
+const one = await call('/git-tree/sessions?limit=1')
+ok('limit=2 只返回 2 条，但 total 仍是 5（total 是扫描总数不是返回数）',
+  (limited.body.sessions || []).length === 2 && limited.body.total === 5,
+  JSON.stringify({ n: (limited.body.sessions || []).length, total: limited.body.total }))
+ok('limit=1 时那条的 burn 仍是 100（分母不随 limit 缩小）',
+  (one.body.sessions || []).length === 1 && (one.body.sessions || [])[0].burn === 100
+  && (one.body.sessions || [])[0].id === 'burn-big',
+  JSON.stringify(one.body.sessions && one.body.sessions[0]))
+
+// 62) q：标题与 id 的不区分大小写子串匹配，空串 = 不过滤
+const qTitle = await call('/git-tree/sessions?q=name')
+ok('q 命中标题且大小写不敏感（name ↔ NAME）',
+  qTitle.status === 200 && listIds(qTitle.body) === 'burn-mid', listIds(qTitle.body))
+const qNone = await call('/git-tree/sessions?q=zzzz')
+ok('q 不匹配 → 空清单，但 total 不变',
+  (qNone.body.sessions || []).length === 0 && qNone.body.total === 5, listIds(qNone.body))
+const qEmpty = await call('/git-tree/sessions?q=')
+ok('q 空串等同不过滤（5 条全回）',
+  listIds(qEmpty.body) === listIds(bd), listIds(qEmpty.body))
+
+// 63) 30 秒缓存：同窗口内新增目录不该出现（证明 ?sort=burn 没重新扫盘）
+const LATE_DIR = join(BURN_PROJECT, 'burn-late')
+writePlainSession(LATE_DIR, burnRecords(3, 0, 0, '迟到会话'), new Date(NOW))
+const cached = await call('/git-tree/sessions')
+ok('同窗口内新增的会话目录不出现（命中 30 秒缓存，没有重新扫盘）',
+  listIds(cached.body) === listIds(bd) && cached.body.total === 5,
+  'late=' + listIds(cached.body).includes('burn-late') + ' total=' + cached.body.total)
+rmSync(LATE_DIR, { recursive: true, force: true })
+mod.resetSessionsCache()
+const rescanned = await call('/git-tree/sessions')
+ok('清缓存后重扫结果与缓存内一致（缓存不改语义）',
+  JSON.stringify(rescanned.body.sessions) === JSON.stringify(cached.body.sessions)
+  && rescanned.body.total === 5,
+  JSON.stringify({ n: (rescanned.body.sessions || []).length, total: rescanned.body.total }))
 
 // ===== /git-tree/history：原始记录 → 面板节点 的映射与分页 =====
 // 注意：上面为了测 truncated 把 root 切到了 MANY_ROOT（201 个空目录，没有 sess-hist）。

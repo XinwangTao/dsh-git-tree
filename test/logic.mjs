@@ -502,6 +502,28 @@ function fakeRuntimeSmoke() {
   }));
   const errorCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (k) 会话总览视图：本地记住了「上次停在会话视图」，缓存里还有 2 个会话
+   *     → 面板直接以会话列表打开，且**不**渲染事件树（省 DOM）。
+   *     为什么用 localStorage 作入口：假 React 的 setState 是空实现，点按钮改不了
+   *     初始 state；而「记住上次视图 + 列表缓存」是这块面板真实存在的初始态路径。 */
+  store.set('dsh-git-tree:view.v1', 'sessions');
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-burn-a', project: 'p1', title: '很烧的老会话', mtime: 1000, bytes: 9000, records: 15762, compactions: 31, toolCalls: 900, burn: 100 },
+      { id: 'sess-burn-b', project: 'p1', title: null, mtime: 2000, bytes: 8000, records: null, compactions: null, toolCalls: null, burn: 0 },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-plain',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsCapture = { nodes: captured.nodes, text: captured.text };
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -509,6 +531,7 @@ function fakeRuntimeSmoke() {
     errorCapture: errorCapture,
     opened, warned, captured: captured, heavyCapture: heavyCapture, compactCapture: compactCapture,
     trimmedCapture: trimmedCapture, plainCapture: plainCapture, bothCapture: bothCapture, trimmedDiag: trimmedDiag,
+    sessionsCapture: sessionsCapture,
   };
 }
 
@@ -591,7 +614,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 74;
+const EXTRA_TOTAL = 87;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -1570,6 +1593,132 @@ testExtra('渲染 smoke both 会话出现磁盘加载按钮', () => {
   const plain = smokeResult.plainCapture;
   assert.ok(!plain.nodes.some((n) => n.props && n.props['data-gt'] === 'load-disk-history'),
     '普通会话不该出现磁盘加载按钮');
+});
+
+/* 75. sortSessions 按 records 降序 */
+testExtra('sortSessions records 降序', () => {
+  const list = [
+    { id: 'a', records: 10, burn: 20 },
+    { id: 'b', records: 90, burn: 30 },
+    { id: 'c', records: 50, burn: 40 },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'records', 'desc').map((s) => s.id), ['b', 'c', 'a']);
+});
+
+/* 76. sortSessions 按 mtime 升序 */
+testExtra('sortSessions mtime 升序', () => {
+  const list = [
+    { id: 'a', mtime: 3000 },
+    { id: 'b', mtime: 1000 },
+    { id: 'c', mtime: 2000 },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'mtime', 'asc').map((s) => s.id), ['b', 'c', 'a']);
+});
+
+/* 77. null 值排在末尾（desc） */
+testExtra('sortSessions null 排末尾（desc）', () => {
+  const list = [
+    { id: 'nil1', records: null },
+    { id: 'low', records: 1 },
+    { id: 'nil2' },
+    { id: 'high', records: 99 },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'records', 'desc').map((s) => s.id), ['high', 'low', 'nil1', 'nil2']);
+});
+
+/* 78. null 值也排在末尾（asc，关键反例：别让它跑到最前面） */
+testExtra('sortSessions null 也排末尾（asc）', () => {
+  const list = [
+    { id: 'nil', records: null },
+    { id: 'high', records: 99 },
+    { id: 'low', records: 1 },
+  ];
+  const out = X.sortSessions(list, 'records', 'asc').map((s) => s.id);
+  assert.deepEqual(out, ['low', 'high', 'nil'], '升序时 null 也不能排到最前，实际 ' + out.join(','));
+});
+
+/* 79. 不修改入参数组 */
+testExtra('sortSessions 不改入参', () => {
+  const list = [{ id: 'a', burn: 1 }, { id: 'b', burn: 3 }, { id: 'c', burn: 2 }];
+  const before = list.map((s) => s.id).join(',');
+  const out = X.sortSessions(list, 'burn', 'desc');
+  assert.equal(list.map((s) => s.id).join(','), before, '入参顺序被改了');
+  assert.notEqual(out, list, '必须返回新数组');
+});
+
+/* 80. 未知 key 回落 burn，不抛错 */
+testExtra('sortSessions 未知 key 回落 burn', () => {
+  const list = [{ id: 'lo', burn: 5 }, { id: 'hi', burn: 80 }];
+  assert.deepEqual(X.sortSessions(list, 'nope', 'desc').map((s) => s.id), ['hi', 'lo']);
+  assert.doesNotThrow(() => X.sortSessions(list, '', 'desc'));
+  assert.deepEqual(X.sortSessions(undefined, 'burn', 'desc'), [], '非数组输入返回空数组');
+});
+
+/* 81. filterSessions 大小写不敏感（大写查询命中小写标题） */
+testExtra('filterSessions 大小写不敏感', () => {
+  const list = [{ id: 's1', title: 'big refactor of client' }, { id: 's2', title: 'docs' }];
+  assert.deepEqual(X.filterSessions(list, 'BIG REFACTOR').map((s) => s.id), ['s1']);
+});
+
+/* 82. filterSessions 能匹配 id */
+testExtra('filterSessions 能匹配 id', () => {
+  const list = [{ id: 'abc-123', title: 'x' }, { id: 'zzz', title: null }];
+  assert.deepEqual(X.filterSessions(list, 'ABC').map((s) => s.id), ['abc-123']);
+});
+
+/* 83. 空白 / 空串 query 返回全部 */
+testExtra('filterSessions 空白 query 返回全部', () => {
+  const list = [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }];
+  assert.equal(X.filterSessions(list, ' ').length, 2);
+  assert.equal(X.filterSessions(list, '').length, 2);
+  assert.equal(X.filterSessions(list, null).length, 2);
+  assert.notEqual(X.filterSessions(list, ''), list, '要返回新数组');
+});
+
+/* 84. burnLevel 三档边界 */
+testExtra('burnLevel 三档边界', () => {
+  assert.equal(X.burnLevel(0), 'low');
+  assert.equal(X.burnLevel(33), 'low');
+  assert.equal(X.burnLevel(34), 'mid');
+  assert.equal(X.burnLevel(66), 'mid');
+  assert.equal(X.burnLevel(67), 'high');
+  assert.equal(X.burnLevel(100), 'high');
+});
+
+/* 85. relativeTime 四个档位（nowMs 必须可传，否则写不死） */
+testExtra('relativeTime 四档', () => {
+  const now = 1700000000000;
+  assert.equal(X.relativeTime(now - 3 * 60000, now), '3 分钟前');
+  assert.equal(X.relativeTime(now - 2 * 3600000, now), '2 小时前');
+  assert.equal(X.relativeTime(now - 4 * 86400000, now), '4 天前');
+  assert.equal(X.relativeTime(now + 60000, now), '刚刚', '未来时间应显示刚刚');
+  assert.equal(X.relativeTime(NaN, now), '', '非法时间返回空串');
+});
+
+/* 86. 渲染 smoke：2 个会话的会话视图 → 开关与排序控件都在，两行都画出来 */
+testExtra('渲染 smoke 打开会话视图', () => {
+  const cap = smokeResult && smokeResult.sessionsCapture;
+  assert.ok(cap, 'smoke 未渲染会话视图');
+  const toggle = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'view-sessions');
+  assert.ok(toggle, '顶栏缺少 data-gt="view-sessions" 开关');
+  const sort = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'sessions-sort');
+  assert.ok(sort, '会话视图缺少 data-gt="sessions-sort" 排序控件');
+  const rows = cap.nodes.filter((n) => n.props && n.props['data-session']);
+  assert.equal(rows.length, 2, '应画出 2 个会话行，实际 ' + rows.length);
+  const texts = cap.text.join(' ');
+  assert.ok(texts.indexOf('很烧的老会话') >= 0, '会话标题没渲染出来');
+  assert.ok(texts.indexOf('显示 2 / 共 2 个') >= 0, '缺少「显示 N / 共 N 个」计数');
+});
+
+/* 87. 渲染 smoke：会话视图打开时没有事件树行（证明没渲染事件树） */
+testExtra('渲染 smoke 会话视图没有事件树行', () => {
+  const cap = smokeResult && smokeResult.sessionsCapture;
+  assert.ok(cap, 'smoke 未渲染会话视图');
+  const treeRows = cap.nodes.filter((n) => typeof n.props.className === 'string'
+    && n.props.className.split(' ').indexOf('gt-row') >= 0);
+  assert.equal(treeRows.length, 0, '会话视图不该渲染 .gt-row，实际 ' + treeRows.length);
+  const canvas = cap.nodes.find((n) => n.props && n.props.role === 'tree');
+  assert.equal(canvas, undefined, '会话视图不该渲染事件树画布');
 });
 
 if (extraFailures.length) {

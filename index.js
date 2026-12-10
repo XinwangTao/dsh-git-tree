@@ -334,7 +334,11 @@ function runApp(app, context, payload) {
 // Node 的 createZstdDecompress 与 zstdDecompressSync 都只吃第一帧（30MB 的文件只出 248 字节），
 // 所以这里按 zstd 魔数切帧、逐帧解压。实测 30MB / 17111 帧 / 30688 条记录约 0.85 秒。
 const SESSIONS_CACHE_MS = 30 * 1000                 // 结果缓存 30 秒（键是 root）
-const SESSIONS_LIMIT = 200                          // 按 mtime 降序最多取 200 个会话
+const SESSIONS_LIMIT = 200                          // 扫盘最多给 200 个会话做统计（解压预算有限）
+const SESSIONS_DEFAULT_LIMIT = 200                  // /sessions 默认返回条数（与扫盘上限同量级）
+const SESSIONS_MAX_LIMIT = 500                      // /sessions 返回上限：再多浏览器也渲染不动
+/** /sessions 认的排序键。burn 是默认：它就是「哪个会话烧得最凶」的直接答案。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes']
 const SESSIONS_BUDGET_MS = 8 * 1000                 // 解压总预算；超时的会话字段一律 null
 const SESSIONS_CONCURRENCY = 4                      // 同时处理的会话数上限
 const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/           // 防目录穿越：sessionId 只允许这几种字符
@@ -404,8 +408,10 @@ function makeSession(id, project, dir, files) {
   }
 }
 
-/** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。 */
-function publicSession(session) {
+/** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。
+ *  burn 由调用方按「整份清单」算好再传进来：这样分母不随分页/筛选/limit 变形。
+ *  不传（或传不进数字）就是 null —— 「这份清单没给它算过分」，不是「0 分」。 */
+function publicSession(session, burn) {
   return {
     id: session.id,
     project: session.project,
@@ -415,6 +421,7 @@ function publicSession(session) {
     records: session.records,
     compactions: session.compactions,
     toolCalls: session.toolCalls,
+    burn: Number.isInteger(burn) ? burn : null,
   }
 }
 
@@ -914,6 +921,82 @@ function sessionsCacheSummary() {
 }
 
 /**
+ * 燃烧分：0–100 整数 = 100 × (0.5·records/最大值 + 0.3·compactions/最大值 + 0.2·toolCalls/最大值)。
+ * 分母取这份清单里三项各自的最大值（至少 1），**按整份清单算**，
+ * 所以同一个会话的 burn 不会因为 limit / q / 排序而变形。
+ * 三项为 null（没算出来：超预算、解不动、空目录）按 0 计入 —— burn 会很低，
+ * 那是「不知道它烧多少」，不是「它很轻」。返回 Map<会话对象, burn>。
+ */
+function burnMap(list) {
+  let maxRecords = 1
+  let maxCompactions = 1
+  let maxToolCalls = 1
+  for (const session of list) {
+    if (typeof session.records === 'number' && session.records > maxRecords) maxRecords = session.records
+    if (typeof session.compactions === 'number' && session.compactions > maxCompactions) maxCompactions = session.compactions
+    if (typeof session.toolCalls === 'number' && session.toolCalls > maxToolCalls) maxToolCalls = session.toolCalls
+  }
+  const scores = new Map()
+  for (const session of list) {
+    const records = typeof session.records === 'number' ? session.records : 0
+    const compactions = typeof session.compactions === 'number' ? session.compactions : 0
+    const toolCalls = typeof session.toolCalls === 'number' ? session.toolCalls : 0
+    scores.set(session, Math.round(100 * (0.5 * records / maxRecords
+      + 0.3 * compactions / maxCompactions
+      + 0.2 * toolCalls / maxToolCalls)))
+  }
+  return scores
+}
+
+/** 排序取值：null = 「没算出来」，不论 asc/desc 一律排末尾（它不是 0，不该混进真实数字里）。 */
+function sortValue(session, key, scores) {
+  if (key === 'burn') return typeof session.records === 'number' ? scores.get(session) : null
+  if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
+  return typeof session[key] === 'number' ? session[key] : null
+}
+
+/** 比较器：null 永远在末尾；相等返回 0，交给 Array#sort 的稳定性（上游是 mtime 降序 + id 升序）。 */
+function compareSessions(key, order, scores) {
+  return (a, b) => {
+    const left = sortValue(a, key, scores)
+    const right = sortValue(b, key, scores)
+    if (left === null && right === null) return 0
+    if (left === null) return 1
+    if (right === null) return -1
+    if (left === right) return 0
+    return order === 'asc' ? left - right : right - left
+  }
+}
+
+/** 解析 /sessions 的查询参数：未知 sort 回落 burn（不报错），order 只认 asc，limit 夹在 1..500。 */
+function sessionsQuery(url) {
+  const sortRaw = url.searchParams.get('sort') || ''
+  const sort = SESSION_SORT_KEYS.includes(sortRaw) ? sortRaw : 'burn'
+  const order = url.searchParams.get('order') === 'asc' ? 'asc' : 'desc'
+  const limitRaw = Number(url.searchParams.get('limit'))
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0
+    ? Math.min(Math.floor(limitRaw), SESSIONS_MAX_LIMIT)
+    : SESSIONS_DEFAULT_LIMIT
+  // q：标题与 id 的不区分大小写子串匹配；空串/全空白 = 不过滤
+  const q = (url.searchParams.get('q') || '').trim().toLowerCase()
+  return { sort, order, limit, q }
+}
+
+/** 标题或 id 命中 q 就算匹配（q 已经小写化；两者都没有就只剩 id）。 */
+function matchesQuery(session, q) {
+  if (!q) return true
+  if (typeof session.title === 'string' && session.title.toLowerCase().includes(q)) return true
+  return session.id.toLowerCase().includes(q)
+}
+
+/** 本次真正统计出数字的会话数：records 非 null 才算；null 是「没算出来」，不充数。 */
+function countScanned(list) {
+  let scanned = 0
+  for (const session of list) if (typeof session.records === 'number') scanned += 1
+  return scanned
+}
+
+/**
  * Host 插件体：注册六条路由。
  * @param ctx Cordis 上下文（webServer / connection 由 inject 保证）。
  */
@@ -1012,20 +1095,34 @@ export function apply(ctx) {
       if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const root = sessionsRoot()
+      // sort/order/limit/q 都在**整份清单**（缓存里的 all）上做，最后才切片：
+      // burn 的分母必须按全部扫描到的会话算，否则同一会话会随 limit 变化抖出不同的分。
+      const { sort, order, limit, q } = sessionsQuery(new URL(String(req.url), 'http://localhost'))
       try {
         const value = await sessionsSnapshot()
+        const scores = burnMap(value.all)
+        const picked = value.all.filter(session => matchesQuery(session, q))
+        picked.sort(compareSessions(sort, order, scores))
         sendJson(res, 200, {
           ok: true,
           root: value.root,
+          total: value.total,      // 扫到的会话目录总数（可能 > sessions.length）
+          // 列目录时读不到的项数。listSessionDirs 现在只把「根整个读不了」记成 true，
+          // 这里统一成整数（读不到根 = 1 项），协议里 missing 是计数不是布尔。
+          missing: value.missing === true ? 1 : (Number.isInteger(value.missing) ? value.missing : 0),
+          scanned: countScanned(value.all), // 本次真统计出数字的会话数
           truncated: value.truncated,
           partial: value.partial,
-          sessions: value.sessions.map(publicSession),
+          sessions: picked.slice(0, limit).map(session => publicSession(session, scores.get(session))),
         })
       } catch (error) {
         // 扫盘失败不该让侧栏 500：给一个诚实但可用的空清单
         sendJson(res, 200, {
           ok: true,
           root,
+          total: 0,
+          missing: 0,
+          scanned: 0,
           truncated: false,
           partial: true,
           error: error instanceof Error ? error.message : String(error),
@@ -1062,7 +1159,8 @@ export function apply(ctx) {
         const measured = await measureSession(found, Date.now() + SESSIONS_BUDGET_MS)
         if (measured) Object.assign(found, measured)
       }
-      sendJson(res, 200, { ok: true, session: publicSession(found) })
+      // burn 与清单同一份分母（都按 value.all 算），点开单会话看到的分不会和列表里不一样
+      sendJson(res, 200, { ok: true, session: publicSession(found, burnMap(value.all).get(found)) })
     },
   }), 'git-tree: GET /git-tree/stats')
 

@@ -192,6 +192,32 @@
       glyph_tool_hint: '小圆点',
       glyph_app: '调用',
       glyph_app_hint: '工具条图标',
+      // 会话总览（GET /git-tree/sessions）：回答「哪个会话被压缩得最凶」
+      btnSessions: '会话',
+      sessionsTitle: '会话总览',
+      sessionsSortLabel: '排序',
+      sessionsSortBurn: '燃烧分',
+      sessionsSortMtime: '最近修改',
+      sessionsSortRecords: '记录数',
+      sessionsSortCompactions: '压缩次数',
+      sessionsSortToolCalls: '工具调用',
+      sessionsSortBytes: '体积',
+      sessionsLoading: '加载中…',
+      sessionsRefresh: '刷新',
+      sessionsEmpty: '没有会话',
+      sessionsEnv: '这个环境不能请求本机会话列表（没有 fetch）',
+      sessionsFailed: '读不到会话列表（{error}）',
+      sessionsPartial: '部分会话统计未完成',
+      sessionsMissing: '{n} 个会话的统计没解出来（不是 0）',
+      sessionsShown: '显示 {shown} / 共 {total} 个',
+      sessionsMeta: '记录 {records} · 压缩 {compactions} · 工具 {toolCalls}',
+      sessionsCurrent: '当前',
+      sessionsFoot: '点一行选中 · j/k 移动 · Enter 打开',
+      sessionsNoTitle: '（无标题）',
+      timeJustNow: '刚刚',
+      timeMinutes: '{n} 分钟前',
+      timeHours: '{n} 小时前',
+      timeDays: '{n} 天前',
     },
     en: {
       appName: 'GitTree',
@@ -349,6 +375,32 @@
       glyph_tool_hint: 'small dot',
       glyph_app: 'app',
       glyph_app_hint: 'toolbar icon',
+      // session overview (GET /git-tree/sessions): which session burned the hardest
+      btnSessions: 'Sessions',
+      sessionsTitle: 'Session overview',
+      sessionsSortLabel: 'Sort',
+      sessionsSortBurn: 'Burn score',
+      sessionsSortMtime: 'Modified',
+      sessionsSortRecords: 'Records',
+      sessionsSortCompactions: 'Compactions',
+      sessionsSortToolCalls: 'Tool calls',
+      sessionsSortBytes: 'Size',
+      sessionsLoading: 'Loading…',
+      sessionsRefresh: 'Refresh',
+      sessionsEmpty: 'No sessions',
+      sessionsEnv: 'This environment cannot query the local session list (no fetch)',
+      sessionsFailed: 'Could not read the session list ({error})',
+      sessionsPartial: 'Some sessions are not fully counted yet',
+      sessionsMissing: '{n} sessions could not be measured (not zero)',
+      sessionsShown: 'showing {shown} of {total}',
+      sessionsMeta: '{records} records · {compactions} compactions · {toolCalls} tool calls',
+      sessionsCurrent: 'current',
+      sessionsFoot: 'Click a row to select · j/k to move · Enter to open',
+      sessionsNoTitle: '(untitled)',
+      timeJustNow: 'just now',
+      timeMinutes: '{n} min ago',
+      timeHours: '{n} h ago',
+      timeDays: '{n} d ago',
     },
   };
 
@@ -435,6 +487,54 @@
     } catch (err) { /* 隐私模式写不进去就算了 */ }
   }
 
+  /* ===== 视图 / 会话列表的本地记忆 =====
+   * 视图（事件树 / 会话总览）用**独立**的键：readPrefs 的返回形状（四个字段）被自测逐字
+   * 断言过，往里塞新字段会直接破坏它，所以两者分开存。
+   * 会话列表也缓存一份：打开视图先画上次的列表、再去刷新，既不白屏，也不多发请求。 */
+  const VIEW_STORAGE_KEY = 'dsh-git-tree:view.v1';
+  const SESSIONS_STORAGE_KEY = 'dsh-git-tree:sessions.v1';
+
+  function readViewKey(storage) {
+    try {
+      if (!storage || typeof storage.getItem !== 'function') return null;
+      const raw = storage.getItem(VIEW_STORAGE_KEY);
+      return raw === 'tree' || raw === 'sessions' ? raw : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function writeViewKey(storage, view) {
+    try {
+      if (!storage || typeof storage.setItem !== 'function') return;
+      if (view !== 'tree' && view !== 'sessions') return;
+      storage.setItem(VIEW_STORAGE_KEY, view);
+    } catch (err) { /* 隐私模式写不进去就算了 */ }
+  }
+
+  /** 读会话列表缓存：坏 JSON / 形状不对 / storage 抛错，一律当没有（返回 null）。 */
+  function readSessionsCache(storage) {
+    try {
+      if (!storage || typeof storage.getItem !== 'function') return null;
+      const raw = storage.getItem(SESSIONS_STORAGE_KEY);
+      if (typeof raw !== 'string' || !raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== 'object' || !Array.isArray(data.sessions)) return null;
+      return data.sessions.filter(function (s) { return !!s && typeof s === 'object'; });
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function writeSessionsCache(storage, sessions) {
+    try {
+      if (!storage || typeof storage.setItem !== 'function') return;
+      if (!Array.isArray(sessions) || !sessions.length) return;
+      // 只存 Host 已经返回的公开投影（id / project / title / 统计字段），最多 200 条
+      storage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify({ at: Date.now(), sessions: sessions.slice(0, 200) }));
+    } catch (err) { /* 配额满 / 隐私模式写不进去就算了 */ }
+  }
+
   /** 搜索：任一字段大小写不敏感子串命中即 true；空 query 对任何行都 true。 */
   function matchEvent(row, query) {
     const q = String(query == null ? '' : query).trim().toLowerCase();
@@ -446,6 +546,91 @@
       if (typeof f === 'string' && f.toLowerCase().indexOf(q) >= 0) return true;
     }
     return false;
+  }
+
+  /* ===== 会话总览（消费 GET /git-tree/sessions 的纯函数）=====
+   * 为什么放在模块顶层：面板要回答的是「哪个会话最烧」，而排序 / 过滤 / 相对时间都是
+   * 可以写死断言的规则，塞进渲染里就没法自测。Host 已经把列表按 sort 排好，这里再实现
+   * 一遍是为了两件事：① 视图切换 / 本地缓存时能就地重排，不必再发一次请求；
+   * ② 排序规则能被 node 直接测到。
+   * 两条硬规则：null（Host 没算出来）无论 asc/desc 一律排末尾；绝不修改入参数组。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes'];
+  const SESSION_SORT_LABELS = {
+    burn: 'sessionsSortBurn',
+    mtime: 'sessionsSortMtime',
+    records: 'sessionsSortRecords',
+    compactions: 'sessionsSortCompactions',
+    toolCalls: 'sessionsSortToolCalls',
+    bytes: 'sessionsSortBytes',
+  };
+  /* 燃烧分色条：复用现有泳道色板（绿 = 正常 / 蓝 = 偏高 / 粉 = 烧得最凶），不新造颜色 */
+  const BURN_COLORS = { low: LANE_COLORS[2], mid: LANE_COLORS[0], high: LANE_COLORS[3] };
+
+  function isSessionSortKey(key) {
+    for (let i = 0; i < SESSION_SORT_KEYS.length; i += 1) {
+      if (SESSION_SORT_KEYS[i] === key) return true;
+    }
+    return false;
+  }
+
+  /** 取排序值：null / 缺失 / NaN / 字符串一律当 null（Host 算不出来给的就是 null，不伪造 0）。 */
+  function sessionSortValue(session, key) {
+    if (!session || typeof session !== 'object') return null;
+    const v = session[key];
+    return typeof v === 'number' && isFinite(v) ? v : null;
+  }
+
+  /** 会话排序（前端兜底）：未知 key 回落 burn；null 值永远排末尾；返回新数组。 */
+  function sortSessions(list, key, order) {
+    const arr = Array.isArray(list) ? list.slice() : [];
+    const k = isSessionSortKey(key) ? key : 'burn';
+    const dir = order === 'asc' ? 1 : -1;
+    arr.sort(function (a, b) {
+      const va = sessionSortValue(a, k);
+      const vb = sessionSortValue(b, k);
+      if (va === null && vb === null) return 0;
+      if (va === null) return 1; // 升序也一样：null 不许跑到最前面
+      if (vb === null) return -1;
+      if (va === vb) return 0;
+      return va < vb ? -dir : dir;
+    });
+    return arr;
+  }
+
+  /** 会话过滤（前端兜底）：title / id 大小写不敏感子串；空 query 返回全部。 */
+  function filterSessions(list, q) {
+    const arr = Array.isArray(list) ? list.slice() : [];
+    const needle = typeof q === 'string' ? q.trim().toLowerCase() : '';
+    if (!needle) return arr;
+    return arr.filter(function (s) {
+      if (!s || typeof s !== 'object') return false;
+      const title = typeof s.title === 'string' ? s.title.toLowerCase() : '';
+      const id = typeof s.id === 'string' ? s.id.toLowerCase() : '';
+      return title.indexOf(needle) >= 0 || id.indexOf(needle) >= 0;
+    });
+  }
+
+  /** 燃烧分档：<34 低 / <67 中 / 其余高（决定色条颜色）。 */
+  function burnLevel(burn) {
+    const n = typeof burn === 'number' && isFinite(burn) ? burn : 0;
+    if (n < 34) return 'low';
+    if (n < 67) return 'mid';
+    return 'high';
+  }
+
+  /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
+  function relativeTime(ms, nowMs, lang) {
+    if (typeof ms !== 'number' || !isFinite(ms)) return '';
+    const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
+    const l = isLang(lang) ? lang : 'zh';
+    const diff = now - ms;
+    if (!(diff > 0)) return t(l, 'timeJustNow');
+    const minutes = Math.floor(diff / 60000);
+    if (minutes < 1) return t(l, 'timeJustNow');
+    if (minutes < 60) return t(l, 'timeMinutes', { n: minutes });
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return t(l, 'timeHours', { n: hours });
+    return t(l, 'timeDays', { n: Math.floor(hours / 24) });
   }
 
   /* ===== 错误 / 派发 / 产物导航（纯函数，UI 与自测共用） =====
@@ -2412,6 +2597,31 @@
     '.gt-tip-d { margin-top:2px; color: var(--dsw-alias-label-secondary,#a8aeb8); word-break:break-word; }',
     '.gt-tip-e { margin-top:3px; color:#ef4444; }',
     /* 兜底 */
+    /* 会话总览（GET /git-tree/sessions）：按燃烧分排的会话列表，色条复用泳道色板 */
+    '.gt-sessions { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; }',
+    '.gt-sessions-bar { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:5px 10px; border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
+    '.gt-sessions-head { font-weight:600; font-size:11.5px; }',
+    '.gt-sessions-sort-label { color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; }',
+    '.gt-sessions-sort { flex:0 0 auto; max-width:96px; padding:1px 4px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); background: var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06)); color: inherit; font: inherit; font-size:11px; }',
+    '.gt-sessions-sort:disabled { opacity:.55; }',
+    '.gt-sessions-count { margin-left:auto; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
+    '.gt-sessions-list { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; padding:2px 0; }',
+    '.gt-session { display:flex; align-items:center; gap:8px; padding:4px 10px; border-radius:6px; min-width:0; cursor:pointer; }',
+    '.gt-session:hover { background: var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06)); }',
+    '.gt-session.sel { background: var(--dsw-alias-interactive-bg-active,rgba(59,130,246,.16)); }',
+    '.gt-session.cur .gt-session-title { color: var(--dsw-alias-brand-primary,#3B82F6); }',
+    '.gt-session-title { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
+    '.gt-session-cur { flex:0 0 auto; padding:0 4px; border-radius:4px; font-size:9.5px; line-height:1.5; color: var(--dsw-alias-brand-primary,#3B82F6); border:1px solid currentColor; }',
+    '.gt-session-meta { flex:0 0 auto; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
+    '.gt-session-time { flex:0 0 auto; min-width:52px; text-align:right; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
+    '.gt-session-bar { flex:0 0 46px; height:4px; border-radius:2px; overflow:hidden; background: var(--dsw-alias-bg-layer-2,rgba(127,127,127,.16)); }',
+    '.gt-session-bar-fill { display:block; height:100%; border-radius:2px; }',
+    '.gt-session-score { flex:0 0 2.4em; text-align:right; font-size:10.5px; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-secondary,#a8aeb8); }',
+    '.gt-sessions-state { flex:1 1 auto; display:flex; align-items:center; justify-content:center; padding:12px 16px; text-align:center; font-size:11.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
+    '.gt-sessions-state[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
+    '.gt-sessions-note { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-state-warn-label,#f59e0b); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
+    '.gt-sessions-foot { flex:0 0 auto; padding:4px 10px; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
+    '@media (max-width: 320px) { .gt-session-meta, .gt-session-time { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
     '.gt-tab-title { font-weight:600; }',
   ].join('\n');
@@ -2712,6 +2922,43 @@
           const denseState = React.useState(initialPrefs.dense);
           const dense = denseState[0];
           const setDense = denseState[1];
+          /* 视图：'tree' = 事件树（默认）| 'sessions' = 会话总览。记住上次的选择。 */
+          const viewState = React.useState(function () {
+            return readViewKey(prefsStorage()) === 'sessions' ? 'sessions' : 'tree';
+          });
+          const viewMode = viewState[0];
+          const setViewMode = viewState[1];
+          const sessionsOpen = viewMode === 'sessions';
+          /* 会话总览的数据只在这里存：视图关掉就不再请求（没有轮询、没有后台刷新）。
+           * 初始列表取上次的本地缓存 —— 打开视图先看到旧列表，再被刷新覆盖。 */
+          const sessListState = React.useState(function () {
+            return readSessionsCache(prefsStorage()) || EMPTY;
+          });
+          const sessList = sessListState[0];
+          const setSessList = sessListState[1];
+          const sessInfoState = React.useState(null);
+          const sessInfo = sessInfoState[0];
+          const setSessInfo = sessInfoState[1];
+          const sessSortState = React.useState('burn');
+          const sessSort = sessSortState[0];
+          const setSessSort = sessSortState[1];
+          const sessLoadingState = React.useState(false);
+          const sessLoading = sessLoadingState[0];
+          const setSessLoading = sessLoadingState[1];
+          const sessErrorState = React.useState('');
+          const sessError = sessErrorState[0];
+          const setSessError = sessErrorState[1];
+          const sessSelState = React.useState(null);
+          const sessSel = sessSelState[0];
+          const setSessSel = sessSelState[1];
+          /* 搜索框 → Host 的 q：输入停顿 300ms 才换参数（不逐键打请求，也不在前端过滤） */
+          const sessQueryState = React.useState('');
+          const sessQuery = sessQueryState[0];
+          const setSessQuery = sessQueryState[1];
+          /* 刷新用的非变化计数器：q / sort 都没变时也能强制重取一次 */
+          const sessNonceState = React.useState(0);
+          const sessNonce = sessNonceState[0];
+          const setSessNonce = sessNonceState[1];
           // 导出菜单：顶栏按钮下方的小菜单 + “已复制”1.5s 瞬时反馈
           const exportMenuState = React.useState(false);
           const exportMenu = exportMenuState[0];
@@ -2865,6 +3112,62 @@
               .catch(function () { /* 没装 Host 路由就继续用兜底清单 */ });
             return function () { cancelled = true; };
           }, []);
+
+          /* 搜索框 → q 的防抖：只在会话视图里生效；输入停顿 300ms 才换成 Host 参数，
+           * 不逐键打请求（一次输入只等于一次请求）。 */
+          React.useEffect(function () {
+            if (!sessionsOpen) return undefined;
+            const next = query.trim();
+            if (next === sessQuery) return undefined;
+            const timer = setTimeout(function () { setSessQuery(next); }, 300);
+            return function () { clearTimeout(timer); };
+          }, [sessionsOpen, query, sessQuery]);
+
+          /* 会话总览的唯一请求入口：进视图才发，sort / q / 刷新变化才重发，关掉立即停。
+           * 失败（非 200 / JSON 坏 / 网络错 / 环境没有 fetch）只写一行可读提示：不抛、不白屏、
+           * 不留半截列表 —— 这也是本插件「绝不自动加压」的一部分。 */
+          React.useEffect(function () {
+            if (!sessionsOpen) return undefined;
+            let cancelled = false;
+            setSessLoading(true);
+            setSessError('');
+            const fail = function (why) {
+              if (cancelled) return;
+              setSessLoading(false);
+              setSessError(why || 'failed');
+            };
+            if (typeof fetch !== 'function') { fail('unsupported'); return undefined; }
+            const url = '/git-tree/sessions?sort=' + encodeURIComponent(sessSort)
+              + '&order=desc&limit=200'
+              + (sessQuery ? '&q=' + encodeURIComponent(sessQuery) : '');
+            try {
+              fetch(url, { credentials: 'same-origin' })
+                .then(function (res) {
+                  if (!res || res.ok !== true) throw new Error(res && res.status ? 'HTTP ' + res.status : 'bad-response');
+                  return res.json();
+                })
+                .then(function (data) {
+                  if (cancelled) return;
+                  if (!data || typeof data !== 'object' || !Array.isArray(data.sessions)) throw new Error('bad-json');
+                  setSessLoading(false);
+                  setSessError('');
+                  setSessList(data.sessions);
+                  setSessInfo({
+                    root: typeof data.root === 'string' ? data.root : '',
+                    total: num(data.total, data.sessions.length),
+                    missing: num(data.missing, 0),
+                    scanned: num(data.scanned, 0),
+                    truncated: data.truncated === true,
+                    partial: data.partial === true,
+                  });
+                  writeSessionsCache(prefsStorage(), data.sessions);
+                })
+                .catch(function (err) { fail(err && err.message ? err.message : 'failed'); });
+            } catch (err) {
+              fail(err && err.message ? err.message : 'failed');
+            }
+            return function () { cancelled = true; };
+          }, [sessionsOpen, sessSort, sessQuery, sessNonce]);
 
           // 这几个 prop 要么一直在、要么一直没有，所以条件调用是安全的（见 SPEC 三）
           const chatNodes = useChat ? useChat(SEL_NODES) : EMPTY;
@@ -4094,6 +4397,173 @@
           const appsNoticeInfo = appsNotice(appsPayload, lang);
           const showAppsNotice = !!appsNoticeInfo && !appsNoticeDismissed;
 
+          /* ===== 会话总览视图（GET /git-tree/sessions）=====
+           * 回答用户问过三次的那个问题：「哪个会话被压缩得最凶」。列表按燃烧分排，每行给
+           * records / compactions / toolCalls、相对时间与色条；点一行只选中（理由见
+           * openSessionRow 的注释），j/k + Enter 与树视图同一套键位。
+           * 排序永远走前端兜底（Host 也已排过，这里不改变结果，只保证换视图不用再请求）；
+           * 过滤只在「列表还是本地缓存、Host 还没应答」时兜一层，避免展示不匹配的旧行。 */
+          const sessVisible = sortSessions(
+            sessLoading && sessQuery ? filterSessions(sessList, sessQuery) : sessList,
+            sessSort,
+            'desc'
+          );
+          const sessTotal = sessInfo ? num(sessInfo.total, sessVisible.length) : sessVisible.length;
+          const sessCurrentId = typeof props.sessionId === 'string' ? props.sessionId : '';
+
+          /* 点一行 = 选中 + 高亮，不给「已切换会话」的假承诺。
+           *
+           * 为什么不真切：面板这一半没有**已验证**的切会话入口。
+           *  · client.js 里从头到尾没有 openSession / open_idle_session —— 这两个名字只出现在
+           *    Host 侧脚本里，浏览器 ctx 上拿不到；
+           *  · ctx.sidebarRight 只有 openTab（打开本插件自己的标签，不切会话）；
+           *  · ctx.sessions 暴露的是 list / binding / retain / subagentAddress（本项目已在用的
+           *    那些），没有切换会话的方法。
+           * 所以按约定「找不到就只高亮并写注释」，绝不新造一条没验证的路径去蒙。 */
+          const openSessionRow = function (session) {
+            const id = session && typeof session.id === 'string' ? session.id : '';
+            setSessSel(id || null);
+          };
+
+          /* 会话视图键盘：j/k（与树视图一致）+ Enter 打开；输入框 / 下拉聚焦时不吞键。 */
+          const onSessionsKeyDown = function (ev) {
+            const target = ev && ev.target;
+            const tag = target && target.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+              || (target && target.isContentEditable)) return;
+            if (!sessVisible.length) return;
+            let cur = -1;
+            for (let i = 0; i < sessVisible.length; i += 1) {
+              if (sessVisible[i] && sessVisible[i].id === sessSel) { cur = i; break; }
+            }
+            const key = ev && ev.key;
+            if (key === 'ArrowDown' || key === 'j' || key === 'J') {
+              ev.preventDefault();
+              const next = sessVisible[cur < 0 ? 0 : Math.min(sessVisible.length - 1, cur + 1)];
+              if (next) setSessSel(typeof next.id === 'string' ? next.id : null);
+              return;
+            }
+            if (key === 'ArrowUp' || key === 'k' || key === 'K') {
+              ev.preventDefault();
+              const prev = sessVisible[cur < 0 ? 0 : Math.max(0, cur - 1)];
+              if (prev) setSessSel(typeof prev.id === 'string' ? prev.id : null);
+              return;
+            }
+            if (key === 'Enter' && cur >= 0) {
+              ev.preventDefault();
+              openSessionRow(sessVisible[cur]);
+            }
+          };
+
+          // 统计字段为 null 时显示「—」（Host 没解出来就是没解出来，不显示成 0）
+          const sessNum = function (v) {
+            return typeof v === 'number' && isFinite(v) ? String(v) : '—';
+          };
+
+          const sessRowEls = sessVisible.map(function (s, i) {
+            const id = s && typeof s.id === 'string' ? s.id : '';
+            const burn = s ? num(s.burn, 0) : 0;
+            const level = burnLevel(burn);
+            const title = s && typeof s.title === 'string' && s.title.trim()
+              ? s.title
+              : (id ? id.slice(0, 20) : tt('sessionsNoTitle'));
+            const isSel = !!id && sessSel === id;
+            const isCur = !!id && id === sessCurrentId;
+            return h('div', {
+              key: id || 'sess-' + i,
+              className: 'gt-session' + (isSel ? ' sel' : '') + (isCur ? ' cur' : ''),
+              'data-session': id,
+              role: 'option',
+              'aria-selected': isSel ? 'true' : 'false',
+              title: (s && typeof s.project === 'string' && s.project ? s.project + ' · ' : '') + id,
+              onClick: function () { openSessionRow(s); },
+            },
+              h('span', { className: 'gt-session-title' }, title),
+              isCur ? h('span', { className: 'gt-session-cur' }, tt('sessionsCurrent')) : null,
+              h('span', { className: 'gt-session-meta' }, tt('sessionsMeta', {
+                records: sessNum(s && s.records),
+                compactions: sessNum(s && s.compactions),
+                toolCalls: sessNum(s && s.toolCalls),
+              })),
+              h('span', { className: 'gt-session-time' }, relativeTime(s ? s.mtime : NaN, Date.now(), lang)),
+              h('span', { className: 'gt-session-bar', 'data-level': level, 'aria-hidden': 'true' },
+                h('span', {
+                  className: 'gt-session-bar-fill',
+                  style: {
+                    width: Math.max(2, Math.min(100, burn)) + '%',
+                    background: BURN_COLORS[level] || BURN_COLORS.low,
+                  },
+                })),
+              h('span', { className: 'gt-session-score' }, String(burn)));
+          });
+
+          const sessionsEl = h('div', {
+            className: 'gt-sessions',
+            'data-gt': 'sessions-view',
+            role: 'group',
+            'aria-label': tt('sessionsTitle'),
+            tabIndex: 0,
+            onKeyDown: onSessionsKeyDown,
+          },
+            h('div', { className: 'gt-sessions-bar' },
+              h('span', { className: 'gt-sessions-head' }, tt('sessionsTitle')),
+              h('span', { className: 'gt-sessions-sort-label' }, tt('sessionsSortLabel')),
+              h('select', {
+                className: 'gt-sessions-sort',
+                'data-gt': 'sessions-sort',
+                'aria-label': tt('sessionsSortLabel'),
+                title: tt('sessionsSortLabel'),
+                value: sessSort,
+                // 请求中禁用：防连点（一次点击只发一次请求）
+                disabled: sessLoading === true,
+                onChange: function (ev) {
+                  const next = ev && ev.target ? ev.target.value : '';
+                  setSessSort(isSessionSortKey(next) ? next : 'burn');
+                },
+              }, SESSION_SORT_KEYS.map(function (k) {
+                return h('option', { key: k, value: k }, tt(SESSION_SORT_LABELS[k]));
+              })),
+              h('button', {
+                className: 'gt-btn', type: 'button', 'data-gt': 'sessions-refresh',
+                'aria-label': tt('sessionsRefresh'), title: tt('sessionsRefresh'),
+                disabled: sessLoading === true,
+                onClick: function () { setSessNonce(sessNonce + 1); },
+              }, sessLoading ? tt('sessionsLoading') : tt('sessionsRefresh')),
+              h('span', { className: 'gt-sessions-count', 'data-gt': 'sessions-count' },
+                tt('sessionsShown', { shown: sessVisible.length, total: sessTotal }))),
+            sessLoading
+              ? h('div', {
+                className: 'gt-sessions-state', 'data-gt': 'sessions-loading', role: 'status',
+              }, tt('sessionsLoading'))
+              : null,
+            sessError
+              ? h('div', {
+                className: 'gt-sessions-state', 'data-gt': 'sessions-error', 'data-level': 'warn', role: 'status',
+              }, sessError === 'unsupported'
+                ? tt('sessionsEnv')
+                : tt('sessionsFailed', { error: sessError }))
+              : null,
+            !sessLoading && !sessError && sessVisible.length === 0
+              ? h('div', { className: 'gt-sessions-state', 'data-gt': 'sessions-empty' }, tt('sessionsEmpty'))
+              : null,
+            sessVisible.length
+              ? h('div', {
+                className: 'gt-sessions-list', role: 'listbox', 'aria-label': tt('sessionsTitle'),
+              }, sessRowEls)
+              : null,
+            // 停止条件如实写出来：统计没算完 / 总数比拿到的多，都不许假装完整
+            sessInfo && sessInfo.partial
+              ? h('div', {
+                className: 'gt-sessions-note', 'data-gt': 'sessions-partial', role: 'status',
+              }, tt('sessionsPartial'))
+              : null,
+            sessInfo && sessInfo.missing > 0
+              ? h('div', {
+                className: 'gt-sessions-note', 'data-gt': 'sessions-missing',
+              }, tt('sessionsMissing', { n: sessInfo.missing }))
+              : null,
+            h('div', { className: 'gt-sessions-foot' }, tt('sessionsFoot')));
+
           /* 全会话时间跨度：给泳道卡片上的耗时条当分母。
            * 分母用 rows 的真实时间（和 computeStats 的 spanMs 同源），为 0 时干脆不画条。 */
           const sessionSpan = stats && stats.spanMs > 0 ? stats.spanMs : 0;
@@ -4147,9 +4617,12 @@
             h('style', null, CSS),
             h('header', { className: 'gt-head' },
               h('span', { className: 'gt-name' }, tt('appName')),
-              h('span', { className: 'gt-count' }, searchActive
-                ? tt('countSearch', { hits: visibleRows.length, total: totalEvents })
-                : tt('countEvents', { events: totalEvents, lanes: lanes.length })),
+              h('span', { className: 'gt-count' }, sessionsOpen
+                // 会话视图下这一格说的是会话数，不是事件数（两套计数不混用）
+                ? tt('sessionsShown', { shown: sessVisible.length, total: sessTotal })
+                : (searchActive
+                  ? tt('countSearch', { hits: visibleRows.length, total: totalEvents })
+                  : tt('countEvents', { events: totalEvents, lanes: lanes.length }))),
               h('input', {
                 className: 'gt-search',
                 type: 'search',
@@ -4202,6 +4675,19 @@
                 'aria-label': tt('btnDemo'), 'aria-pressed': demo ? 'true' : 'false',
                 onClick: function () { setDemo(!demo); },
               }, tt('btnDemo')),
+              // 会话总览开关：打开后用会话列表替换事件树（省掉整棵树的 DOM）
+              h('button', {
+                className: 'gt-btn', type: 'button', 'data-gt': 'view-sessions',
+                'data-on': sessionsOpen ? '1' : '0',
+                'aria-label': tt('btnSessions'), 'aria-pressed': sessionsOpen ? 'true' : 'false',
+                onClick: function () {
+                  const next = sessionsOpen ? 'tree' : 'sessions';
+                  setViewMode(next);
+                  writeViewKey(prefsStorage(), next);
+                  // 打开时把当前搜索词直接交给 Host：第一次请求就不用旧的 q
+                  if (next === 'sessions') setSessQuery(query.trim());
+                },
+              }, tt('btnSessions')),
               h('button', {
                 className: 'gt-btn', type: 'button', 'data-gt': 'fit',
                 'data-on': follow ? '1' : '0',
@@ -4339,12 +4825,16 @@
                   onClick: function () { setAppsNoticeDismissed(true); },
                 }, tt('appsNoticeDismiss')))
               : null,
-            lanes.length > 0 ? h('div', { className: 'gt-lanes' }, laneCards) : null,
+            // 泳道卡片与「已折叠」都是树视图的东西：会话视图里一律不画
+            sessionsOpen || !lanes.length ? null : h('div', { className: 'gt-lanes' }, laneCards),
             // 折叠提示只在没有 history-hint 顶替时出现（重会话降档已有「行数上限」说明，别重复）
-            showTrunc
-              ? h('div', { className: 'gt-trunc' }, tt('truncOlder', { count: truncated }))
-              : null,
-            h('div', { className: 'gt-body' },
+            sessionsOpen || !showTrunc
+              ? null
+              : h('div', { className: 'gt-trunc' }, tt('truncOlder', { count: truncated })),
+            // 会话视图不渲染事件树（省掉全部行 DOM 与画布），切回来还是原来那棵树
+            sessionsOpen
+              ? h('div', { className: 'gt-body gt-body-sessions' }, sessionsEl)
+              : h('div', { className: 'gt-body' },
               h('div', { className: 'gt-scroll', ref: scrollRef, onScroll: onScroll },
                 h('div', {
                   className: 'gt-canvas',
@@ -4388,8 +4878,9 @@
             ),
             /* 压缩 / 降档说明条：放在底部图例上方 —— 视线正好落在「树为什么这么短」的疑问上，
              * 又不抢树的注意力。role=status 让读屏器在内容变化时能播报。 */
-            hint
-              ? h('div', {
+            sessionsOpen || !hint
+              ? null
+              : h('div', {
                 className: 'gt-history-hint',
                 'data-gt': 'history-hint',
                 'data-level': hint.level,
@@ -4436,14 +4927,13 @@
                     className: 'gt-history-hint-note',
                     'data-gt': 'disk-note',
                   }, diskNote)
-                  : null)
-              : null,
+                  : null),
             /* 错误导航条：放在底部图例**上方**一行。
              * 为什么选这里而不是顶栏：顶栏已经挤了 8 个按钮 + 搜索框（窄面板时搜索框只剩 48px），
              * 再加两个按钮会把它压没；底部图例上方是一条空带（提示条本来就在这里），
              * 视线在「树为什么这么短」的疑问区附近，顺手就能点「下一个错误」。
              * 计数器按当前可见行算，和跳转同源（搜索过滤后 n 也跟着变）。 */
-            h('div', {
+            sessionsOpen ? null : h('div', {
               className: 'gt-nav',
               'data-gt': 'nav-error',
               role: 'group',
@@ -4470,7 +4960,7 @@
                 disabled: errorNav.length === 0,
                 onClick: function () { gotoNav('error', 1); },
               }, '›')),
-            h('footer', { className: 'gt-legend' },
+            sessionsOpen ? null : h('footer', { className: 'gt-legend' },
               h('span', null, tt('legendLine1')),
               h('span', null, tt('legendLine2')),
               lanes.length <= 1
@@ -4839,6 +5329,19 @@
       readPrefs: readPrefs,
       writePrefs: writePrefs,
       resolveLang: resolveLang,
+      // 会话总览（GET /git-tree/sessions）的纯函数与本地记忆
+      sortSessions: sortSessions,
+      filterSessions: filterSessions,
+      burnLevel: burnLevel,
+      relativeTime: relativeTime,
+      SESSION_SORT_KEYS: SESSION_SORT_KEYS,
+      BURN_COLORS: BURN_COLORS,
+      readViewKey: readViewKey,
+      writeViewKey: writeViewKey,
+      readSessionsCache: readSessionsCache,
+      writeSessionsCache: writeSessionsCache,
+      VIEW_STORAGE_KEY: VIEW_STORAGE_KEY,
+      SESSIONS_STORAGE_KEY: SESSIONS_STORAGE_KEY,
       // 每次树重建后由组件写入（见 GitTreeInner 里的 effect）；这里只占位，保证键始终存在
       lastDiag: null,
     };
