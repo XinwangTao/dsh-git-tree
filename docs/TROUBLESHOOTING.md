@@ -56,7 +56,7 @@
 
 **原因**：会话被上下文压缩过，DSH 会把旧记录从会话存储里修剪掉，插件只读得到当前窗口——**数据不在磁盘上，不是插件 bug**。说明条由 `missingKind(history)` 分四种：`none`（不缺）/ `paged`（窗口起点靠后，还能往回翻）/ `pruned`（窗口中间被剪掉，翻不回来）/ `both`。
 
-**怎么办**：`paged` 点说明条右侧的「加载更早的事件」——一次点击只翻一页，**绝不自动翻**；`pruned` / `both` 翻不动时按钮会进终态「没有更早的可加载页」并写明补不回来，不用反复点。要看更早的过程只能回到没被压缩的会话，或导出留档（Markdown 摘要 / SVG 蓝图，见 README「界面」）。
+**怎么办**：`paged` 点说明条右侧的「加载更早的事件」——一次点击只翻一页，**绝不自动翻**；`pruned` / `both` 翻不动时按钮会进终态「没有更早的可加载页」并写明补不回来，不用反复点。还想看更早的过程，见下一节第 9 条「从磁盘加载完整历史」；也可以导出留档（Markdown 摘要 / SVG 蓝图，见 README「界面」）。
 
 实拍对照：[压缩后只画几十行 + 说明条](shots/compacted.png)；[能翻回去的那次：339 行 → 443 行](shots/paged.png)。
 
@@ -99,6 +99,21 @@
 > English: the Host test used to depend on the developer machine own `apps.json`, so a clean clone went red; it now ships a deterministic fixture and restores your real config afterwards (even on abnormal exit). Node >= 20, then run `node test/apps-host.mjs` alone.
 
 > 出处：`test/apps-host.mjs` 文件头注释（为什么自带固定装置、跑完含异常退出都还原）、同文件的 `CONFIG_BAK` 残留检查（发现 `apps.json.bak-hosttest` 直接抛错）、`package.json` 的 `engines.node` 与 `scripts.test`。
+
+## 9. 提示条说缺的 N 条补不回来，但我想要完整历史
+
+**症状**：底部说明条写着「缺的 N 条是压缩时修剪掉的，翻页补不回来」（`missingKind` 为 `pruned` 或 `both`），但你想看压缩之前到底发生过什么——文件明明还在磁盘上。
+
+**原因**：说明条说的是「**浏览器的当前窗口**里没有」：DSH 在上下文压缩后会把旧记录从会话存储里修剪掉，而浏览器半边 `client.js` 只读得到当前窗口。磁盘上的会话文件没有被删，Host 半边 `index.js` 能把它解压出来；缺的只是「把磁盘上的记录送回面板」这条通道，v1.3.0 补上了。
+
+**怎么办**：
+- 说明条右侧有「从磁盘加载完整历史」按钮时，点它：一次点击只翻一页（默认 500 条），**不会自动连续翻**；按钮旁显示「已加载 N 条」，没有更多时进终态「磁盘历史已全部加载」。加载成功后说明条文案会从「缺的 N 条补不回来」变成「已从磁盘补回 N 条」。
+- 按钮本身就是判据：它只在「有会话 id + 缺的确实是被压缩修剪的（`missingKind` 为 `pruned` / `both`）+ 缺了东西 + 还没失败过」时出现。按钮出现但点了就消失，说明条会补一句原因——「从磁盘读历史失败（Host 没有这个路由），按钮已隐藏」= 这个 Host 还没有 `/git-tree/history` 这条路由（v1.3.0 之前的老代码），重启 DSH 让新路由加载；「本机 Node 版本解不动 zstd，读不了磁盘历史」= Node < 22.15，路由如实回 200 + `nodes: []` + `degraded: true`，面板不会假装补上了。
+- 按钮点了没反应、或只多了一点：一页页继续点；行数上限由 `historyBudget` 决定（≤2000 条 1200 行、≤5000 条 2400 行、再多 3000 行封顶），不是没加载，是到顶了。
+
+> English: the notice means the *browser window* is missing records DSH pruned on compaction — the session file on disk still has them. Click "load full history from disk": one page (500 records) per click, no auto-paging, with "N loaded" shown next to it and a terminal "disk history fully loaded" state; the notice then rewords itself to "recovered N from disk". The button only shows for pruned/both gaps; if it disappears after a click, the notice says why — an older Host without the `/git-tree/history` route (pre-1.3.0; restart DSH) or Node < 22.15 (no zstd → `degraded: true`). Row caps come from `historyBudget`.
+
+> 出处：`client.js` 的 `missingKind(history)`（`pruned` / `both` 才给按钮）、`historyHint()`（说明条从「补不回来」改成「已从磁盘补回 N 条」）、`historyBudget(loadedCount)`（1200 / 2400 / 3000 行三档）、`index.js` 的 `GET /git-tree/history` handler（分页、`nextBefore`、`hasMore`、`totalRecords`、`truncated`、`degraded`、500 `unreadable`）。
 
 ## 出处怎么查
 

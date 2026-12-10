@@ -203,22 +203,30 @@
 
 ## 诊断路由与错误码
 
-四条路由（Host 半边全部在这里）：
+七条路由（Host 半边全部在这里）：
 
 | 路由 | 注册方式 | 方法 | 请求 | 成功响应 |
 | --- | --- | --- | --- | --- |
 | `/git-tree/apps` | exact | GET | — | 200 `{ apps, source, error }` |
-| `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version }` |
+| `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version, sessions }` |
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
+| `/git-tree/sessions` | exact | GET | —（最多 200 个会话，结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, sessions[] }` |
+| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session }` |
+| `/git-tree/history` | exact | GET | `?sessionId=<id>&before=<seq>&limit=<n>`（`before` 省略 = 最新一页；`limit` 默认 500、最大 2000） | 200 `{ ok, sessionId, nodes[], nextBefore, hasMore, totalRecords, truncated }` |
 
 字段细节：
 
 - `/git-tree/apps` 的 `apps[]` **只有展示字段**：`id` / `label` / `color` / `glyph` / `hasIcon` / `kind` / `note` / `projects[]`（每项只有 `id` / `label` / `hasPath`，`hasPath` 恒为 `true`）/ `projectCount`。**不含** `target` / `args` / `cwd` / `icon` 文件名 / 项目 `path`。
 - `source` 是 `user` / `example` / `none`；`error` 是最近一次解析错误（正常为 `null`）。
 - `/git-tree/health` 的 `version` 读自 `package.json`，读不到时为 `null`；`count` 是本次快照的条目数。
+- `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
+- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls`；`root` 是扫描根，`truncated` 表示总数超过 200、只回了前 200 个，`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）。
+- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。
+- `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
+- `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
 - `/git-tree/launch` 成功时 `launched` 形状：`{ app, path }` 或 `{ app, project, path }`（带项目时）。请求里的 `cwd` 必须是绝对且存在的目录，否则被忽略（不报错）。
-- 四条路由都先过 DSH 的 `connection.requestRejection` 信任栅栏：未认证/跨源请求在业务逻辑之前就被拒。
+- 七条路由都先过 DSH 的 `connection.requestRejection` 信任栅栏：未认证/跨源请求在业务逻辑之前就被拒。
 
 错误码（`/launch` 失败体统一为 `{ ok: false, code, message }`；图标路由的 404 只有 `{ code: "not-found" }`）：
 
@@ -230,12 +238,13 @@
 | 400 | `bad-target` | `url` 不是 `http(s)`；`dir` / `file` 的 `target` 不是绝对路径；`dir` 既没有存在的 `target` 也没有 `cwd` |
 | 400 | `bad-config` | `target` 里出现无法解码的字符（配置文件编码损坏；`url` / `shell` 不查） |
 | 400 | `bad-json` | 请求体不是合法 JSON |
-| 400 | `bad-request` | 读请求体时出错 |
+| 400 | `bad-request` | `/launch` 读请求体时出错；`/stats`、`/history` 的 `sessionId` 缺失、不在白名单 `[A-Za-z0-9._-]+`、或解析后越界（穿越） |
 | 404 | `unknown-app` | `/launch` 的 `id` 不在配置里 |
-| 404 | `not-found` | 图标：`id` 无条目 / 条目没配 `icon` / 解析后不在 `icons/` 内 / 文件不存在 |
-| 405 | —（无 JSON 体，响应带 `allow` 头） | 方法不对：`/apps`、`/health`、`/icon` 只收 GET，`/launch` 只收 POST |
+| 404 | `not-found` | 图标：`id` 无条目 / 条目没配 `icon` / 解析后不在 `icons/` 内 / 文件不存在；`/stats`、`/history`：会话不在扫描结果里，或会话文件读不到 |
+| 405 | —（无 JSON 体，响应带 `allow` 头） | 方法不对：`/apps`、`/health`、`/icon`、`/sessions`、`/stats`、`/history` 只收 GET，`/launch` 只收 POST |
 | 413 | `payload-too-large` | 请求体超过 16 KiB（16384 字节） |
 | 415 | `unsupported-media-type` | `content-type` 不是 `application/json`（忽略 `; charset=` 参数） |
+| 500 | `unreadable` | `/history` 读盘或解压会话文件失败（文件损坏、权限不足）；不回半成品，`nodes` 为空 |
 
 > 顺序上 `/launch` 先查方法、再查 `content-type`、再读体并限长、再解析 JSON，最后才查 `id`：所以请求头写错时先看到 415，而不是 404。
 

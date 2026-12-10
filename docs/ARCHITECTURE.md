@@ -13,7 +13,7 @@
 | 不能做什么 | **不能启动本机程序**、不碰文件系统 | 不能读浏览器的会话 store |
 | 关键入口 | `loadModule()` → `window.__ModuleLoader__.load({ id, factory })` → `inject` + `apply(ctx)` | `export const inject = ['webServer','connection']` + `export function apply(ctx)` |
 
-**为什么这样切**：浏览器沙箱里没有也不该有「拉起一个 exe」的能力；反过来，Host 进程看不到页面上那份会话 store（`state.legacy.nodes` 之类）。于是画图留在浏览器、执行留在 Host，中间只留四条窄路由。这条边界同时是安全边界：浏览器能送的只有条目 id，路径与命令行永远不出 Host（见 `docs/SECURITY.md`）。
+**为什么这样切**：浏览器沙箱里没有也不该有「拉起一个 exe」的能力；反过来，Host 进程看不到页面上那份会话 store（`state.legacy.nodes` 之类）。于是画图留在浏览器、执行留在 Host，中间只留一组窄路由。这条边界同时是安全边界：浏览器能送的只有条目 id，路径与命令行永远不出 Host（见 `docs/SECURITY.md`）。
 
 ## 2. 加载链路 / Load path
 
@@ -72,6 +72,8 @@ profile/package.json
                           ▼
    交互：聚焦泳道 / 搜索过滤 / 导出 Markdown·SVG / 点击行滚到对话位置
 ```
+
+> `state.legacy.nodes` 只是**当前窗口**：会话被压缩后旧记录会被 DSH 从会话存储里修剪掉，面板因此少画很多行。这个缺口的成因、实测数字与 `/git-tree/history` 这条桥见第 11 节「两个半边的数据能力差」。
 
 几个容易踩的点，代码里已经处理：
 
@@ -165,7 +167,7 @@ XREF_NAMES → xref           HANDOFF_NAMES → handoff
 | `window.__DSH_GITTREE_DEBUG__` | 纯函数测试出口 |
 | `index.js` `resolveAppsFile` / `readAppsFrom` / `readApps` / `appsSnapshot` / `publicApp` | 工具条配置读取、缓存与对外投影 |
 | `index.js` `readProjects` / `runApp` / `openUrl` / `openPath` / `launchDetached` | 启动规则与参数校验 |
-| `index.js` `apply` | 四条路由 + 信任栅栏 + 请求体上限 |
+| `index.js` `apply` | 各条 `/git-tree/*` 路由 + 信任栅栏 + 请求体上限 |
 
 Host 侧的字段与安全细节见 [`SECURITY.md`](SECURITY.md)；配置字段逐项说明见 [`APPS.md`](APPS.md)。
 
@@ -178,10 +180,47 @@ Host 侧的字段与安全细节见 [`SECURITY.md`](SECURITY.md)；配置字段�
 | 浏览器 `client.js` | 被 DSH 原样拼进页面（经典脚本，无构建） | **刷新页面即新代码**；纯函数另有 `test/logic.mjs` 在 `node:vm` 里直接跑，不依赖 DSH |
 | Host `index.js` | 主进程启动时 `import`（Cordis 插件） | 改完只能**重启 DSH** 才加载；单测用假 `ctx` 抓 handler 直接喂请求，真实安装态则要探测运行中的实例 |
 
-- **为什么 Host 只能靠单测 + 实例探测**：重启代价高（要等 DSH 主进程重跑），所以把「代码对不对」压在 `test/apps-host.mjs`——假 `ctx` 覆盖四条路由、`apps.json` 回退分支与安全边界，不需要 DSH。而「装进真 DSH 之后真的能用」只有对运行实例打真实 HTTP 才能证明。
+- **为什么 Host 只能靠单测 + 实例探测**：重启代价高（要等 DSH 主进程重跑），所以把「代码对不对」压在 `test/apps-host.mjs`——假 `ctx` 覆盖各条路由、`apps.json` 回退分支与安全边界，不需要 DSH。而「装进真 DSH 之后真的能用」只有对运行实例打真实 HTTP 才能证明。
 - **实例探测的判据**（`scripts/verify-live.mjs`，即 `npm run verify:live`）分三组：
   1. **health**：`GET /git-tree/health` → 200，且 `{ ok: true, source: user|example|none, count: 非负整数, version: 非空字符串, error: null|string }`；
   2. **apps**：`GET /git-tree/apps` → 200，条数与 health 的 `count` 一致，且响应里没有 `target` / `args` / `cwd`、没有盘符路径与用户目录——这是第 8 节第 7 条不变量的运行期版本；
   3. **405**：对 `health` / `apps` 发 POST → 405 且 `allow` 含 GET（只读路由的方法栅栏）。
 - **认证不要自己造**：DSH 的 Web 载体要签名 cookie，裸打是 401。脚本不实现签名（那是 DSH 内部实现，随版本变化），401 时用 `--cookie` 或 `GITTREE_COOKIE` 传一条浏览器 DevTools 里复制的 `dsh-auth-*`；拿不到就 exit 2（「测不了」），与检查失败的 exit 1 分开。
 - **为什么浏览器半边不进这套探测**：它刷新即新代码，肉眼点一遍四个视图按钮 / 搜索 / 导出 / 语言切换就够；纯函数层由 `test/logic.mjs` 锁住。
+
+## 11. 两个半边的数据能力差 / The capability gap between the two halves
+
+这一节回答一个最常被问的问题：**「为什么面板里只有 276 行，而磁盘上有 3 万条？」**
+
+### 浏览器能读什么
+
+`client.js` 只读 DSH 已经放进页面 store 的东西：`state.legacy.nodes`（当前窗口）、`runningCalls`、`subagentCatalog` 投影、子会话 Chat 快照。**它拿不到磁盘**，而 DSH 在上下文压缩后会把旧记录从会话存储里修剪掉。所以 `buildRelayTree` 返回的 `history = { firstSeq, lastSeq, missing }` 与 `missingKind(history)` 描述的始终是**当前窗口缺了多少**，不是磁盘上还有多少。
+
+实测（真实会话，107 次上下文压缩）：
+
+| 判据 | 数值 |
+| --- | --- |
+| 面板能画出的行 | 276 |
+| `firstSeq` | 9 |
+| `missing` | 717 |
+| 磁盘上的原始记录 | 30688 |
+| 会话文件 | 29 MB（压缩）/ 96.9 MB（解压） |
+| 解压耗时 | 0.39 秒 |
+
+结论：**数据一直都在，差的只是「浏览器拿不到磁盘」这一层。** 这不是性能问题——解压（0.39 秒）比渲染几千行 DOM 快得多。
+
+### Host 能读什么
+
+`index.js` 跑在 DSH 主进程，能读会话根下的 `session*.jsonl` / `session*.jsonl.zstd`，用 Node 内置的 zstd（`node:zlib`，Node ≥ 22.15）解压。上面那个会话，Host 一次能读到全部 30688 条记录。
+
+### 桥：`GET /git-tree/history`
+
+`index.js` 新增 `/git-tree/history?sessionId=<id>&before=<seq>&limit=<n>`：从磁盘解压、按页返回**与 `legacy.nodes` 同构的节点**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`）。浏览器侧不用改折叠算法，把节点拼进节点数组再喂 `buildRelayTree` 即可。
+
+面板侧只在 `missingKind` 为 `pruned` / `both`（说明条已经说「补不回来」）时多挂一个「从磁盘加载完整历史」按钮：**一次点击只翻一页（500 条）、不自动连续翻**，按钮旁显示「已加载 N 条」，没有更多就进终态「磁盘历史已全部加载」，说明条文案同时从「缺的 N 条补不回来」变成「已从磁盘补回 N 条」。
+
+### 性能护栏
+
+- **Host**：解压边读边筛，不把整个解压结果攒在内存里；6 秒 deadline，超预算就返回**已经收集到的部分**并如实标 `truncated` / `hasMore`，不假装读完了。
+- **浏览器**：`historyBudget(loadedCount)` 决定行数上限 —— ≤2000 条用 1200 行，≤5000 条用 2400 行，再多也是 3000 行封顶（**不再涨**，防 DOM 爆掉）。
+- **原则**：一次点击只加载一页，翻几次由用户决定 —— 和 v1.1.1 的「加载更早的事件」同一条原则：**插件绝不自动加压**。

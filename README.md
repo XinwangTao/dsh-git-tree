@@ -1,7 +1,7 @@
 # GitTree · DSH 右侧栏的多泳道事件树
 
 [![CI](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml/badge.svg)](https://github.com/XinwangTao/dsh-git-tree/actions/workflows/ci.yml)
-![version](https://img.shields.io/badge/version-1.2.0-3B82F6)
+![version](https://img.shields.io/badge/version-1.3.0-3B82F6)
 ![license](https://img.shields.io/badge/license-MIT-10B981)
 ![node](https://img.shields.io/badge/node-%E2%89%A520-339933)
 ![platform](https://img.shields.io/badge/platform-DSH%20desktop-8B5CF6)

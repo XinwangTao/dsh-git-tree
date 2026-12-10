@@ -2,6 +2,34 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.3.0] - 2026-12-10
+
+1.2.0 让长会话「找得到、导得出」，1.3.0 让被压缩修剪掉的历史「拿得回来」：Host 新增一条按页读磁盘的分页路由，面板多一条「从磁盘加载完整历史」的通道。
+
+### Added
+
+- **`GET /git-tree/history?sessionId=<id>&before=<seq>&limit=<n>`**（Host）：从磁盘解压会话文件，按页返回**面板能直接消费的节点** —— 与浏览器侧 `legacy.nodes` 同构（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`，折叠算法一行都不用改。`before` 省略 = 最新一页；`limit` 默认 500、最大 2000。响应 `{ ok, sessionId, nodes, nextBefore, hasMore, totalRecords, truncated }`：`nextBefore` 是下一页游标，`hasMore` 说明还有没有更早的页，`totalRecords` 是本次解压映射出的事件节点总数。错误码：400 `bad-request`（缺参 / `sessionId` 不匹配白名单 / 穿越）、404 `not-found`、405、500 `unreadable`。
+- **面板「从磁盘加载完整历史」**：说明条在 `missingKind` 为 `pruned` / `both`（旧文案只会说「补不回来」）时，除「加载更早的事件」外再多一个「从磁盘加载完整历史」按钮。一次点击只翻一页（500 条）、不自动连续翻；按钮旁显示「已加载 N 条」，没有更多时进终态「磁盘历史已全部加载」；加载后说明条文案从「缺的 N 条补不回来」改成「已从磁盘补回 N 条」。
+
+### Changed
+
+- **`historyBudget(loadedCount)` 接管行数上限**：≤2000 条用 1200 行、≤5000 条用 2400 行，再多也是 3000 行封顶（**不再涨**），防 DOM 爆掉。和 v1.1.1 的「加载更早的事件」保持同一原则 —— **插件绝不自动加压**，翻几页由用户决定。
+- **Host 解压护栏**：边读边筛，不把整个解压结果攒在内存里；6 秒 deadline，超预算就返回已收集的部分并如实标 `truncated` / `hasMore`。
+- **文档**：`docs/ARCHITECTURE.md` 新增第 11 节「两个半边的数据能力差」；`docs/APPS.md` 路由表补 `/git-tree/sessions` / `/git-tree/stats` / `/git-tree/history` 三条、错误码补 `unreadable`；`docs/TROUBLESHOOTING.md` 加第 9 条。
+
+### Verified
+
+- 同一类真实会话的实测对比：浏览器半边只读得到当前窗口 —— 那块 107 次上下文压缩的会话，面板只画得出 **276 行**（`firstSeq=9`、`missing=717`）；磁盘上的会话文件是 **29 MB 压缩 / 96.9 MB 解压 / 30688 条记录**，解压只要 **0.39 秒**。差距是「浏览器拿不到磁盘」，不是性能问题。
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`（exit 0）；四份文档里引用的本地图片与相对链接逐条 `existsSync` 全部可达（0 缺失）。
+
+### 已知限制
+
+- **新路由要重启 DSH 才生效**（Host 半边）：未重启的实例还加载着旧 Host 代码，没有 `/git-tree/history` 这条路由，`/git-tree/health` 的 `version` 也还停在上一版。
+- 磁盘历史按页加载，行数上限由 `historyBudget` 封顶（最多 3000 行）：一次点完 30688 条也只会渲染上限那么多行，要看更早的就得继续翻页或导出留档。
+- 本机 Node < 22.15 时 `.zstd` 会话拿不到完整历史，路由如实回 `degraded: true` 而不是 500 —— 面板不会假装补上了。
+
+---
+
 ## [1.2.0] - 2026-12-10
 
 v1.1.1 让长会话「说得清」，v1.2.0 让它「找得到、导得出」。
