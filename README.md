@@ -314,6 +314,7 @@ dsh-git-tree/
 
 1. **语法 + 单测**：`npm test` = `node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs`。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把四条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
 2. **发布前 PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
+   **CHANGELOG 完整性**（`npm run changelog`，也已接进 `npm test`）：核对每个 release 区间的提交在 CHANGELOG 里有没有交代。判据分两层——**FAIL 层只放机器能确定判断的事**（每个 tag 有 `## [x.y.z]` 条目 / 条目有必需小节且非空壳 / 顶部版本 == `package.json` == 最新 tag / 版本降序），**WARN 层**才做逐提交关键词匹配。第一版把逐提交匹配写成硬判据，在本仓库产生 17 条假红（提交信息是中文、CHANGELOG 是散文，抽不出英文标识符）——假红会教人忽略闸门，所以降到 WARN，并明说「不等于漏记，也不等于已记载」。`--strict` 才把 WARN 当失败。
 3. **对运行中的 DSH 验真实路由**：`npm run verify:live`（= `node scripts/verify-live.mjs`），用 `--url http://127.0.0.1:<端口>` 指向正在运行的实例，验三组判据——`/git-tree/health` 返回 200 且 `{ok, source, count, error, version}` 形状对；`/git-tree/apps` 返回 200、条数与 health 的 `count` 一致、响应里没有 `target` / `args` / `cwd` 与盘符路径、用户目录；对 `health` / `apps` 发 POST 要 405 且 `allow` 含 GET。DSH 的 Web 载体要签名 cookie，裸打是 401，脚本会按提示让你从 DevTools 复制一条 `dsh-auth-*`，用 `--cookie` 或环境变量 `GITTREE_COOKIE` 传进去（脚本不自造签名）；拿不到 cookie 时 exit 2 = 「测不了」，与「检查失败」的 exit 1 分开。`node scripts/verify-live.mjs --help` 有完整用法。
 4. **用真实会话文件验 `/git-tree/history`**：`npm run verify:history`（= `node scripts/verify-history-real.mjs`）。
 

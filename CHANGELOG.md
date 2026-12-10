@@ -19,6 +19,8 @@
 ### Verified
 
 - 本机实测 **312 个会话**；最烧的那个 `records=30688`、`compactions=107`，与 1.3.0 一节里那份 30688 条记录 / 107 次压缩的真实会话数字一致。
+- **新增第四层验证 `npm run verify:history`**（= `scripts/verify-history-real.mjs`）：拿本机最大的真实会话文件端到端跑 `/git-tree/history`，判据全落在数据上、不看代码。本机实测（29 MB / 30688 条记录）：`totalRecords=9898`、`tool-result=203`、`callId 203/203`、`argsRaw 203/203`、`isError` 为布尔、连翻 6 页 3000 条零重叠。它存在的理由见 1.3.0 的 Verified 一节（合成夹具全绿、真机全坏那次）。
+- **新增 `scripts/check-changelog-completeness.mjs`**：核对每个 release 区间的提交在 CHANGELOG 里有没有交代。设计上分两层 —— FAIL 层只放机器能确定判断的事（每个 tag 有条目 / 条目有必需小节且非空壳 / 顶部版本==package.json==最新 tag / 版本降序），WARN 层才做逐提交关键词匹配。**第一版把逐提交匹配写成硬判据，在本仓库产生 17 条假红**（中文提交 + 散文 CHANGELOG 抽不出英文标识符），而假红会教人忽略闸门，所以降到 WARN 并明说「不等于漏记，也不等于已记载」。
 - 文档自检：`node scripts/pii-scan.mjs` → `PII clean`（全仓 31 个文件，exit 0）；四份文档里引用的本地图片逐条 `existsSync` 全部可达（0 缺失）。
 
 ### 已知限制
@@ -47,6 +49,8 @@
 ### Verified
 
 - 同一类真实会话的实测对比：浏览器半边只读得到当前窗口 —— 那块 107 次上下文压缩的会话，面板只画得出 **276 行**（`firstSeq=9`、`missing=717`）；磁盘上的会话文件是 **29 MB 压缩 / 96.9 MB 解压 / 30688 条记录**，解压只要 **0.39 秒**。差距是「浏览器拿不到磁盘」，不是性能问题。
+- **新增第四层验证 `npm run verify:history`（= `scripts/verify-history-real.mjs`）**，用**真实会话文件**端到端跑 `/git-tree/history`。起因是本版首发时踩的坑：合成夹具用简化形状（`data.callId` / `argsRaw` / `data.isError`），与真实落盘不一致，于是 `npm test` 全绿而**真机上 4602 条 tool/result 一条都没进来**。修复后本机实测（29 MB / 30688 条记录）：`totalRecords 5318→9898`、`tool-result 0→3684`、`withArgsRaw 0→888`、`isError 0→15`，连翻 6 页零重叠。判据全部落在数据上、不看代码，所以它守的是行为而非实现。
+  - **为什么故意不进 `npm test`**：它要读真实的 `~/.dsh/sessions/*/session.v4.jsonl.zstd`，CI 上没有这种文件，放进去只能 skip 或伪造 —— 而伪造恰恰是这条检查存在的理由。`npm test` 对脚本只做 `node --check`（语法），所以 **`npm test` 的绿灯不覆盖这条检查，得单独跑**。
 - 文档自检：`node scripts/pii-scan.mjs` → `PII clean`（exit 0）；四份文档里引用的本地图片与相对链接逐条 `existsSync` 全部可达（0 缺失）。
 
 ### 已知限制
