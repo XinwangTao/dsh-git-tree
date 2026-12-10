@@ -524,6 +524,32 @@ function fakeRuntimeSmoke() {
   }));
   const sessionsCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (l) 「只显示最近 6 个子代理」：8 个被派发的子代理（+ 主会话 = 9 条泳道）
+   *     → 只画主会话 + 最近 6 条子代理泳道，并出现 data-gt="recent-note" 说明条。
+   *     开关状态走 localStorage（假 React 的 setState 是空实现，点按钮改不了初始 state）。 */
+  store.set('dsh-git-tree:view.v1', 'tree');
+  store.set('dsh-git-tree:prefs', JSON.stringify({ lang: 'zh', recentOnly: true }));
+  const manySubNodes = [];
+  for (let i = 1; i <= 8; i += 1) {
+    manySubNodes.push({
+      kind: 'tool-result', seq: i, time: 1000 + i * 100, callId: 'rs' + i, name: 'subagent',
+      args: { prompt: '任务' + i }, call: { name: 'subagent', argsRaw: '{"prompt":"任务' + i + '"}' },
+      callTime: 900 + i * 100, isError: false, content: '', subCalls: [],
+    });
+  }
+  effects.length = 0; // 只跑这一次渲染攒下的副作用（lastDiag）
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-recent',
+    useChat: (selector) => selector({ legacy: { nodes: manySubNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const recentCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const recentDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -531,7 +557,7 @@ function fakeRuntimeSmoke() {
     errorCapture: errorCapture,
     opened, warned, captured: captured, heavyCapture: heavyCapture, compactCapture: compactCapture,
     trimmedCapture: trimmedCapture, plainCapture: plainCapture, bothCapture: bothCapture, trimmedDiag: trimmedDiag,
-    sessionsCapture: sessionsCapture,
+    sessionsCapture: sessionsCapture, recentCapture: recentCapture, recentDiag: recentDiag,
   };
 }
 
@@ -614,7 +640,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 87;
+const EXTRA_TOTAL = 101;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -641,7 +667,7 @@ function collectKeys(obj, prefix, out) {
   return acc;
 }
 
-const DEFAULT_PREFS = { lang: null, dense: false, follow: true, focusLane: null };
+const DEFAULT_PREFS = { lang: null, dense: false, follow: true, focusLane: null, recentOnly: false };
 
 /* 1. STRINGS zh/en 键集完全相等 */
 testExtra('STRINGS 中英键集完全相等', () => {
@@ -733,7 +759,12 @@ testExtra('readPrefs 容错', () => {
   const arr = { getItem: () => '[1,2]' };
   assert.deepEqual(X.readPrefs(arr), DEFAULT_PREFS);
   const normal = { getItem: () => JSON.stringify({ lang: 'en', dense: true, follow: false, focusLane: 2 }) };
-  assert.deepEqual(X.readPrefs(normal), { lang: 'en', dense: true, follow: false, focusLane: 2 });
+  // recentOnly 默认关闭：老存档里没有这个键，读出来必须是 false（不改现有行为）
+  assert.deepEqual(X.readPrefs(normal), { lang: 'en', dense: true, follow: false, focusLane: 2, recentOnly: false });
+  const recentOn = { getItem: () => JSON.stringify({ recentOnly: true }) };
+  assert.equal(X.readPrefs(recentOn).recentOnly, true, 'recentOnly 应能从存档读回');
+  const recentBad = { getItem: () => JSON.stringify({ recentOnly: 'yes' }) };
+  assert.equal(X.readPrefs(recentBad).recentOnly, false, '非 true 的 recentOnly 应归一化成 false');
   const throwing = { getItem() { throw new Error('denied'); } };
   assert.doesNotThrow(() => X.readPrefs(throwing));
   assert.deepEqual(X.readPrefs(throwing), DEFAULT_PREFS);
@@ -746,7 +777,7 @@ testExtra('writePrefs 往返', () => {
     getItem: (k) => (map.has(k) ? map.get(k) : null),
     setItem: (k, v) => { map.set(k, String(v)); },
   };
-  const prefs = { lang: 'en', dense: true, follow: false, focusLane: 3 };
+  const prefs = { lang: 'en', dense: true, follow: false, focusLane: 3, recentOnly: true };
   X.writePrefs(storage, prefs);
   assert.deepEqual(X.readPrefs(storage), prefs);
   assert.doesNotThrow(() => X.writePrefs(null, prefs));
@@ -1719,6 +1750,210 @@ testExtra('渲染 smoke 会话视图没有事件树行', () => {
   assert.equal(treeRows.length, 0, '会话视图不该渲染 .gt-row，实际 ' + treeRows.length);
   const canvas = cap.nodes.find((n) => n.props && n.props.role === 'tree');
   assert.equal(canvas, undefined, '会话视图不该渲染事件树画布');
+});
+
+/* ===== 88–101：「只显示最近 N 个子代理」视图（显示层后置过滤） ===== */
+const RECENT = X.RECENT_LANE_LIMIT;
+assert.equal(RECENT, 6, 'RECENT_LANE_LIMIT 应为 6');
+
+/** 造一条泳道（字段形状与 buildRelayTree 产出一致）。 */
+function recentLane(index, opts) {
+  const o = opts || {};
+  return {
+    index: index,
+    id: o.id || 'lane-' + index,
+    label: o.label || ('子代理 #' + index),
+    color: '#8B5CF6',
+    parentLane: 0,
+    active: o.active === true,
+    startRowId: null,
+    endRowId: null,
+    forkRowId: null,
+    lastRowId: null,
+    startMs: o.startMs === undefined ? null : o.startMs,
+    endMs: o.endMs === undefined ? null : o.endMs,
+  };
+}
+
+/** 主会话 + subCount 条子代理泳道；每条子泳道 2 行，主泳道穿插 1 行。 */
+function recentFixture(subCount, activeIndex) {
+  const lanes = [recentLane(0, { id: 'main', label: '主会话', startMs: 0, endMs: 9e9 })];
+  for (let i = 1; i <= subCount; i += 1) {
+    lanes.push(recentLane(i, { startMs: 900 + i * 100, endMs: 1000 + i * 100, active: i === activeIndex }));
+  }
+  const rows = [];
+  const push = (lane, title) => {
+    rows.push({
+      id: 'r' + rows.length, index: rows.length, lane: lane, title: title, sortTime: rows.length * 10,
+      glyph: 'tool', detail: '', name: '', isError: false, running: false,
+      callId: '', appColor: '', appGlyph: '',
+    });
+  };
+  push(0, 'main-1');
+  for (let i = 1; i <= subCount; i += 1) {
+    push(i, 'sub' + i + '-a');
+    push(0, 'main-' + (i + 1));
+    push(i, 'sub' + i + '-b');
+  }
+  return { rows: rows, lanes: lanes };
+}
+
+/* 88. 主会话泳道永远保留（且仍是第 0 条） */
+testExtra('recentLanesFilter 保留主会话泳道', () => {
+  const f = recentFixture(12);
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  assert.equal(r.lanes[0].id, 'main', '第一条必须仍是主会话');
+  assert.equal(r.lanes[0].index, 0, '主会话 index 应为 0');
+  assert.equal(r.lanes[0].label, '主会话', '主会话 label 应原样保留');
+});
+
+/* 89. 12 条子泳道 + limit 6 → 主 + 6 */
+testExtra('recentLanesFilter 12 子泳道只留 6', () => {
+  const f = recentFixture(12);
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  assert.equal(r.lanes.length, 7, '应是主 + 6 条子泳道，实际 ' + r.lanes.length);
+  assert.equal(r.hiddenLanes, 6, 'hiddenLanes 应为 6，实际 ' + r.hiddenLanes);
+});
+
+/* 90. active 优先：最老但还在跑的泳道必须入选 */
+testExtra('recentLanesFilter active 优先入选', () => {
+  const f = recentFixture(7, 1); // 1 号 endMs 最小（1100）但 active
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  assert.ok(r.lanes.some((lane) => lane.id === 'lane-1'), 'active 的老泳道必须入选');
+  assert.ok(!r.lanes.some((lane) => lane.id === 'lane-2'), '被挤掉的应是 endMs 最小的 inactive 泳道');
+  assert.equal(r.hiddenLanes, 1);
+});
+
+/* 91. 其余按 endMs 降序入选 */
+testExtra('recentLanesFilter 其余按 endMs 降序入选', () => {
+  const f = recentFixture(7);
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  assert.deepEqual(r.lanes.map((lane) => lane.id),
+    ['main', 'lane-2', 'lane-3', 'lane-4', 'lane-5', 'lane-6', 'lane-7'],
+    '应保留最近结束的 6 条，实际 ' + r.lanes.map((lane) => lane.id).join(','));
+});
+
+/* 92. 重编号：泳道与行的 index 都连续 */
+testExtra('recentLanesFilter 重编号后 index 连续', () => {
+  const f = recentFixture(12);
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  r.lanes.forEach((lane, i) => assert.equal(lane.index, i, '第 ' + i + ' 条泳道 index 应为 ' + i));
+  r.rows.forEach((row, i) => assert.equal(row.index, i, '第 ' + i + ' 行 index 应为 ' + i));
+});
+
+/* 93. 行的 lane 被重映射 */
+testExtra('recentLanesFilter 行的 lane 被重映射', () => {
+  const f = recentFixture(12);
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  const byTitle = new Map(r.rows.map((row) => [row.title, row]));
+  assert.equal(byTitle.get('sub12-a').lane, 6, '原 lane 12 应映射成 6');
+  assert.equal(byTitle.get('sub7-b').lane, 1, '原 lane 7 应映射成 1');
+  assert.equal(byTitle.get('main-1').lane, 0, '主会话行仍是 0');
+});
+
+/* 94. 被隐藏泳道的行全部不出现 */
+testExtra('recentLanesFilter 被隐藏泳道的行全部不出现', () => {
+  const f = recentFixture(12);
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  const titles = r.rows.map((row) => row.title);
+  for (let i = 1; i <= 6; i += 1) {
+    assert.equal(titles.indexOf('sub' + i + '-a'), -1, '被隐藏泳道 sub' + i + '-a 不该出现');
+    assert.equal(titles.indexOf('sub' + i + '-b'), -1, '被隐藏泳道 sub' + i + '-b 不该出现');
+  }
+  assert.equal(titles.filter((t) => t.indexOf('main-') === 0).length, 13, '主泳道 13 行应全部保留');
+});
+
+/* 95. hiddenRows 数字正确 */
+testExtra('recentLanesFilter hiddenRows 数字正确', () => {
+  const f = recentFixture(12);
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  assert.equal(r.hiddenRows, 12, '6 条被隐藏泳道 × 2 行 = 12，实际 ' + r.hiddenRows);
+  assert.equal(r.rows.length + r.hiddenRows, f.rows.length, '保留 + 隐藏应等于原行数');
+});
+
+/* 96. 不修改入参 */
+testExtra('recentLanesFilter 不修改入参', () => {
+  const f = recentFixture(12);
+  const rowsSnap = JSON.stringify(f.rows);
+  const lanesSnap = JSON.stringify(f.lanes);
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  assert.equal(JSON.stringify(f.rows), rowsSnap, 'rows 入参被改了');
+  assert.equal(JSON.stringify(f.lanes), lanesSnap, 'lanes 入参被改了');
+  assert.notEqual(r.rows, f.rows, '应返回新的 rows 数组');
+  assert.notEqual(r.lanes, f.lanes, '应返回新的 lanes 数组');
+  assert.notEqual(r.rows[0], f.rows[0], '行应是新对象');
+  assert.notEqual(r.lanes[1], f.lanes[1], '泳道应是新对象');
+});
+
+/* 97. 装得下就原样返回 */
+testExtra('recentLanesFilter 装得下就不裁', () => {
+  const f = recentFixture(6); // 主 + 6 = limit + 1
+  const r = X.recentLanesFilter(f.rows, f.lanes, 6);
+  assert.equal(r.hiddenLanes, 0, 'hiddenLanes 应为 0');
+  assert.equal(r.hiddenRows, 0, 'hiddenRows 应为 0');
+  assert.equal(r.lanes.length, f.lanes.length);
+  assert.equal(r.rows.length, f.rows.length);
+  assert.deepEqual(r.lanes.map((lane) => lane.index), f.lanes.map((lane) => lane.index));
+  assert.notEqual(r.lanes, f.lanes, '仍应返回新数组');
+  const onlyMain = X.recentLanesFilter([], [f.lanes[0]], 6);
+  assert.equal(onlyMain.hiddenLanes, 0);
+  assert.equal(onlyMain.lanes.length, 1);
+});
+
+/* 98. limit 非法按 6 处理 */
+testExtra('recentLanesFilter limit 非法按 6 处理', () => {
+  const f = recentFixture(12);
+  [0, -1, NaN, '6', null, undefined, Infinity].forEach((bad) => {
+    assert.doesNotThrow(() => X.recentLanesFilter(f.rows, f.lanes, bad));
+    const r = X.recentLanesFilter(f.rows, f.lanes, bad);
+    assert.equal(r.lanes.length, 7, 'limit=' + String(bad) + ' 应按 6 处理，实际 ' + r.lanes.length);
+    assert.equal(r.hiddenLanes, 6, 'limit=' + String(bad) + ' 应隐藏 6 条');
+  });
+});
+
+/* 99. 空 / 坏输入安全返回 */
+testExtra('recentLanesFilter 空输入安全返回', () => {
+  assert.deepEqual(X.recentLanesFilter([], [], 6), { rows: [], lanes: [], hiddenLanes: 0, hiddenRows: 0 });
+  assert.deepEqual(X.recentLanesFilter(null, null, 6), { rows: [], lanes: [], hiddenLanes: 0, hiddenRows: 0 });
+  assert.doesNotThrow(() => X.recentLanesFilter(undefined, undefined, 6));
+});
+
+/* 100. recentSummary：有隐藏才有文案 */
+testExtra('recentSummary 有隐藏才有文案', () => {
+  assert.equal(X.recentSummary([], 0, 'zh'), '', '没有隐藏时应返回空串');
+  assert.equal(X.recentSummary([], 0, 'en'), '');
+  const zh = X.recentSummary([], 3, 'zh');
+  assert.ok(zh.indexOf('6') >= 0, '文案应含 limit 6，实际 ' + zh);
+  assert.ok(zh.indexOf('3') >= 0, '文案应含隐藏数 3，实际 ' + zh);
+  const en = X.recentSummary([], 2, 'en');
+  assert.ok(en.indexOf('6') >= 0 && en.indexOf('2') >= 0, '英文文案缺数字，实际 ' + en);
+});
+
+/* 101. 渲染 smoke：打开开关后说明条出现、泳道卡片 = 过滤后数量、lastDiag 同步 */
+testExtra('渲染 smoke 最近 N 个子代理视图', () => {
+  const cap = smokeResult && smokeResult.recentCapture;
+  assert.ok(cap, 'smoke 未渲染最近 N 个子代理视图');
+  const note = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'recent-note');
+  assert.ok(note, '缺少 data-gt="recent-note" 说明条');
+  assert.equal(note.props.role, 'status', '说明条应有 role="status"');
+  const cards = cap.nodes.filter((n) => n.props && n.props['data-lane'] !== undefined);
+  assert.equal(cards.length, 7, '泳道卡片应是主会话 + 6 条子代理，实际 ' + cards.length);
+  const toggle = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'recent-only');
+  assert.ok(toggle, '顶栏缺少 data-gt="recent-only" 开关');
+  assert.equal(toggle.props['aria-pressed'], 'true', '打开时 aria-pressed 应为 true');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('最近 6 个') >= 0, '开关文案缺失');
+  assert.ok(text.indexOf('还有 2 个未显示') >= 0, '说明条没写清隐藏了 2 个');
+  const diag = smokeResult.recentDiag;
+  assert.ok(diag, 'lastDiag 未写入');
+  assert.equal(diag.recentOnly, true, 'lastDiag.recentOnly 应为 true');
+  assert.equal(diag.lanesShown, 7, 'lastDiag.lanesShown 应为 7');
+  assert.equal(diag.lanesHidden, 2, 'lastDiag.lanesHidden 应为 2');
+  // 默认关闭：普通会话（没开 recentOnly）不该出现说明条，也不能有裁掉的泳道
+  const plainNotes = smokeResult.plainCapture.nodes.filter((n) => n.props && n.props['data-gt'] === 'recent-note');
+  assert.equal(plainNotes.length, 0, '默认关闭时不应出现 data-gt="recent-note"');
+  assert.equal(smokeResult.plainCapture.nodes.filter((n) => n.props && n.props['data-lane'] !== undefined).length, 1,
+    '默认关闭时应画出全部泳道（普通会话只有主会话 1 条）');
 });
 
 if (extraFailures.length) {

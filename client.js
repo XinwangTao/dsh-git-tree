@@ -18,6 +18,8 @@
   const LANE_X0 = 14; // lane 0 的 x
   const MAX_ROWS = 1200; // 行数上限（超出只留尾部，且不会把一次派发切开）
   const MAX_BEAMS = 128; // 流动光线上限，超出只画静态底轨
+  /* 「只显示最近 N 个子代理」视图的上限：主会话泳道不算在内（默认关闭，见 DEFAULT_PREFS.recentOnly）。 */
+  const RECENT_LANE_LIMIT = 6;
   /* ===== 重会话降档（自适应预算）=====
    * 动机：本机真实会话有 3990 条 tool/result、23.4MB 历史。面板每收到一次 store 更新就整树
    * 重建、每个子代理还在每 8s 回看，自己就成了压力源。这里按「节点数」这个最便宜的信号降档：
@@ -46,6 +48,7 @@
       btnDense: '总览',
       btnDemo: '演示',
       btnFollow: '跟随',
+      btnRecent: '最近 6 个',
       // 导出（Markdown 摘要 / 独立 SVG 蓝图）：按钮、菜单、文件内容全部走这张表
       btnExport: '导出',
       exportCopy: '复制 Markdown',
@@ -63,6 +66,9 @@
       mdEmpty: '（没有事件）',
       mdLaneHead: '{label}（{count} 个事件）',
       mdLaneHeadOne: '{label}（1 个事件）',
+      // 最近 N 个子代理视图：底部提示条 + Markdown 导出头部
+      recentNote: '只显示最近 {limit} 个子代理（还有 {hidden} 个未显示）',
+      mdRecentOnly: '（只显示最近 {limit} 个子代理，另有 {hidden} 个未显示）',
       svgOmitted: '… 已省略 {count} 行',
       // 错误导航（底部图例上方那一条）：按钮无障碍名 + 计数器
       navErrorLabel: '错误导航',
@@ -229,6 +235,7 @@
       btnDense: 'Overview',
       btnDemo: 'Demo',
       btnFollow: 'Follow',
+      btnRecent: 'Recent 6',
       // export (Markdown summary / standalone SVG blueprint)
       btnExport: 'Export',
       exportCopy: 'Copy Markdown',
@@ -246,6 +253,8 @@
       mdEmpty: '(no events)',
       mdLaneHead: '{label} ({count} events)',
       mdLaneHeadOne: '{label} (1 event)',
+      recentNote: 'Showing the {limit} most recent subagents ({hidden} hidden)',
+      mdRecentOnly: '({limit} most recent subagents shown, {hidden} hidden)',
       svgOmitted: '… {count} rows omitted',
       // error navigation (the strip above the legend)
       navErrorLabel: 'Error navigation',
@@ -409,7 +418,7 @@
   const LANG_STORAGE_KEY = 'dsh-git-tree:lang';
   const PREFS_STORAGE_KEY = 'dsh-git-tree:prefs';
   const LOCALES = { zh: 'zh-CN', en: 'en-US' };
-  const DEFAULT_PREFS = { lang: null, dense: false, follow: true, focusLane: null };
+  const DEFAULT_PREFS = { lang: null, dense: false, follow: true, focusLane: null, recentOnly: false };
 
   function isLang(v) {
     return v === 'zh' || v === 'en';
@@ -467,7 +476,11 @@
     const lang = p.lang === 'auto' || isLang(p.lang) ? p.lang : null;
     const focus = typeof p.focusLane === 'number' && isFinite(p.focusLane) && p.focusLane >= 0
       ? Math.floor(p.focusLane) : null;
-    return { lang: lang, dense: p.dense === true, follow: p.follow !== false, focusLane: focus };
+    return {
+      lang: lang, dense: p.dense === true, follow: p.follow !== false, focusLane: focus,
+      // 默认关闭：老用户存下的偏好里没有这个键，读出来必须是 false（不改现有行为）
+      recentOnly: p.recentOnly === true,
+    };
   }
 
   /** 读偏好：storage 缺失 / getItem 抛错 / JSON 半截 / 值类型不对，一律返回默认值。 */
@@ -835,23 +848,35 @@
     }
   }
 
-  /** 导出 Markdown 摘要：标题 + 四条统计 + 每条「有行」的泳道一节（空泳道跳过）。 */
-  function buildMarkdownExport(rows, lanes, lang) {
+  /** 导出 Markdown 摘要：标题 + 四条统计 + 每条「有行」的泳道一节（空泳道跳过）。
+   * opts（可选）：{ hiddenLanes, limit } —— 「只显示最近 N 个子代理」视图打开时由调用方传入，
+   * 导出的头部必须注明「看到的不是全部」，否则读文件的人会以为整棵树就长这样。 */
+  function buildMarkdownExport(rows, lanes, lang, opts) {
     const langKey = isLang(lang) ? lang : 'zh';
     const tr = function (key, vars) { return t(langKey, key, vars); };
     const list = Array.isArray(rows) ? rows : EMPTY;
     const laneList = Array.isArray(lanes) ? lanes : EMPTY;
+    const o = opts && typeof opts === 'object' ? opts : null;
+    const hiddenLanes = o ? num(o.hiddenLanes, 0) : 0;
+    const recentLine = hiddenLanes > 0
+      ? '- ' + tr('mdRecentOnly', { limit: num(o.limit, RECENT_LANE_LIMIT), hidden: hiddenLanes })
+      : '';
     const title = '# ' + tr('mdTitle');
-    if (!list.length || !laneList.length) return title + '\n\n' + tr('mdEmpty') + '\n';
+    if (!list.length || !laneList.length) {
+      return title + (recentLine ? '\n\n' + recentLine : '') + '\n\n' + tr('mdEmpty') + '\n';
+    }
     const stats = computeStats(list, laneList);
-    let text = [
+    const head = [
       title,
       '',
       '- ' + tr('mdEvents', { value: stats.events }),
       '- ' + tr('mdLanes', { value: stats.lanes }),
       '- ' + tr('mdSpan', { value: formatSpan(stats.spanMs, langKey) }),
       '- ' + tr('mdErrors', { value: stats.errors }),
-    ].join('\n') + '\n';
+    ];
+    // 最近 N 个子代理的说明放在统计之后、各泳道小节之前（一行，不打断阅读）
+    if (recentLine) head.splice(2, 0, recentLine);
+    let text = head.join('\n') + '\n';
     laneList.forEach(function (lane, lanePos) {
       if (!lane || typeof lane !== 'object') return;
       const laneIndex = typeof lane.index === 'number' ? lane.index : lanePos;
@@ -2325,6 +2350,113 @@
     return { rows: out, lanes: lanes, truncated: truncated, compactions: compactions, history: history };
   }
 
+  /* ===== 「只显示最近 N 个子代理」：显示层后置过滤（纯函数） =====
+   * 为什么是后置：buildRelayTree 必须拿全量节点才能把分叉/合流、行归属算对；
+   * 过滤只发生在「画什么」这一层 —— 先完整建树，再裁掉不显示的子代理泳道。
+   * 主会话泳道（lanes[0]）永远保留，且不占 limit 名额。
+   *
+   * 选谁：① active === true 优先（还在跑的最重要）；② 其次 endMs 降序（最近才结束的更相关），
+   * endMs 为 null 的按 startMs 降序；③ 还相同按原 index 升序（稳定）。
+   * 选中的泳道按原 index 升序重编号成 1..N，行上的 lane 下标跟着重映射（行是绝对定位的，
+   * 下标不连续会在树里留下等高的空洞）；行自己的 index 也重排成连续值，与搜索过滤同一套语义。
+   * 不改入参：返回新的 rows / lanes 数组与新 lane 对象。
+   *
+   * 边界：lanes 只有主泳道 / 子泳道数 ≤ limit 时原样返回（hiddenLanes: 0）；
+   * limit 非正数或不是有限数字时按 RECENT_LANE_LIMIT 处理；rows / lanes 非数组时返回空结构不抛错。
+   */
+  function recentLanesFilter(rows, lanes, limit) {
+    const rowList = Array.isArray(rows) ? rows : EMPTY;
+    const laneList = Array.isArray(lanes) ? lanes : EMPTY;
+    const empty = { rows: [], lanes: [], hiddenLanes: 0, hiddenRows: 0 };
+    if (!laneList.length) return empty;
+    const wanted = typeof limit === 'number' && isFinite(limit) && limit > 0
+      ? Math.floor(limit) : RECENT_LANE_LIMIT;
+    const cap = wanted > 0 ? wanted : RECENT_LANE_LIMIT;
+    const subLanes = [];
+    for (let i = 1; i < laneList.length; i += 1) {
+      const lane = laneList[i];
+      if (lane && typeof lane === 'object') subLanes.push({ lane: lane, pos: i });
+    }
+    // 装得下就不裁：仍然返回新数组/新对象（调用方可以放心往结果上写）
+    if (!subLanes.length || subLanes.length <= cap) {
+      return {
+        rows: rowList.slice(),
+        lanes: laneList.map(function (lane) {
+          return lane && typeof lane === 'object' ? Object.assign({}, lane) : lane;
+        }),
+        hiddenLanes: 0,
+        hiddenRows: 0,
+      };
+    }
+
+    const endedAt = function (lane) {
+      const v = lane && lane.endMs;
+      return typeof v === 'number' && isFinite(v) ? v : null;
+    };
+    const startedAt = function (lane) {
+      const v = lane && lane.startMs;
+      return typeof v === 'number' && isFinite(v) ? v : -Infinity;
+    };
+    const rank = function (a, b) {
+      const la = a.lane;
+      const lb = b.lane;
+      const aActive = la && la.active === true ? 1 : 0;
+      const bActive = lb && lb.active === true ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive; // 还在跑的优先
+      const aEnd = endedAt(la);
+      const bEnd = endedAt(lb);
+      if (aEnd !== bEnd) {
+        if (aEnd === null) return 1; // 没结束的（理论上已被 active 收走）排后面
+        if (bEnd === null) return -1;
+        return bEnd - aEnd; // 最近结束的更相关
+      }
+      const aStart = startedAt(la);
+      const bStart = startedAt(lb);
+      if (aStart !== bStart) return bStart - aStart;
+      return num(la && la.index, a.pos) - num(lb && lb.index, b.pos);
+    };
+
+    const picked = subLanes.slice().sort(rank).slice(0, cap);
+    // 重编号一律按原 index 升序：泳道从左到右仍然是最早 → 最晚
+    picked.sort(function (a, b) {
+      return num(a.lane && a.lane.index, a.pos) - num(b.lane && b.lane.index, b.pos);
+    });
+    const remap = new Map();
+    const newLanes = [];
+    const main = laneList[0] && typeof laneList[0] === 'object' ? laneList[0] : null;
+    remap.set(num(main && main.index, 0), 0);
+    newLanes.push(main ? Object.assign({}, main, { index: 0 }) : main);
+    picked.forEach(function (item, i) {
+      const newIndex = i + 1;
+      remap.set(num(item.lane.index, item.pos), newIndex);
+      newLanes.push(Object.assign({}, item.lane, { index: newIndex }));
+    });
+
+    const newRows = [];
+    let hiddenRows = 0;
+    rowList.forEach(function (row) {
+      if (!row || typeof row !== 'object') { hiddenRows += 1; return; }
+      const key = num(row.lane, 0);
+      if (!remap.has(key)) { hiddenRows += 1; return; }
+      newRows.push(Object.assign({}, row, { lane: remap.get(key), index: newRows.length }));
+    });
+
+    return {
+      rows: newRows,
+      lanes: newLanes,
+      hiddenLanes: laneList.length - newLanes.length,
+      hiddenRows: hiddenRows,
+    };
+  }
+
+  /** 最近 N 个子代理视图的提示文案（没有隐藏时返回空串，UI 据此不画那一行）。 */
+  function recentSummary(lanes, hiddenLanes, lang) {
+    const hidden = num(hiddenLanes, 0);
+    if (!(hidden > 0)) return '';
+    // 数量用常量而不是 lanes.length：lanes 可能是全量（调用方视角不同），文案不该跟着变
+    return t(isLang(lang) ? lang : 'zh', 'recentNote', { limit: RECENT_LANE_LIMIT, hidden: hidden });
+  }
+
   /* ===== 历史被修剪 / 大会话降档提示（纯函数，UI 与自测共用） =====
    * 背景：DSH 在 compaction 时会修剪旧记录，插件只读得到当前窗口。用户看到的是「树怎么只剩
    * 几十个事件」，却没有任何解释 —— 于是以为插件坏了。这里把已知事实如实说出来。
@@ -2470,6 +2602,7 @@
     '.gt-history-hint-btn { flex:0 0 auto; padding:1px 7px; font-size:10.5px; }',
     '.gt-history-hint-btn:disabled { opacity:.55; cursor:default; }',
     '.gt-history-hint-count, .gt-history-hint-note { flex:0 0 auto; font-size:10.5px; opacity:.85; }',
+    '.gt-recent-note { flex:0 0 auto; padding:3px 10px; font-size:10.5px; line-height:1.45; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
     '.gt-body { position:relative; flex:1 1 auto; min-height:0; display:flex; }',
     '.gt-scroll { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; }',
     '.gt-canvas { position:relative; }',
@@ -2924,6 +3057,10 @@
           const denseState = React.useState(initialPrefs.dense);
           const dense = denseState[0];
           const setDense = denseState[1];
+          /* 「只显示最近 N 个子代理」：默认关闭（老用户行为不变），状态记进 prefs。 */
+          const recentState = React.useState(initialPrefs.recentOnly === true);
+          const recentOnly = recentState[0];
+          const setRecentOnly = recentState[1];
           /* 视图：'tree' = 事件树（默认）| 'sessions' = 会话总览。记住上次的选择。 */
           const viewState = React.useState(function () {
             return readViewKey(prefsStorage()) === 'sessions' ? 'sessions' : 'tree';
@@ -3089,8 +3226,10 @@
               prefsReadyRef.current = true;
               return;
             }
-            writePrefs(prefsStorage(), { lang: lang, dense: dense, follow: follow, focusLane: focusLane });
-          }, [lang, dense, follow, focusLane]);
+            writePrefs(prefsStorage(), {
+              lang: lang, dense: dense, follow: follow, focusLane: focusLane, recentOnly: recentOnly,
+            });
+          }, [lang, dense, follow, focusLane, recentOnly]);
 
           // 本机调用记录跟着会话走
           React.useEffect(function () {
@@ -3258,8 +3397,17 @@
             treeCacheRef.current = { sig: treeSig, tree: built };
             return built;
           }, [treeSig]);
-          const rows = tree.rows || EMPTY;
-          const lanes = tree.lanes || [];
+          const fullRows = tree.rows || EMPTY;
+          const fullLanes = tree.lanes || [];
+          /* 「最近 N 个子代理」：过滤只发生在显示层 —— 树一定先用全量节点建好，
+           * 再裁掉不显示的子代理泳道。下面所有下游（泳道卡片 / 行 / 光束 / 导出 / lastDiag）
+           * 一律用 rows / lanes 这份**过滤后**的数据，别只换一处（只换一处会画错或越界）。 */
+          const recentView = React.useMemo(function () {
+            return recentOnly ? recentLanesFilter(fullRows, fullLanes, RECENT_LANE_LIMIT) : null;
+          }, [recentOnly, fullRows, fullLanes]);
+          const rows = recentView ? recentView.rows : fullRows;
+          const lanes = recentView ? recentView.lanes : fullLanes;
+          const hiddenLanes = recentView ? recentView.hiddenLanes : 0;
           const truncated = tree.truncated || 0;
           const compactions = tree.compactions || 0;
           const history = tree.history || null;
@@ -3308,10 +3456,15 @@
                 // 从磁盘补回的条数：真实环境里「按钮点了到底有没有用」只能靠它验
                 diskLoaded: diskNodes.length,
                 diskMore: diskMore === true,
+                /* 「只显示最近 N 个子代理」视图的开合与实际裁掉多少：真实环境里
+                 * 「开关到底有没有生效」只能靠读这两组数字确认（面板上只有一行文案）。 */
+                recentOnly: recentOnly === true,
+                lanesShown: lanes.length,
+                lanesHidden: hiddenLanes,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
-            // olderDead 变了要重写，否则点完读到的是点击前的旧文案
-          }, [treeSig, olderDead]);
+            // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -3354,6 +3507,17 @@
             }
           }, [lanes]);
 
+          /* 打开「最近 N 个」后，原来聚焦的泳道可能被裁掉：不 reset 的话 dimmed() 会把
+           * 剩下的每一条都压暗（focusLane 谁都不等于），整棵树看起来像坏了。 */
+          React.useEffect(function () {
+            if (!recentOnly || focusLane === null) return;
+            let found = false;
+            for (let i = 0; i < lanes.length; i += 1) {
+              if (lanes[i] && lanes[i].index === focusLane) { found = true; break; }
+            }
+            if (!found) setFocusLane(null);
+          }, [recentOnly, focusLane, lanes]);
+
           /* 子代理「做了什么」：子会话的事件不在父会话日志里，所以要对每个子会话
            * 短暂 retain（打开它自己的历史），再读它的 Chat 会话快照 —— 里面是它真实的
            * 工具调用与回复，带真实时间戳，可以直接和父会话的行按时间交错。
@@ -3361,7 +3525,9 @@
            * 都拿不到（子会话已删/未落盘）就静默降级成只有 fork/merge。 */
           const catalogList = Array.isArray(sourceCatalog) ? sourceCatalog : EMPTY;
           const lanesRef = React.useRef(EMPTY);
-          lanesRef.current = lanes;
+          /* 这里故意用全量泳道：laneIsActive 只用于「重会话里要不要回看历史子代理」，
+           * 属于取数逻辑而不是显示逻辑，不能因为显示过滤把隐藏泳道的状态也改掉。 */
+          lanesRef.current = fullLanes;
           /* 第四层 bug：effect 只依赖 [sessionId, demo]，闭包里的 sourceCatalog 被冻结在
            * **首次渲染**（此时还没有子代理，是空数组）。新会话里子代理是之后才出现的，
            * discover() 于是永远返回 []，泳道只剩 turnOutline 的 1~2 行。
@@ -3706,7 +3872,10 @@
 
           /* ===== 导出动作（Markdown 摘要 / 独立 SVG 蓝图） =====
            * 画布尺寸传当前这次渲染算出来的 canvasW/canvasH：导出文件和面板看到的是同一棵树。 */
-          const markdownOf = function () { return buildMarkdownExport(rows, lanes, lang); };
+          const markdownOf = function () {
+            return buildMarkdownExport(rows, lanes, lang,
+              recentOnly && hiddenLanes > 0 ? { hiddenLanes: hiddenLanes, limit: RECENT_LANE_LIMIT } : null);
+          };
           const svgOf = function () {
             return buildSvgExport({ rows: rows, lanes: lanes, canvasW: canvasW, canvasH: canvasH }, lang);
           };
@@ -4677,6 +4846,13 @@
                 'aria-label': tt('btnDense'), 'aria-pressed': dense ? 'true' : 'false',
                 onClick: function () { setDense(!dense); },
               }, tt('btnDense')),
+              /* 只显示最近 N 个子代理（默认关闭）：过滤只裁显示层，树仍按全量节点建。 */
+              h('button', {
+                className: 'gt-btn', type: 'button', 'data-gt': 'recent-only',
+                'data-on': recentOnly ? '1' : '0',
+                'aria-label': tt('btnRecent'), 'aria-pressed': recentOnly ? 'true' : 'false',
+                onClick: function () { setRecentOnly(!recentOnly); },
+              }, tt('btnRecent')),
               h('button', {
                 className: 'gt-btn', type: 'button', 'data-gt': 'demo',
                 'data-on': demo ? '1' : '0',
@@ -4936,6 +5112,14 @@
                     'data-gt': 'disk-note',
                   }, diskNote)
                   : null),
+            /* 「只显示最近 N 个子代理」的说明：只在真的裁掉了东西时出现（没裁剪就不打扰） */
+            sessionsOpen || !recentOnly || !(hiddenLanes > 0)
+              ? null
+              : h('div', {
+                className: 'gt-recent-note',
+                'data-gt': 'recent-note',
+                role: 'status',
+              }, recentSummary(lanes, hiddenLanes, lang)),
             /* 错误导航条：放在底部图例**上方**一行。
              * 为什么选这里而不是顶栏：顶栏已经挤了 8 个按钮 + 搜索框（窄面板时搜索框只剩 48px），
              * 再加两个按钮会把它压没；底部图例上方是一条空带（提示条本来就在这里），
@@ -5305,6 +5489,9 @@
       HEAVY_MAX_ROWS: HEAVY_MAX_ROWS,
       HEAVY_RECHECK_MS: HEAVY_RECHECK_MS,
       historyHint: historyHint,
+      recentLanesFilter: recentLanesFilter,
+      recentSummary: recentSummary,
+      RECENT_LANE_LIMIT: RECENT_LANE_LIMIT,
       missingKind: missingKind,
       mergeHistoryNodes: mergeHistoryNodes,
       historyBudget: historyBudget,
