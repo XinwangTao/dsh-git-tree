@@ -308,13 +308,27 @@ dsh-git-tree/
 
 ## 验证 / Verification
 
-> English: Three layers, fastest first — `npm test` (syntax plus both suites), `npm run pii` (pre-publish scan), and `npm run verify:live`, which probes the Host routes on a running DSH.
+> English: Four layers, fastest first — `npm test` (syntax plus both suites), `npm run pii` (pre-publish scan), `npm run verify:live` (probes the Host routes on a running DSH), and `npm run verify:history` (replays a real on-disk session file; deliberately not part of `npm test`).
 
-由快到慢三层，前两层进 CI，第三层要一台真的开着 DSH 的机器：
+由快到慢四层，前两层进 CI，后两层都要真环境（一台开着 DSH 的机器 / 一份真实会话文件）：
 
 1. **语法 + 单测**：`npm test` = `node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs`。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把四条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
 2. **发布前 PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
 3. **对运行中的 DSH 验真实路由**：`npm run verify:live`（= `node scripts/verify-live.mjs`），用 `--url http://127.0.0.1:<端口>` 指向正在运行的实例，验三组判据——`/git-tree/health` 返回 200 且 `{ok, source, count, error, version}` 形状对；`/git-tree/apps` 返回 200、条数与 health 的 `count` 一致、响应里没有 `target` / `args` / `cwd` 与盘符路径、用户目录；对 `health` / `apps` 发 POST 要 405 且 `allow` 含 GET。DSH 的 Web 载体要签名 cookie，裸打是 401，脚本会按提示让你从 DevTools 复制一条 `dsh-auth-*`，用 `--cookie` 或环境变量 `GITTREE_COOKIE` 传进去（脚本不自造签名）；拿不到 cookie 时 exit 2 = 「测不了」，与「检查失败」的 exit 1 分开。`node scripts/verify-live.mjs --help` 有完整用法。
+4. **用真实会话文件验 `/git-tree/history`**：`npm run verify:history`（= `node scripts/verify-history-real.mjs`）。
+
+   为什么单独一层、且**不放进 `npm test`**：它要读一台机器上**真实的**
+   `~/.dsh/sessions/*/session.v4.jsonl.zstd`，CI 上没有这种文件，放进去只能 skip 或伪造。
+   而伪造恰恰是这条检查存在的理由 —— 1.3.0 首版就是「合成夹具全绿、真机上 4602 条 tool/result
+   一条都没进来」。所以它**故意**用真文件，只在你本机跑。
+
+   判据全部落在**数据**上，不看代码：`totalRecords`、`tool-result` 节点数、带 `callId` / `argsRaw`
+   的比例、`isError` 是否为布尔、kind 分布是否合理、翻页是否零重叠。参考实测（29 MB / 30688 条记录
+   的真实会话）：`totalRecords=9898`、`tool-result=203`、`callId 203/203`、`argsRaw 203/203`、
+   连翻 6 页 3000 条零重叠。
+
+   `npm test` 对它只做 `node --check`（语法），**不执行** —— 这一点的诚实表述是：
+   `npm test` 的绿灯**不覆盖**这条检查，得单独跑。
 
 ## 贡献 / Contributing
 
