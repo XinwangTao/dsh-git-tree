@@ -212,6 +212,7 @@
       sessionsShown: '显示 {shown} / 共 {total} 个',
       sessionsMeta: '记录 {records} · 压缩 {compactions} · 工具 {toolCalls}',
       sessionsCurrent: '当前',
+      sessionsSearch: '搜索会话（标题或 id）…',
       sessionsFoot: '点一行选中 · j/k 移动 · Enter 打开',
       sessionsNoTitle: '（无标题）',
       timeJustNow: '刚刚',
@@ -395,6 +396,7 @@
       sessionsShown: 'showing {shown} of {total}',
       sessionsMeta: '{records} records · {compactions} compactions · {toolCalls} tool calls',
       sessionsCurrent: 'current',
+      sessionsSearch: 'Search sessions (title or id)…',
       sessionsFoot: 'Click a row to select · j/k to move · Enter to open',
       sessionsNoTitle: '(untitled)',
       timeJustNow: 'just now',
@@ -4417,8 +4419,8 @@
            *  · client.js 里从头到尾没有 openSession / open_idle_session —— 这两个名字只出现在
            *    Host 侧脚本里，浏览器 ctx 上拿不到；
            *  · ctx.sidebarRight 只有 openTab（打开本插件自己的标签，不切会话）；
-           *  · ctx.sessions 暴露的是 list / binding / retain / subagentAddress（本项目已在用的
-           *    那些），没有切换会话的方法。
+           *  · ctx.sessions 在本项目里只用到 list / binding / retain / subagentAddress，
+           *    没有切换会话的方法。
            * 所以按约定「找不到就只高亮并写注释」，绝不新造一条没验证的路径去蒙。 */
           const openSessionRow = function (session) {
             const id = session && typeof session.id === 'string' ? session.id : '';
@@ -4629,15 +4631,21 @@
                 role: 'searchbox',
                 'data-gt': 'search',
                 value: query,
-                placeholder: tt('searchPlaceholder'),
-                'aria-label': tt('searchLabel'),
+                // 会话视图搜的是会话（走 Host 的 q 参数），不是树上的事件行
+                placeholder: sessionsOpen ? tt('sessionsSearch') : tt('searchPlaceholder'),
+                'aria-label': sessionsOpen ? tt('sessionsSearch') : tt('searchLabel'),
                 // 搜索时自动暂停跟随：过滤后行数变少，自动滚到底会乱跳
                 onChange: function (ev) { setQuery(ev.target.value); setFollow(false); },
                 onKeyDown: function (ev) {
                   // 输入框里的 Esc 只清搜索，不冒泡去动树
                   if (ev.key === 'Escape') { ev.preventDefault(); setQuery(''); return; }
                   // Enter = 下一个命中，Shift+Enter = 上一个（同样滚动 + 选中 + 闪一下）
-                  if (ev.key === 'Enter') { ev.preventDefault(); gotoHit(ev.shiftKey ? -1 : 1); }
+                  if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    // 会话视图：Enter 立刻按当前搜索词问 Host（不等 300ms 防抖），不跳事件行
+                    if (sessionsOpen) { setSessQuery(query.trim()); return; }
+                    gotoHit(ev.shiftKey ? -1 : 1);
+                  }
                 },
               }),
               query
