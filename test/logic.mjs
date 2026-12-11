@@ -778,6 +778,45 @@ function fakeRuntimeSmoke() {
   }));
   const noSlowestCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (k3) 上下文压力：Host 契约新增 pressure / pressureHeavy。
+   *      84.1 次/千条（>= 20）= heavy 一档，必须上屏且带警示样式；2.0 次/千条 = 普通色。
+   *      为什么会话视图靠 localStorage 进：假 React 的 setState 是空实现，点不了按钮（见 (k)）。 */
+  store.set('dsh-git-tree:view.v1', 'sessions');
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-pressure-light', project: 'p1', title: '压力小的长期会话', mtime: 2000, bytes: 8000, records: 18552, compactions: 37, toolCalls: 500, burn: 72, pressure: 2.0, pressureHeavy: false },
+      { id: 'sess-pressure-heavy', project: 'p1', title: '压力大的会话', mtime: 1000, bytes: 9000, records: 6679, compactions: 562, toolCalls: 900, burn: 53, pressure: 84.1, pressureHeavy: true },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-pressure',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsPressureCapture = { nodes: captured.nodes, text: captured.text };
+
+  /* (k4) 老 Host / 没压缩过：pressure 为 null 或整个字段缺失 → 那一格**不渲染**（不占位、不写 0）。 */
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-pressure-null', project: 'p1', title: '没算出来的会话', mtime: 3000, bytes: 7000, records: null, compactions: null, toolCalls: null, burn: null, pressure: null, pressureHeavy: false },
+      { id: 'sess-pressure-legacy', project: 'p1', title: '老 Host 的会话', mtime: 1000, bytes: 9000, records: 1000, compactions: 0, toolCalls: 10, burn: 20 },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-pressure-null',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsNoPressureCapture = { nodes: captured.nodes, text: captured.text };
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -796,6 +835,7 @@ function fakeRuntimeSmoke() {
     turnDurCapture: turnDurCapture, turnDurDiag: turnDurDiag,
     turnNoDurCapture: turnNoDurCapture, turnNoDurDiag: turnNoDurDiag,
     slowestCapture: slowestCapture, slowestDiag: slowestDiag, noSlowestCapture: noSlowestCapture,
+    sessionsPressureCapture: sessionsPressureCapture, sessionsNoPressureCapture: sessionsNoPressureCapture,
   };
 }
 
@@ -878,7 +918,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 169;
+const EXTRA_TOTAL = 178;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3076,6 +3116,113 @@ testExtra('169 渲染 smoke 无慢回合 → 底部不出现最慢一轮', () =>
   const d = smokeResult.turnNoDurDiag;
   assert.ok(d, 'lastDiag 未写入');
   assert.strictEqual(d.slowestTurnMs, null, '没有 durationMs 时 lastDiag.slowestTurnMs 应为 null');
+});
+
+/* ===== 170–178：上下文压力（每千条记录的压缩次数）+ 排序 =====
+ * 为什么是归一化而不是原始压缩次数：0.5*records 的 burn 偏向最长会话，562 次压缩的 6679 条会话
+ * 排在第 5；压力（84.1 次/千条）才是「单位工作里最吃力」。阈值只有 heavy 一档（>= 20）。
+ */
+
+/* 170. formatPressure 中文：84.1 → 含「84.1」与「千条」 */
+testExtra('170 formatPressure zh 含 84.1 与千条', () => {
+  const s = X.formatPressure(84.1, true, 'zh');
+  assert.equal(typeof s, 'string');
+  assert.ok(s.indexOf('84.1') >= 0, '应含 84.1，实际 ' + s);
+  assert.ok(s.indexOf('千条') >= 0, '应含「千条」，实际 ' + s);
+  assert.equal(s, '84.1 /千条');
+});
+
+/* 171. formatPressure 英文：84.1 → 含「84.1」与「1k」 */
+testExtra('171 formatPressure en 含 84.1 与 1k', () => {
+  const s = X.formatPressure(84.1, true, 'en');
+  assert.ok(s.indexOf('84.1') >= 0, '应含 84.1，实际 ' + s);
+  assert.ok(s.indexOf('1k') >= 0, '应含 1k，实际 ' + s);
+  assert.equal(s, '84.1 /1k');
+});
+
+/* 172. null（Host 没算出来）→ 空串，不画「—」也不画 0 */
+testExtra('172 formatPressure null → 空串', () => {
+  assert.equal(X.formatPressure(null, false, 'zh'), '');
+  assert.equal(X.formatPressure(null, false, 'en'), '');
+});
+
+/* 173. 0（一次没压过）→ 空串；一排 0 是噪声，不是「压力 0」 */
+testExtra('173 formatPressure 0 → 空串', () => {
+  assert.equal(X.formatPressure(0, false, 'zh'), '');
+  assert.equal(X.formatPressure(0, true, 'en'), '', 'heavy 与 0 矛盾时也不许画 0');
+  assert.ok(X.formatPressure(0, false, 'zh').indexOf('0') < 0, '0 不许上屏');
+});
+
+/* 174. undefined / NaN / 字符串 → 空串（容错，绝不上屏 NaN） */
+testExtra('174 formatPressure 非数字 → 空串', () => {
+  assert.equal(X.formatPressure(undefined, false, 'zh'), '');
+  assert.equal(X.formatPressure(NaN, false, 'en'), '');
+  assert.equal(X.formatPressure('84.1', true, 'zh'), '');
+});
+
+/* 175. 渲染 smoke：会话行带 pressure 84.1 + pressureHeavy → 该行文本含 84.1 */
+testExtra('175 渲染 smoke 会话行显示上下文压力', () => {
+  const cap = smokeResult && smokeResult.sessionsPressureCapture;
+  assert.ok(cap, 'smoke 未渲染带压力的会话视图');
+  const rows = cap.nodes.filter((n) => n.props && n.props['data-session']);
+  assert.equal(rows.length, 2, '应画出 2 个会话行，实际 ' + rows.length);
+  const row = rows.find((n) => n.props['data-session'] === 'sess-pressure-heavy');
+  assert.ok(row, '缺少压力大的那一行');
+  const kids = Array.isArray(row.props.children) ? row.props.children : [row.props.children];
+  const press = kids.find((c) => c && c.props && String(c.props.className).indexOf('gt-session-pressure') >= 0);
+  assert.ok(press, '该行缺少压力格');
+  assert.ok(String(press.props.children).indexOf('84.1') >= 0, '压力格应含 84.1，实际 ' + press.props.children);
+  assert.ok(cap.text.join(' ').indexOf('84.1') >= 0, '整页文本里没有 84.1');
+});
+
+/* 176. 渲染 smoke：pressure 为 null（或字段缺失）→ 不崩、不出现 null 字样、不占位 */
+testExtra('176 渲染 smoke 无压力不占位', () => {
+  const cap = smokeResult && smokeResult.sessionsNoPressureCapture;
+  assert.ok(cap, 'smoke 未渲染无压力的会话视图');
+  const rows = cap.nodes.filter((n) => n.props && n.props['data-session']);
+  assert.equal(rows.length, 2, '应画出 2 个会话行，实际 ' + rows.length);
+  assert.equal(cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'session-pressure').length, 0,
+    'pressure=null / 缺字段时不渲染压力格');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('null') < 0, '页面文本出现了 null');
+  assert.ok(text.indexOf('NaN') < 0, '页面文本出现了 NaN');
+  assert.ok(text.indexOf('千条') < 0, '没有压力时不该出现单位');
+});
+
+/* 177. 渲染 smoke：pressureHeavy 那一格带警示样式（data-level=warn + warn 类名） */
+testExtra('177 渲染 smoke heavy 压力带警示样式', () => {
+  const cap = smokeResult && smokeResult.sessionsPressureCapture;
+  const rows = cap.nodes.filter((n) => n.props && n.props['data-session']);
+  const rowOf = (id) => {
+    const row = rows.find((n) => n.props['data-session'] === id);
+    const kids = Array.isArray(row.props.children) ? row.props.children : [row.props.children];
+    return kids.find((c) => c && c.props && String(c.props.className).indexOf('gt-session-pressure') >= 0);
+  };
+  const heavy = rowOf('sess-pressure-heavy');
+  assert.equal(heavy.props['data-level'], 'warn', 'heavy 应为 warn 档');
+  assert.ok(String(heavy.props.className).indexOf('warn') >= 0, 'heavy 的 className 应含 warn');
+  const light = rowOf('sess-pressure-light');
+  assert.equal(light.props['data-level'], 'normal', '非 heavy 应为 normal 档');
+  assert.ok(String(light.props.className).indexOf('warn') < 0, '非 heavy 不许带警示色');
+});
+
+/* 178. 排序：是合法排序键、走 ?sort=pressure、null 排末尾、UI 里有「压力」选项 */
+testExtra('178 压力可作为排序键', () => {
+  assert.ok(X.SESSION_SORT_KEYS.indexOf('pressure') >= 0, 'SESSION_SORT_KEYS 缺少 pressure');
+  const cap = smokeResult && smokeResult.sessionsPressureCapture;
+  const sel = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'sessions-sort');
+  assert.ok(sel, '缺少排序控件');
+  const opts = Array.isArray(sel.props.children) ? sel.props.children : [sel.props.children];
+  const opt = opts.find((o) => o && o.props && o.props.value === 'pressure');
+  assert.ok(opt, '排序控件缺少 pressure 选项');
+  assert.equal(opt.props.children, '上下文压力');
+  const list = [
+    { id: 'nil', pressure: null },
+    { id: 'low', pressure: 2 },
+    { id: 'high', pressure: 84.1 },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'pressure', 'desc').map((s) => s.id), ['high', 'low', 'nil']);
+  assert.deepEqual(X.sortSessions(list, 'pressure', 'asc').map((s) => s.id), ['low', 'high', 'nil']);
 });
 
 if (extraFailures.length) {

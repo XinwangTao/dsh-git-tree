@@ -339,8 +339,13 @@ const SESSIONS_DEFAULT_LIMIT = 200                  // /sessions 默认返回条
 /* /sessions 返回上限：与 SESSIONS_LIMIT 一致 —— 只有前 SESSIONS_LIMIT 个会话会被统计（解压预算有限），
  * 再往后返回的行统计字段全是 null，既渲染不动也没有信息量。limit 超过它按它处理，不报错。 */
 const SESSIONS_MAX_LIMIT = 200
-/** /sessions 认的排序键。burn 是默认：它就是「哪个会话烧得最凶」的直接答案。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes']
+/** /sessions 认的排序键。burn 是默认：它就是「哪个会话烧得最凶」的直接答案。
+ *  pressure 补的是 burn 的盲区：burn 的 0.5·records 权重偏向「最长」，
+ *  而 pressure 是「单位工作量里谁最吃力」（每千条记录的压缩次数）。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure']
+/** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
+ *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
+const PRESSURE_HEAVY = 20
 const SESSIONS_BUDGET_MS = 8 * 1000                 // 解压总预算；超时的会话字段一律 null
 const SESSIONS_CONCURRENCY = 4                      // 同时处理的会话数上限
 const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/           // 防目录穿越：sessionId 只允许这几种字符
@@ -420,12 +425,34 @@ function hasStats(session) {
     || typeof session.toolCalls === 'number'
 }
 
+/**
+ * 归一化上下文压力：每千条记录压缩了几次 = compactions / records * 1000，保留 1 位小数。
+ *
+ * 为什么需要它：burn 的权重里 0.5·records/最大值 占了半壁，所以 burn 回答的是「谁最大最忙」，
+ * 不是「谁最吃力」。实测本机 191 个会话里，PCB 挂件（6679 条 / 562 次压缩）每千条压 84.1 次，
+ * 是视频账号矩阵（16879 条 / 361 次 → 21.4）的 4 倍，但 burn 把它排在**第 5**（53 分）。
+ * 原始压缩次数也误导：562 对 37 看着差 15 倍，按记录归一化后其实是 42 倍。
+ *
+ * 返回 null 的两种情形都必须真的返回 null：
+ *  · records 为 null（没统计出来）或 0（除零无定义）—— 给 0 等于谎报「这个会话最轻」；
+ *  · compactions 为 null —— 同上，不知道不是 0。
+ * 出口（publicSession）与排序（sortValue）都走这一个函数：同一条规则只写一遍。
+ */
+export function pressureOf(session) {
+  if (!session || typeof session.records !== 'number' || session.records <= 0) return null
+  if (typeof session.compactions !== 'number') return null
+  return Math.round(session.compactions / session.records * 1000 * 10) / 10
+}
+
 /** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。
  *  字段形状：{ id, project, title, mtime, bytes, records|null, compactions|null, toolCalls|null,
- *  burn|null } —— 凡是「没算出来」的统计字段都是 null，没有一个会退化成 0。
+ *  burn|null, pressure|null, pressureHeavy } —— 凡是「没算出来」的统计字段都是 null，没有一个会退化成 0。
  *  burn 由调用方按「整份清单」算好再传进来：这样分母不随分页/筛选/limit 变形。
- *  不传（或传不进数字）就是 null —— 「这份清单没给它算过分」，不是「0 分」。 */
+ *  不传（或传不进数字）就是 null —— 「这份清单没给它算过分」，不是「0 分」。
+ *  pressure 只依赖会话自己的字段，所以在这里现算；与 sortValue 共用 pressureOf，避免两处算法分叉。
+ *  pressureHeavy 没有 null 语义（布尔），pressure 为 null 时它就是 false。 */
 function publicSession(session, burn) {
+  const pressure = pressureOf(session)
   return {
     id: session.id,
     project: session.project,
@@ -437,6 +464,9 @@ function publicSession(session, burn) {
     toolCalls: session.toolCalls,
     // 与 sortValue 用同一条判据（hasStats）：没统计出数字就是 null，不是 0。
     burn: hasStats(session) && Number.isInteger(burn) ? burn : null,
+    // 每千条记录的压缩次数：没统计出来 / 0 条记录时是 null，不是 0。
+    pressure,
+    pressureHeavy: pressure !== null && pressure >= PRESSURE_HEAVY,
   }
 }
 
@@ -1406,6 +1436,9 @@ function sortValue(session, key, scores) {
     const score = scores.get(session)
     return typeof score === 'number' ? score : null
   }
+  // 压力：与 publicSession 同一个 pressureOf。null（没统计 / 0 条记录）交给上面的 null 末尾规则，
+  // 绝不折成 0 —— 0 在升序里会混进真实数字里冒充「最轻」。
+  if (key === 'pressure') return pressureOf(session)
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }

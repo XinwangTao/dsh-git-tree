@@ -232,6 +232,7 @@
       sessionsSortCompactions: '压缩次数',
       sessionsSortToolCalls: '工具调用',
       sessionsSortBytes: '体积',
+      sessionsSortPressure: '上下文压力',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
       sessionsEmpty: '没有会话',
@@ -241,6 +242,8 @@
       sessionsMissing: '{n} 个会话的统计没解出来（不是 0）',
       sessionsShown: '显示 {shown} / 共 {total} 个',
       sessionsMeta: '记录 {records} · 压缩 {compactions} · 工具 {toolCalls}',
+      // 上下文压力（每千条记录的压缩次数）：null / 0 都不上屏，所以格式串只在有压力时被用到
+      sessionsPressure: '{value} /千条',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
       sessionsFoot: '点一行选中 · j/k 移动 · Enter 打开',
@@ -446,6 +449,7 @@
       sessionsSortCompactions: 'Compactions',
       sessionsSortToolCalls: 'Tool calls',
       sessionsSortBytes: 'Size',
+      sessionsSortPressure: 'Context pressure',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
       sessionsEmpty: 'No sessions',
@@ -455,6 +459,7 @@
       sessionsMissing: '{n} sessions could not be measured (not zero)',
       sessionsShown: 'showing {shown} of {total}',
       sessionsMeta: '{records} records · {compactions} compactions · {toolCalls} tool calls',
+      sessionsPressure: '{value} /1k',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsFoot: 'Click a row to select · j/k to move · Enter to open',
@@ -623,7 +628,7 @@
    * 一遍是为了两件事：① 视图切换 / 本地缓存时能就地重排，不必再发一次请求；
    * ② 排序规则能被 node 直接测到。
    * 两条硬规则：null（Host 没算出来）无论 asc/desc 一律排末尾；绝不修改入参数组。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes'];
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -631,6 +636,7 @@
     compactions: 'sessionsSortCompactions',
     toolCalls: 'sessionsSortToolCalls',
     bytes: 'sessionsSortBytes',
+    pressure: 'sessionsSortPressure',
   };
   /* 燃烧分色条：复用现有泳道色板（绿 = 正常 / 蓝 = 偏高 / 粉 = 烧得最凶），不新造颜色 */
   const BURN_COLORS = { low: LANE_COLORS[2], mid: LANE_COLORS[0], high: LANE_COLORS[3] };
@@ -687,6 +693,24 @@
     if (burn < 34) return 'low';
     if (burn < 67) return 'mid';
     return 'high';
+  }
+
+  /* 上下文压力 → 一行短文本（会话行里那一格）。
+   *
+   * 为什么不是原始压缩次数：次数随会话长度单调增长，18552 条里压 37 次看起来比 6679 条里压 562 次
+   * 「安全」，其实前者每千条只压 2.0 次、后者压 84.1 次。归一化成「每千条记录的压缩次数」之后，
+   * 长会话不再天然占便宜。阈值只有 heavy 一档（Host 侧 pressureHeavy = pressure >= 20），
+   * 因为实测分布有断层，硬造「中等」档等于编数据。
+   *
+   * 显示规则与 formatTokens / formatDuration 一致：null（没算出来）/ 0（一次没压过）/ 非数字
+   * 一律返回空串 —— 调用方据此整格不渲染，绝不画成「0 /千条」或「—」占位。
+   * heavy 不改变文本（只决定颜色），参数位保留是为了和 Host 的 (pressure, pressureHeavy) 成对传参。 */
+  function formatPressure(pressure, heavy, lang) {
+    if (typeof pressure !== 'number' || !isFinite(pressure) || pressure <= 0) return '';
+    const langKey = lang === 'en' ? 'en' : 'zh';
+    let short = pressure.toFixed(1);
+    if (short.slice(-2) === '.0') short = short.slice(0, -2);
+    return t(langKey, 'sessionsPressure', { value: short });
   }
 
   /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
@@ -3234,6 +3258,9 @@
     '.gt-session-bar { flex:0 0 46px; height:4px; border-radius:2px; overflow:hidden; background: var(--dsw-alias-bg-layer-2,rgba(127,127,127,.16)); }',
     '.gt-session-bar-fill { display:block; height:100%; border-radius:2px; }',
     '.gt-session-score { flex:0 0 2.4em; text-align:right; font-size:10.5px; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-secondary,#a8aeb8); }',
+    /* 上下文压力：默认按次要标签色；heavy（>= 20 次/千条）才用警示色 */
+    '.gt-session-pressure { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
+    '.gt-session-pressure[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
     /* 未统计（burn=null）：灰色虚线占位，不画彩色分色条，也不写 0 分 */
     '.gt-session-bar[data-level="none"] { box-sizing:border-box; background:transparent; border:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.22)); }',
     '.gt-session-score[data-level="none"] { flex:0 0 auto; font-size:10px; color: var(--dsw-alias-label-tertiary,#8b919c); }',
@@ -5230,6 +5257,10 @@
             const burn = s ? s.burn : null;
             const level = burnLevel(burn);
             const burnNone = level === 'none';
+            /* 上下文压力（Host 契约：pressure / pressureHeavy）。老 Host 没有这两个字段 →
+             * formatPressure 返回空串 → 这一格整条不渲染，行的 DOM 与改动前完全一致。 */
+            const pressHeavy = !!(s && s.pressureHeavy === true);
+            const pressText = formatPressure(s ? s.pressure : null, pressHeavy, lang);
             const title = s && typeof s.title === 'string' && s.title.trim()
               ? s.title
               : (id ? id.slice(0, 20) : tt('sessionsNoTitle'));
@@ -5251,6 +5282,14 @@
                 compactions: sessNum(s && s.compactions),
                 toolCalls: sessNum(s && s.toolCalls),
               })),
+              // 压力 = 每千条记录的压缩次数；pressureHeavy 是唯一一档（>=20），用现有警示色
+              pressText
+                ? h('span', {
+                  className: 'gt-session-pressure' + (pressHeavy ? ' warn' : ''),
+                  'data-gt': 'session-pressure',
+                  'data-level': pressHeavy ? 'warn' : 'normal',
+                }, pressText)
+                : null,
               h('span', { className: 'gt-session-time' }, relativeTime(s ? s.mtime : NaN, Date.now(), lang)),
               // burn=null：留一条灰色虚线占位（不画分色条，也不画 0% 的实心条）
               h('span', { className: 'gt-session-bar', 'data-level': level, 'aria-hidden': 'true' },
@@ -6195,6 +6234,7 @@
       sortSessions: sortSessions,
       filterSessions: filterSessions,
       burnLevel: burnLevel,
+      formatPressure: formatPressure,
       relativeTime: relativeTime,
       SESSION_SORT_KEYS: SESSION_SORT_KEYS,
       BURN_COLORS: BURN_COLORS,

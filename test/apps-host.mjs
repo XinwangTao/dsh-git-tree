@@ -700,6 +700,127 @@ ok('sort=burn&order=asc 时 burn=null 的行仍在末尾（null 不是最小值�
   ascRows.length === 5 && ascRows[4].id === 'burn-empty' && ascRows[4].burn === null,
   JSON.stringify(ascRows.map(s => s.id + ':' + s.burn)))
 
+// ===== 归一化上下文压力 pressure = 每千条记录压缩了几次 =====
+/* 为什么单独造一组：burn 的 0.5·records 权重让「最长」压过「最吃力」——
+ * 实测本机 PCB 挂件 6679 条 / 562 次压缩，pressure 84.1 排第 1，burn 却只排第 5（53 分）。
+ * 这里把公式、两种 null、阈值边界、以及「null 在 asc 里也排末尾」全部钉死：
+ *   press-real     6679 条 / 562 次 → 84.1（真实数据算出来的值）heavy
+ *   press-heavy    1000 条 /  50 次 → 50                              heavy
+ *   press-edge20   1000 条 /  20 次 → 20   阈值上边界（>= 20 才算重） heavy
+ *   press-edge199 10000 条 / 199 次 → 19.9 阈值下边界（19.9 不算重）  not heavy
+ *   press-zero     空 .jsonl（0 条记录）→ records=0 → null（除零无定义，给 0 等于谎报「最轻」）
+ *   press-nostats  空目录（records=null）→ null + pressureHeavy=false
+ * 全部是纯 .jsonl：不依赖 zstd，Node 20 上也能跑。 */
+const PRESS_ROOT = join(FIXTURE_DIR, 'sessions-pressure')
+const PRESS_PROJECT = join(PRESS_ROOT, '--press-project--')
+const PRESS_SESSIONS = [
+  ['press-real', 6679, 562, 6000],
+  ['press-heavy', 1000, 50, 5000],
+  ['press-edge20', 1000, 20, 4000],
+  ['press-edge199', 10000, 199, 3000],
+  ['press-zero', 0, 0, 2000],
+]
+mkdirSync(PRESS_PROJECT, { recursive: true })
+for (const [id, n, compactions, ago] of PRESS_SESSIONS) {
+  writePlainSession(join(PRESS_PROJECT, id), burnRecords(n, compactions, 0, null), new Date(NOW - ago))
+}
+// 空目录：只建目录不写文件（records 保持 null），mtime 给最新，证明「null 排末尾」不是靠 mtime
+const PRESS_NOSTATS = join(PRESS_PROJECT, 'press-nostats')
+mkdirSync(PRESS_NOSTATS, { recursive: true })
+utimesSync(PRESS_NOSTATS, new Date(NOW - 1000), new Date(NOW - 1000))
+
+process.env.GITTREE_SESSIONS_ROOT = PRESS_ROOT
+mod.resetSessionsCache()
+
+const pressRes = await call('/git-tree/sessions')
+const pd = pressRes.body || {}
+const pressRows = pd.sessions || []
+const pressById = Object.fromEntries(pressRows.map(s => [s.id, s]))
+const pressIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// 74) 两个新字段的类型契约：pressure 是 number|null，pressureHeavy 一定是布尔
+ok('每行都有 pressure(number|null) 与 pressureHeavy(boolean)',
+  pressRows.length === 6
+  && pressRows.every(s => (s.pressure === null || typeof s.pressure === 'number')
+    && typeof s.pressureHeavy === 'boolean'),
+  JSON.stringify(pressRows.map(s => s.id + ':' + s.pressure + '/' + s.pressureHeavy)))
+
+// 75) 真实数据手算：562 / 6679 * 1000 = 84.14… → 84.1（1 位小数）
+const realRow = pressById['press-real'] || {}
+ok('records=6679 / compactions=562 → pressure=84.1 且 heavy=true',
+  realRow.records === 6679 && realRow.compactions === 562
+  && realRow.pressure === 84.1 && realRow.pressureHeavy === true,
+  JSON.stringify(realRow))
+
+// 76) 整数解：50 / 1000 * 1000 = 50（不能被浮点尾巴弄成 50.000000000000004）
+const heavyRow = pressById['press-heavy'] || {}
+ok('records=1000 / compactions=50 → pressure=50（整数也算 1 位小数口径）',
+  heavyRow.pressure === 50 && heavyRow.pressureHeavy === true, JSON.stringify(heavyRow))
+
+// 77) records=0 → null 而不是 0（除零无定义，0 会冒充「最轻」）
+const zeroRow = pressById['press-zero'] || {}
+ok('records=0 → pressure=null、pressureHeavy=false（不是 0）',
+  zeroRow.records === 0 && zeroRow.pressure === null && zeroRow.pressureHeavy === false,
+  JSON.stringify(zeroRow))
+
+// 78) records=null（空目录）→ null + heavy=false
+const noRow = pressById['press-nostats'] || {}
+ok('records=null → pressure=null、pressureHeavy=false',
+  noRow.records === null && noRow.pressure === null && noRow.pressureHeavy === false,
+  JSON.stringify(noRow))
+
+// 79) compactions=null → null。这条在路由上到不了（measureSession 是全有或全无），
+//     所以直接测共用规则 pressureOf —— 出口与排序都调它，测它就等于测两处。
+ok('pressureOf：compactions=null → null、records=null → null、正常值 → 84.1',
+  mod.pressureOf({ records: 1000, compactions: null }) === null
+  && mod.pressureOf({ records: null, compactions: 562 }) === null
+  && mod.pressureOf({ records: 6679, compactions: 562 }) === 84.1
+  && mod.pressureOf({}) === null,
+  JSON.stringify([mod.pressureOf({ records: 1000, compactions: null }),
+    mod.pressureOf({ records: null, compactions: 562 }),
+    mod.pressureOf({ records: 6679, compactions: 562 })]))
+
+// 80) 阈值边界：20 算重，19.9 不算（阈值不是拍脑袋改成 15 或 25 都能过的那种）
+const edge20 = pressById['press-edge20'] || {}
+const edge199 = pressById['press-edge199'] || {}
+ok('pressure=20 → heavy=true；pressure=19.9 → heavy=false（阈值边界）',
+  edge20.pressure === 20 && edge20.pressureHeavy === true
+  && edge199.pressure === 19.9 && edge199.pressureHeavy === false,
+  JSON.stringify({ e20: edge20.pressure + '/' + edge20.pressureHeavy,
+    e199: edge199.pressure + '/' + edge199.pressureHeavy }))
+
+// 81) sort=pressure&order=desc → 真的按压力降序，null 的两行在末尾
+const pressDesc = await call('/git-tree/sessions?sort=pressure&order=desc')
+const pressDescIds = pressIds(pressDesc.body)
+ok('sort=pressure&order=desc 按压力降序（84.1 → 50 → 20 → 19.9），两个 null 在末尾',
+  pressDesc.status === 200
+  && pressDescIds.slice(0, 4).join(',') === 'press-real,press-heavy,press-edge20,press-edge199'
+  && new Set(pressDescIds.slice(4)).size === 2
+  && pressDescIds.slice(4).every(id => (pressById[id] || {}).pressure === null),
+  pressDescIds.join(','))
+
+// 82) 关键反例：升序时 null 仍然在末尾（不能被当成最小值排到最前）
+const pressAsc = await call('/git-tree/sessions?sort=pressure&order=asc')
+const pressAscIds = pressIds(pressAsc.body)
+ok('sort=pressure&order=asc 按压力升序（19.9 → 20 → 50 → 84.1），null 仍在末尾',
+  pressAscIds.slice(0, 4).join(',') === 'press-edge199,press-edge20,press-heavy,press-real'
+  && pressAscIds.slice(4).every(id => (pressById[id] || {}).pressure === null),
+  pressAscIds.join(','))
+
+// 83) 压力确实是**新增的排序键**：同一份 fixture 上 burn 的顺序与 pressure 不同，
+//     证明 ?sort=pressure 没被回落成默认的 burn。
+const pressBurn = await call('/git-tree/sessions?sort=burn&order=desc')
+ok('pressure 顺序与 burn 顺序不同（sort=pressure 没有被回落成 burn）',
+  pressIds(pressBurn.body).join(',') !== pressDescIds.join(',')
+  && pressIds(pressBurn.body)[0] === 'press-real'
+  && pressDescIds[1] === 'press-heavy' && pressIds(pressBurn.body)[4] === 'press-zero',
+  'burn=' + pressIds(pressBurn.body).join(',') + ' | pressure=' + pressDescIds.join(','))
+
+// 84) 只读路由的稳定形状：压力不改变 limit 语义，也没有把 payload 撑大
+ok('sort=pressure&limit=2 只回 2 行且仍是压力最高的两行（limit 不改变取值）',
+  (await call('/git-tree/sessions?sort=pressure&order=desc&limit=2')).body.sessions
+    .map(s => s.id).join(',') === 'press-real,press-heavy')
+
 // ===== limit 上限 = 200（与扫盘统计上限 SESSIONS_LIMIT 一致） =====
 // 205 个会话：前 3 个有真实统计（mtime 最新，必进前 200），其余 202 个是空目录。
 const CAP_ROOT = join(FIXTURE_DIR, 'sessions-cap')
