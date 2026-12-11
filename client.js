@@ -3903,7 +3903,17 @@
        不会收缩到内容宽度以下 —— 缺这一条时本列被内容撑到 1100px、右侧被裁 345px（v1.4.0~v1.26.0 一直是坏的）。
        删掉它布局会静默坏掉，没有任何渲染测试会变红；test/logic.mjs 238 就是这条的哨兵。 */
     '.gt-sessions { flex:1 1 auto; min-width:0; min-height:0; display:flex; flex-direction:column; }',
-    '.gt-sessions-bar { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:5px 10px; border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
+    /* 工具栏要能换行（v1.40.0）：修 v1.38.0 如实记下的那条「已知限制」——
+       300px 最窄档 .gt-sessions 横向 +19px，来源是行外工具栏（.gt-sessions-bar），不是会话行。
+       实测（headless Chromium / 1680 视口 / 本文件 CSS / 最坏文案「显示 4 / 共 972 个 · 其中 1 个未统计」）：
+         工具栏内容宽 = 标题 46 + 「排序」21 + 下拉 140 + 刷新 40 + 计数 171 + 4×8 间隙 = 450px
+         侧栏 756 → 内容宽 735，单行放得下（默认宽的几何一像素不变）
+         侧栏 400 → 内容宽 379，横向溢出 16px；侧栏 300 → 内容宽 279，横向溢出 116px
+       两条都收不下去：计数格 white-space:nowrap 不可压（171px），<select> 的默认最小宽度是
+       浏览器行为（实测稳定 140px，min-width:0 也压不动它）。
+       所以让工具栏换行 —— 计数格整格挪到第二行，文字一个都不截。
+       >=450px 时行数仍是 1，所以这一条只对窄档生效。test/logic.mjs 301/302 是它的哨兵。 */
+    '.gt-sessions-bar { flex:0 0 auto; display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:5px 10px; border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); container-type:inline-size; }',
     '.gt-sessions-head { font-weight:600; font-size:11.5px; }',
     '.gt-sessions-sort-label { color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; }',
     '.gt-sessions-sort { flex:0 0 auto; max-width:144px; padding:1px 4px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); background: var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06)); color: inherit; font: inherit; font-size:11px; }',
@@ -3994,6 +4004,14 @@
     '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
     '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
     '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
+    /* 工具栏的窄档兜底（v1.40.0，容器是 .gt-sessions-bar 自己）：换行之后计数格独占一行，
+       正常情况下最长文案「显示 4 / 共 972 个 · 其中 1 个未统计」= 171px 放得下（内容宽 279）。
+       万一文案更长 / 字号更大，单格就比整条还宽 —— 这三件套让它自己收成省略号，
+       而不是把工具栏撑出横向滚动（min-width:0 才允许压到内容宽以下，overflow:hidden 才真的裁，
+       text-overflow 才显示成省略号）。
+       470px = 换行门槛（内容 450 + 左右内边距 20）：只在会换行的档位生效，所以默认宽 756 时
+       计数格的 overflow 仍是 visible —— 末字右边那 1px 反锯齿不会被裁（实测 756 截图与改前逐像素相同）。 */
+    '@container (max-width: 470px) { .gt-sessions-count { min-width:0; overflow:hidden; text-overflow:ellipsis; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
     '.gt-tab-title { font-weight:600; }',
   ].join('\n');

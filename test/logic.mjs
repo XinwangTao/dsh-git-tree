@@ -1083,7 +1083,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 300;
+const EXTRA_TOTAL = 304;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -5519,6 +5519,90 @@ testExtra('300 .gt-session-title 仍能收缩（flex:1 1 auto + min-width:0）',
     + bodies.join(' | '));
   assert.ok(bodies.some((b) => /flex\s*:\s*1\s+1\s+auto/.test(b)),
     '.gt-session-title 不再是 flex:1 1 auto —— 宽度不再由标题让出。现有规则: ' + bodies.join(' | '));
+});
+
+/* ===== 工具栏横向溢出（v1.40.0）=====
+ * 背景：v1.38.0 用容器查询把会话行修好了（四档 0 溢出），但如实留了一条已知限制：
+ *   300px 最窄档 .gt-sessions 仍有横向滚动，来源是行外工具栏 .gt-sessions-bar，不是会话行。
+ * 实测（headless Chromium / 1680 视口 / 本文件 CSS）：
+ *   最坏计数文案「显示 4 / 共 972 个 · 其中 1 个未统计」= 171px；
+ *   工具栏内容宽 = 标题 46 + 「排序」21 + 下拉 140 + 刷新 40 + 计数 171 + 4×8 间隙 = 450px
+ *   侧栏 300 → 内容宽 279：改前 .gt-sessions 横向 +116px（v1.38.0 的验证文案较短，记的是 +19px）
+ *   侧栏 400 → 内容宽 379：改前 +16px
+ *   两条都收不下去：计数格 white-space:nowrap 不可压；<select> 的默认最小宽度是浏览器行为
+ *   （实测稳定 140px，给 min-width:0 也压不动）。
+ * 修法：让工具栏换行（计数格整格落到第二行，文字一个都不截）+ 计数格自己可省略做兜底。
+ * 实测修后：300 / 400 / 756 / 1000 四档 —— 工具栏、.gt-sessions、.gt-sessions-list 横向全 0，
+ *   行内元素越界 0；容器查询在 400/300 仍照常撤掉趋势/均匀度/meta/时间四格；
+ *   756 档各格 x/width 与改前逐像素相同（工具条仍是单行，换行未触发）。
+ * 为什么只做静态契约：布局事实在 vm 沙箱里量不出来，写「渲染一定不溢出」是假断言（同 238 / 294 / 295）。
+ */
+
+/* 301 换行是这次修法的机制本身：删掉它，300px 档立刻回到横向滚动。 */
+testExtra('301 工具栏允许换行（flex-wrap:wrap），窄档不被计数格撑破', () => {
+  const bodies = cssRuleBodies('.gt-sessions-bar');
+  assert.ok(bodies.length >= 1, '找不到 .gt-sessions-bar 规则块，断言不能空转');
+  assert.ok(bodies.some((b) => /(?:^|;|\s)flex-wrap\s*:\s*wrap\s*(?:;|$)/.test(b)),
+    '.gt-sessions-bar 没有 flex-wrap:wrap —— 计数格 nowrap（171px）与下拉框（140px）都压不下去，'
+    + '整条会溢出 .gt-sessions（300px 档改前实测横向 +116px / v1.38.0 记的 +19px）。现有规则: '
+    + bodies.join(' | '));
+});
+
+/* 302 兜底：换行之后计数格独占一行，正常情况下 171px 放得下；万一文案更长 / 字号更大，
+ * 单格比整条还宽时必须自己收成省略号，而不是把工具栏撑出横向滚动。
+ * 「可省略」三件套缺一不可：min-width:0 才允许压到内容宽以下，overflow:hidden 才真的裁，
+ * text-overflow 才显示成省略号。它只在 <=470px（= 会换行的档位）生效，
+ * 基础规则里不许写 overflow:hidden —— 那会在默认宽 756 裁掉末字右边 1px 反锯齿（要求外观一像素不变）。 */
+testExtra('302 计数格的可省略兜底只在窄档生效（三件套缺一不可）', () => {
+  const base = cssRuleBodies('.gt-sessions-count');
+  assert.ok(base.length >= 1, '找不到 .gt-sessions-count 规则块，断言不能空转');
+  // cssRuleBodies 只按选择器找、不管它是不是在 @container 里，所以同名块会被一起收进来；
+  // 源码里第一条就是无条件的基础规则，向上面的断言只咬它。
+  const baseRule = base[0];
+  assert.ok(/white-space\s*:\s*nowrap/.test(baseRule),
+    '计数格必须仍然 nowrap（它本来就是一行文字；允许换行会把工具栏撑成三行）');
+  assert.ok(!/(?:^|;|\s)overflow\s*:\s*hidden\s*(?:;|$)/.test(baseRule),
+    '基础规则里出现了 overflow:hidden —— 默认宽 756 会裁掉末字的反锯齿像素（改前后整块截图逐像素相同的判据）。'
+    + '兜底要写在 @container 里。现有: ' + baseRule);
+  const m = /@container\s*\(max-width:\s*(\d+)px\)\s*\{\s*\.gt-sessions-count\s*\{([^}]*)\}\s*\}/.exec(src);
+  assert.ok(m, '缺 @container 里给 .gt-sessions-count 的窄档兜底规则块');
+  const body = m[2];
+  assert.ok(/(?:^|;|\s)min-width\s*:\s*0(?:px)?\s*(?:;|$)/.test(body),
+    '兜底块缺 min-width:0 —— flex 项默认 min-width:auto，压不到内容宽度以下。现有: ' + body);
+  assert.ok(/(?:^|;|\s)overflow\s*:\s*hidden\s*(?:;|$)/.test(body),
+    '兜底块缺 overflow:hidden —— 没有它 text-overflow 不生效，文字照旧溢出。现有: ' + body);
+  assert.ok(/(?:^|;|\s)text-overflow\s*:\s*ellipsis\s*(?:;|$)/.test(body),
+    '兜底块缺 text-overflow:ellipsis。现有: ' + body);
+  assert.ok(Number(m[1]) <= 470,
+    '兜底阈值 ' + m[1] + 'px 高于换行门槛 470px：真正会换行（<=470px）的档位反而没有兜底');
+});
+
+/* 303 回归保护：两个查询容器各管各的 —— 会话行仍靠 .gt-sessions-list 的容器宽度降级，
+ * 工具栏的窄档兜底靠 .gt-sessions-bar 自己。混在一起会静默失效：
+ * 行那三档阈值（620/560/500）是按行宽标定的，量到工具栏宽就整体打偏；
+ * 工具栏 302 那条 @container 若没有 bar 这个容器，就永远不触发。 */
+testExtra('303 回归保护：行容器与工具栏容器各就各位，.gt-sessions-list 未被波及', () => {
+  const list = cssRuleBodies('.gt-sessions-list');
+  assert.ok(list.length >= 1, '找不到 .gt-sessions-list 规则块');
+  assert.ok(list.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
+    '.gt-sessions-list 丢了 container-type:inline-size（v1.38.0 的修法被这次改动波及）。现有: '
+    + list.join(' | '));
+  assert.ok(list.some((b) => /(?:^|;|\s)overflow\s*:\s*auto\s*(?:;|$)/.test(b)),
+    '.gt-sessions-list 丢了 overflow:auto —— 它同时是滚动容器，删了会让长列表顶破面板。现有: '
+    + list.join(' | '));
+  const bar = cssRuleBodies('.gt-sessions-bar');
+  assert.ok(bar.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
+    '.gt-sessions-bar 缺 container-type:inline-size —— 302 的窄档兜底 @container 就永远找不到容器，静默失效');
+});
+
+/* 304 回归保护：三条 @container 降级规则逐字仍在（比 296/297 更严：连阈值和元素都不许动）。 */
+testExtra('304 回归保护：@container 三条降级规则逐字仍在', () => {
+  const rules = [
+    '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
+    '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
+    '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
+  ];
+  rules.forEach((r) => assert.ok(src.includes(r), 'v1.38.0 的容器查询被删/被改写：' + r));
 });
 
 if (extraFailures.length) {
