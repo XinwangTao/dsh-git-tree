@@ -212,7 +212,7 @@
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
 | `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&q=<substring>`（全省略 = `burn` / `desc` / 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, sessions[] }` |
-| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm, effectiveness, dispatch, turns }` |
+| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm, effectiveness, dispatch, turns, calls, callsPerTurn }` |
 | `/git-tree/history` | exact | GET | `?sessionId=<id>&before=<seq>&limit=<n>`（`before` 省略 = 最新一页；`limit` 默认 500、最大 2000） | 200 `{ ok, sessionId, nodes[], nextBefore, hasMore, totalRecords, truncated }` |
 
 字段细节：
@@ -226,7 +226,7 @@
 - 为什么要有这两个字段：插件是软链安装的，改了仓库里的文件**不重启 DSH，Host 侧改动就不生效**；只报 `version` 时面板一个字都不会提「需要重启」，用户读了文档、打开面板找不到新功能，只会以为插件坏了。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
 - `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。
-- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。响应还带 `turns`：这个会话**每一轮花了多久**（可配对的回合数、中位 / 最长 / 最短单轮、会话跨度），形状与 `null` 条件见下节「`/git-tree/stats` 的 `turns`」。
+- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。响应还带 `turns`：这个会话**每一轮花了多久**（可配对的回合数、中位 / 最长 / 最短单轮、会话跨度），形状与 `null` 条件见下节「`/git-tree/stats` 的 `turns`」。响应还带 `calls` 与 `callsPerTurn`：这个会话**一轮要调用几次工具**（`calls` 是工具调用总数，`callsPerTurn` 是它与可配对回合数之比），类型、口径与 `null` 条件见下节「`/git-tree/stats` 的 `calls` 与 `callsPerTurn`」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
 - `/git-tree/launch` 成功时 `launched` 形状：`{ app, path }` 或 `{ app, project, path }`（带项目时）。请求里的 `cwd` 必须是绝对且存在的目录，否则被忽略（不报错）。
@@ -338,6 +338,20 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 - **`spanMs` 与单轮耗时是两个尺度**：前者是会话从第一次开始到最后一轮结束的总跨度（小时到上百小时），后者是单轮。实测同一批会话里单轮中位从 10 分钟到 2.3 小时、总跨度 11.7 小时到 140.1 小时，两个数各自回答不同的问题。
 - **`comparable: false`（`count < 3`）时 `medianMs` 仍是数字**：它仍是真的中位数，只是样本太少、不该拿来比较会话。
 - 实测一例：约 23.9 MB 的会话 44 轮，中位 33 分钟、**最长一轮 8.3 小时** —— 「一轮吃掉一整段工作」这种事实，只有时间刻度说得出来。
+
+### `/git-tree/stats` 的 `calls` 与 `callsPerTurn`
+
+`turns` 说的是**一轮花多久**，它答不了「一轮里干了多少活」。v1.22.0 起响应顶层多两个数，回答**这个会话一轮要调用几次工具**：
+
+| 键 | 类型 | 含义 |
+| --- | --- | --- |
+| `calls` | number \| null | 工具调用总数（`tool/call` 记录条数，整数）；解不出来时为 `null` |
+| `callsPerTurn` | number \| null | `calls ÷ turns.count`，保留 1 位小数；`calls` 为 `null`、整个 `turns` 为 `null`、或 `turns.count === 0` 时为 `null` |
+
+- **分母是 `turns.count`，不是「真实轮数」**：它只数配到同 `turn` 的 `turn/start` 的那些 `turn/end`（口径见上节 `turns`），配不上的轮不进分母 —— 所以 `callsPerTurn` 与「用真实轮数去除」可能略有出入。
+- **`turns.count === 0`（或整个 `turns` 为 `null`）时 `callsPerTurn` 是 `null`，不是 0、也不是把 `calls` 原样返回**：分母不存在就不给比值，与 `parallelism` / `waitPerDispatch` 同一条原则（不伪造零值）。
+- `calls` 数的是 `tool/call` 条数，不是 `tool/result`：一次调用不论有没有回结果都算一次。**量到 0 次就是 `0`，量不到（空目录 / 解不动 zstd / 超预算）才是 `null`** —— 这两种情况不混。
+- 实测一例：`calls` 1661、`callsPerTurn` 48.8。本机 40 个会话的取值分布是 8.1 ~ 281.9（34.8 倍），所以它不是恒定值 —— 为什么在 5 个候选里只有它通过，见 `docs/ARCHITECTURE.md` 第 32 节。
 
 ### 为什么没有失败率 / 空转率
 
