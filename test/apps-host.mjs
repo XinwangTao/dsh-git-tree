@@ -10,12 +10,18 @@
  * 若直接依赖它，本地绿、CI 红。所以这里自己写一份确定性的 fixture（先备份真配置），
  * 跑完（含异常退出）一定还原——测试要能在任何机器上重复跑。
  *
+ * 为什么还要跨进程锁：备份状态写在文件名（apps.json.bak-hosttest）上，两个进程同时跑会互相踩，
+ * 把用户真配置覆盖成 fixture（真实事故：apps 变成 9 条，多出 fixture 才有的 badurl）。
+ * 所以开场先抢 apps.json.lock-hosttest（flag:'wx' 原子创建）；抢不到且持有者还活着 = 另一个
+ * 进程正在跑同一个测试 → 打印说明后 exit 0 跳过（并发跑不是错误）。
+ *
  * 用法： node dsh-git-tree/test/apps-host.mjs
- * 退出码：0 = 全过；1 = 有断言失败。
+ * 退出码：0 = 全过，或另一个进程正在跑（本次跳过）；1 = 有断言失败。
  */
 
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { Writable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -30,8 +36,118 @@ const CONFIG_BAK = CONFIG + '.bak-hosttest'
 
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
 
+/* ── 跨进程互斥锁 ────────────────────────────────────────────────────────────
+ * 缺陷：备份状态是「CONFIG_BAK 这个文件在不在」，两个进程同时跑会互相踩——
+ * A 把 fixture 写进 apps.json 之后 B 才启动，B 读到的「真实配置」其实是 A 的 fixture，
+ * 两个进程退出时互相覆盖，用户配置就丢了。
+ * 修法：开场抢锁文件 apps.json.lock-hosttest，writeFileSync 的 flag:'wx' 是原子的
+ * 「不存在才创建」，两个进程只有一个能成功。抢不到且持有者还活着 → exit 0 跳过。
+ * 锁内容：第一行 pid，第二行 ISO 时间（人工排查残留锁用）。 */
+const LOCK = CONFIG + '.lock-hosttest'
+
+/** pid 还活着吗：不抛错=活；EPERM=存在但没权限，也算活；ESRCH=不存在（Windows 实测抛 ESRCH）。 */
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM')
+  }
+}
+
+/** 同步小睡（Node 主线程允许 Atomics.wait；没有它就只能忙等）。 */
+const sleepSync = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
+
+/** 从锁文件读持有者 pid；读不到或解析不出返回 null（当残留锁处理）。
+ *  waitMs > 0 时容忍「文件刚 open 成功、内容还没落盘」的瞬间：
+ *  此时读到空文件就删锁会误删活锁，等于把并发保护关掉，所以给一点时间再读。 */
+function lockHolderPid(waitMs = 0) {
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    let raw = null
+    try {
+      raw = readFileSync(LOCK, 'utf8')
+    } catch {
+      raw = null // 文件刚好被删：当作无持有者
+    }
+    if (raw !== null) {
+      const pid = Number.parseInt(raw.split('\n')[0].trim(), 10)
+      if (Number.isInteger(pid) && pid > 0) return pid
+    }
+    if (Date.now() >= deadline) return null
+    sleepSync(25)
+  }
+}
+
+/** 持有者还活着：并发跑测试不是错误，是「这次跳过」，所以 exit 0 而不是 exit 1。 */
+function skipBecauseBusy(pid) {
+  console.log('[apps-host] 另一个进程（pid ' + pid + '）正在跑同一个测试，本次跳过。')
+  console.log('原因：这个测试会临时覆盖 apps.json，两个进程同时跑会破坏配置。')
+  /* 还没写过 fixture，也还没抢到锁：此刻退出只跑 lockHeld 之前的逻辑，
+     restoreConfig 尚未挂上，绝不会动别人的锁文件。 */
+  process.exit(0)
+}
+
+/** 原子抢锁：成功 true，已被占 false。 */
+function tryLock() {
+  try {
+    writeFileSync(LOCK, String(process.pid) + '\n' + new Date().toISOString() + '\n', { flag: 'wx' })
+    return true
+  } catch (err) {
+    if (err && err.code === 'EEXIST') return false
+    throw err
+  }
+}
+
+let lockHeld = tryLock()
+if (!lockHeld) {
+  const holder = lockHolderPid(150) // 容忍对手刚创建、内容还没写完的那一瞬
+  if (holder !== null && holder !== process.pid && pidAlive(holder)) skipBecauseBusy(holder)
+  // 持有者已死（或锁里没有可用 pid）：清掉残留锁，最多重试 1 次
+  console.warn('[apps-host] 发现残留锁 ' + LOCK
+    + (holder === null ? '（pid 无法解析）' : '（pid ' + holder + ' 已不在）') + '，清理后重试一次。')
+  rmSync(LOCK, { force: true })
+  lockHeld = tryLock()
+  if (!lockHeld) {
+    const again = lockHolderPid()
+    if (again !== null && again !== process.pid && pidAlive(again)) skipBecauseBusy(again)
+    throw new Error('无法获取并发锁 ' + LOCK + '，请人工确认')
+  }
+}
+
+/** 释放锁（幂等）：只在真的持有锁时删，绝不动别人的锁。 */
+function releaseLock() {
+  if (!lockHeld) return
+  lockHeld = false
+  try {
+    rmSync(LOCK, { force: true })
+  } catch (err) {
+    console.error('[apps-host] 删除锁文件失败：' + err)
+  }
+}
+
+/* 三条 wx 语义自测：用 os.tmpdir() 下的独立临时路径，不碰真锁文件、不碰仓库。
+ * 必须在任何 fixture 写入之前跑（这里只造/删一个 tmp 文件）。
+ * 断言要等 ok() 定义后才能打，所以先算好结果，再到断言区最前面报出来。 */
+const LOCK_PROBE = join(os.tmpdir(), 'lock-probe-' + process.pid)
+const lockProbe = { created: false, secondCode: '', recordedPid: false }
+try {
+  rmSync(LOCK_PROBE, { force: true }) // 上次崩掉可能留下同名探针（同一 pid 复用时）
+  writeFileSync(LOCK_PROBE, String(process.pid) + '\n' + new Date().toISOString() + '\n', { flag: 'wx' })
+  lockProbe.created = true
+  try {
+    writeFileSync(LOCK_PROBE, 'second\n', { flag: 'wx' })
+  } catch (err) {
+    lockProbe.secondCode = (err && err.code) || String(err)
+  }
+  lockProbe.recordedPid = readFileSync(LOCK_PROBE, 'utf8').split('\n')[0].trim() === String(process.pid)
+} finally {
+  try { rmSync(LOCK_PROBE, { force: true }) } catch { /* 临时探针，清不掉不影响结论 */ }
+}
+
 // ── 固定装置：不管本机有没有 apps.json，都用这份确定性的配置 ────────────────────
 if (existsSync(CONFIG_BAK)) {
+  releaseLock() // 先把锁放掉：否则下次跑会卡在残留锁上
   throw new Error('发现上次残留的 ' + CONFIG_BAK + '，请先人工确认再跑测试')
 }
 const hadUserConfig = existsSync(CONFIG)
@@ -101,8 +217,20 @@ function restoreConfig() {
   } catch (err) {
     console.error('[apps-host] 还原 apps.json 失败：' + err)
   }
+  // 放在 try 外面：配置还原失败也必须把锁放掉，否则下次要等人工清残留锁
+  releaseLock()
 }
 process.on('exit', restoreConfig)
+
+/* Ctrl-C / kill：默认信号行为不跑 exit handler，会留下 fixture 和锁文件。
+ * 挂上处理器主动走 process.exit(130/143)，让 restoreConfig 把配置和锁都还原掉。 */
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(signal, () => {
+    console.log('')
+    console.log('[apps-host] 收到 ' + signal + '，还原 apps.json 并释放锁后退出（' + code + '）。')
+    process.exit(code)
+  })
+}
 
 /* 本文件会真的调 POST /git-tree/launch（覆盖 dir 类型）。不关掉真实拉起的话，
  * explorer.exe 会打开下面的 .tmp-host-fixture 临时目录，测试跑完把目录删掉，
@@ -120,6 +248,11 @@ const ok = (name, cond, detail = '') => {
     console.log('FAIL ' + name + (detail ? '  ' + detail : ''))
   }
 }
+
+// 并发锁自测（三条）：用 tmp 探针验证 flag:'wx' 的原子语义，不碰真锁文件
+ok('并发锁：锁文件可原子创建', lockProbe.created, LOCK_PROBE)
+ok('并发锁：重复获取必须失败（证明 wx 真的原子）', lockProbe.secondCode === 'EEXIST', 'EEXIST')
+ok('并发锁：锁文件记录了本进程 pid', lockProbe.recordedPid, 'pid=' + process.pid)
 
 /** 收集 ctx.webServer.register 注册的路由。 */
 const routes = []
