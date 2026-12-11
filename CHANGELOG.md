@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.32.0] - 2026-12-11
+
+`/git-tree/health` 的 `stale` 一直在喊一个用不上的动作：v1.30.0 → v1.31.0 两次升号只改了 `client.js`（浏览器半边）与文档，`index.js` 逐字未变（`git diff --numstat` 是 0 行），而 `stale` 当时只比 `package.json` 的版本号，于是面板请用户「重启 DSH」。用户照做，重启完什么都没变 —— 新功能其实刷新一下页面就在。这一版把「需不需要重启」改成比**代码指纹**，并新增 `clientStale` 把「刷新就够」这半边单独说出来。这条规矩与 v1.19.0「UI 不承诺做不到的动作」互为镜像（一个要求了不存在的动作，一个要求了没必要的动作），推理记进架构第 41 节。
+
+### Added
+
+- **`/git-tree/health` 新增 `clientStale`（布尔）**：`client.js` 内容的 sha256 与进程加载时那份不同时为 `true`，含义是「浏览器代码变了，**刷新页面**就能用上」，不需要重启。指纹算不出来时回退到旧版本号比较，不报 `false`。
+- **导出纯函数 `staleFromHashes(loadedHash, diskHash, versionStale)`**：两侧指纹都是字符串时只比指纹；任一侧为 `null`（文件被删 / 读不到 / 不是普通文件）→ 回退 `versionStale`。宿主与自测走同一条判定路径。
+- **面板把两种「已更新」分开说**：`stale: true` → 「需要重启 DSH 才能用上」；`stale: false` + `clientStale: true` → 「刷新页面即可用上」；两者都 `false` → 什么都不显示。老 Host 的响应里没有 `clientStale` 键 → 只看 `stale`，文案与行为与升级前一致。
+- **`docs/ARCHITECTURE.md` 新增第 41 节「假警报也是一种谎」**：v1.28.0–v1.31.0 哪两版只改了浏览器半边的实测表、与第 28 节的镜像关系、版本号为什么不是代码的代理，以及可复用判断「任何『请做 X』的提示，都要能回答『做了 X 到底改变了什么』」。
+
+### Changed
+
+- **`stale` 的语义收窄到 Host 代码**：不再比版本号，改比 `index.js` 内容的 sha256（import 时算一次，请求时现读磁盘再算一次）。版本号不同但 Host 代码逐字相同时它是 `false`；只改注释也会让它变 `true`（刻意的保守，见已知限制）。
+- **`docs/APPS.md` 更新 `/git-tree/health`**：响应形状补 `clientStale`，写清 `stale` = 重启才生效 / `clientStale` = 刷新就生效是两件事、为什么必须比代码而不是版本号，以及指纹算不出时回退到版本号而不是报 `false`。
+- **提示的关闭键带上动作类型**：从「前缀 + 版本号」改成「前缀 + `restart` / `refresh` + 版本号」——在「刷新即可」上点过「知道了」，不会连带静音同一版本号下的「需要重启」；读取时仍认旧格式键，升级前点掉过的用户不会被重新打扰。
+- **两个验证脚本的 `stale` 断言改成只断「不会假的关系」**：`scripts/verify-live.mjs` 与 `scripts/verify-history-real.mjs` 都不再用「`repoVersion !== version`」推期望值（新语义下版本号不同而代码相同是正常的，旧断言会假红），改为断「版本号相同时 `stale` 不得为 `true`」「有 `clientStale` 时它必须是布尔」；`verify-live.mjs` 遇到老 Host（响应里没有该键）仍按旧口径断，向后兼容。
+- **不新增路由、不动隐私清单**：仍是七条路由，`clientStale` 是既有诊断路由上的新字段。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS、失败 0 条 / 警告 0 条（它审计 README 与 `docs/*.md` 共 7 个文件，**不含本文件**）。
+- 文档自检：`[1.32.0]` 段含 `### Added` / `### Changed` / `### Verified` 三个小节；`docs/ARCHITECTURE.md` 含「假警报也是一种谎」；`docs/APPS.md` 含 `clientStale`。
+- 实测 hash 开销（本机，本节自己跑的 `node -e`）：`index.js` 93043 字节 + `client.js` 402293 字节，两次 `readFileSync` + sha256 合计约 0.5 ms（冷读一次 1.25 ms）。
+- **本节只写不测**：代码语义、三分支与向后兼容由实现方与 Lead 实测/断言，本节只如实转述，**没有重跑** `npm test` 与 `test/` 下任何脚本（并发纪律），也**没有重启 DSH**。
+
+### 已知限制
+
+- **活 Host 未重启**：当前运行的实例仍是旧代码，`/health` 响应里还没有 `clientStale`；这两个字段要重启 DSH 之后才出现（本次没重启）。
+- **每次 `/health` 多读两份文件算 hash**：约 91 KB 的 `index.js` + 约 393 KB 的 `client.js`，实测合计 0.5 ms 量级。`/health` 是人工排查用的低频诊断路由，为它加缓存与失效逻辑不值当。
+- **hash 只判断「文件变了」，不能判断「变化影响哪条路由」**：改一行注释也会让 `stale` 变 `true`。这是刻意的保守 —— **宁可多提示一次重启，也不漏提示**。
+
 ## [1.31.0] - 2026-12-11
 
 v1.30.0 补上「只读预览任意会话的事件树」，但预览的树永远卡在**最近 500 条**：横幅写着「只加载了最近的 500 条记录（更早的没取）」，而两个能往回翻的按钮（「加载更早的事件」「从磁盘加载完整历史」）在预览时都被隐藏（它们作用于当前会话）。于是 3156 条记录的会话，预览能看到的就是最后 500 条，更早的永远看不到。这一版把翻页接上，并把「为什么实现方自己验过、还是漏了」记进架构第 40 节。

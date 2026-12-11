@@ -10,7 +10,7 @@
 | 缺省回退 | 没有 `apps.json` 时读同目录的 `apps.example.json`（脱敏示例），`/git-tree/apps` 与 `/git-tree/health` 的 `source` 为 `"example"` |
 | 都没有 | `source: "none"`：Host 返回空 `apps` 数组、不报错；**面板不会变空**，会退回内置兜底清单（GitHub / SOLIDWORKS / 立创EDA Pro / forma 四条只有展示信息的图标） |
 | 什么时候重读 | Host 每次取配置都比对**文件路径 + mtime**，变了就重读。**改完保存，刷新页面即生效** |
-| 什么时候要重启 DSH | 只改 `apps.json` / `client.js` → 刷新页面；改 `index.js`（Host 后半边）→ 重启 DSH |
+| 什么时候要重启 DSH | 只改 `apps.json` / `client.js` → 刷新页面；改 `index.js`（Host 后半边）→ 重启 DSH（`/git-tree/health` 的 `stale` / `clientStale` 就是把这条规则做成机读字段） |
 
 > 面板只在**页面加载时取一次** `/git-tree/apps`，之后不再请求：改完 `apps.json` 要**刷新页面**才看到新条目（Host 每次取配置都按 mtime 重读，但面板没有第二次请求）。
 >
@@ -208,7 +208,7 @@
 | 路由 | 注册方式 | 方法 | 请求 | 成功响应 |
 | --- | --- | --- | --- | --- |
 | `/git-tree/apps` | exact | GET | — | 200 `{ apps, source, error }` |
-| `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version, repoVersion, stale, sessions }` |
+| `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version, repoVersion, stale, clientStale, sessions }` |
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
 | `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&offset=<n>&q=<substring>`（全省略 = `burn` / `desc` / 从第 0 条起 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, hasMore, sessions[] }` |
@@ -222,7 +222,10 @@
 - `/git-tree/health` 的 `count` 是本次快照的条目数。
 - `/git-tree/health` 的 `version` 是**加载时快照**：模块加载那一刻读一次 `package.json`，之后不再重读；读不到为 `null`。这个语义没变。
 - `/git-tree/health` 的 `repoVersion` 是**磁盘现值**：每次请求都现读插件目录的 `package.json`，读不到为 `null`。必须现读 —— 缓存成常量就等于没修，那正是 `version` 停在旧值上的原因（见 `docs/ARCHITECTURE.md` 第 21 节）。
-- `/git-tree/health` 的 `stale` 是布尔诊断：`repoVersion` 与 `version` **都非 `null` 且不相等**时为 `true`，否则为 `false`；任一为 `null` 时是 `false` —— 不知道就别喊，误报比不报更伤信任。
+- `/git-tree/health` 的 `stale` 是**Host 代码**的诊断：比的是插件目录里 `index.js` 内容的 sha256（模块 import 时算一次，每次请求现读磁盘再算一次），**不是版本号**。为 `true` 表示磁盘上的 Host 代码与进程里正在跑的那份不是同一串字节 —— **只有重启 DSH 才用得上**。版本号不同但 Host 代码逐字相同时它是 `false`（v1.30.0 → v1.31.0 就是这样）；反过来改一行注释也会让它变 `true`，这是刻意的保守：宁可多提示一次重启，也不漏提示。
+- `/git-tree/health` 的 `clientStale` 是**浏览器代码**的诊断（同一套 sha256 比较，对象是 `client.js`）：为 `true` 表示浏览器半边变了，**刷新页面就能用上**，不需要重启。两个字段回答两个不同的问题，别混：**`stale` = 重启才生效；`clientStale` = 刷新就生效**。它们互相独立，可以同时为 `false`（那一版只改了文档），也可以 `stale: false` + `clientStale: true`（只改了浏览器半边）。
+- 为什么必须比代码而不是版本号：一个版本号同时覆盖两个半边（`client.js` 刷新即生效、`index.js` 只有重启才重新 `import`），只比版本号就会替另一半下结论 —— v1.30.0 / v1.31.0 两次升号只改了浏览器半边与文档，`stale` 却喊「需要重启」，用户重启完什么都没变。推理与代价见 `docs/ARCHITECTURE.md` 第 41 节。
+- 指纹**算不出来时回退到旧口径**：任一侧 hash 为 `null`（文件被删 / 读不到 / 不是普通文件）→ 退回「`repoVersion` 与 `version` 都非 `null` 且不相等」。**不报 `false`** —— `false` 是一个断言（「不用重启」），没有证据时下这个断言，与旧实现误报属于同一类错误：都在替用户下结论。
 - 为什么要有这两个字段：插件是软链安装的，改了仓库里的文件**不重启 DSH，Host 侧改动就不生效**；只报 `version` 时面板一个字都不会提「需要重启」，用户读了文档、打开面板找不到新功能，只会以为插件坏了。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
 - `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。`offset` 是本次的翻页起点（只决定从第几条开始发，**不参与** `total` / `truncated` 的计算）；`hasMore` 是布尔，口径为 `offset + 本页实发条数 < 过滤排序后的总数` —— 用**实发条数**算而不是 `limit`，否则最后一页不足 `limit` 时会把「没有下一页」谎报成「还有」；扫盘失败的空清单回 `hasMore: false`，不假装还能翻。
@@ -476,6 +479,11 @@ burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions
 - 是 `example` 说明你还没建自己的 `apps.json`，当前用的是脱敏示例（示例只有 3 条链接/工作区条目，不指向任何本机软件）。
 - `count` 为 0 但 `source` 是 `user`：检查每条是否有 `id` 与 `target`、`id` 是否重复（这些条目会被静默跳过）。
 - 面板会把原因直接写在工具条下方那条提示上（`source: "example"` → info，`error` 非空 → warn，`user` / `none` 且无错误时按正常处理不提示）；点「知道了」只隐藏本次，刷新会再出现。`apps` 为空或请求失败时仍用内置的 4 条兜底图标。
+
+**面板说「插件已更新」——要不要重启？**
+- 看提示说的是哪个动作，它们对应两件成本不同的事：说「**需要重启 DSH**」时 `/health` 的 `stale` 为 `true`（Host 代码变了，刷新没用）；说「**刷新页面即可**」时 `stale` 为 `false` 而 `clientStale` 为 `true`（只有浏览器半边变了，重启不会有任何变化）。
+- 两个都是 `false` 时面板**不显示**这条提示；老 Host 的响应里没有 `clientStale` 键，此时只认 `stale`（与升级前一致）。
+- 点「知道了」只静音**当前动作 + 当前版本**：同一版本下从「刷新即可」变成「需要重启」会重新提示（这两种提示说的不是同一件事）。
 
 **点了图标没反应 / 提示启动失败。**
 - 工具条下方会出现一行错误说明（取 Host 返回的 `message`，没有就显示 `code`）；
