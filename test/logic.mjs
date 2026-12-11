@@ -969,7 +969,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 199;
+const EXTRA_TOTAL = 205;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3610,6 +3610,81 @@ testExtra('199 openSessionRow 真的会选中', () => {
   const body = fnBodySource('openSessionRow');
   assert.ok(/setSessSel\s*\(/.test(body), 'openSessionRow 不再调用 setSessSel，点一行什么都不做了: ' + body.trim());
 });
+
+/* ===== 200–205 「样本不足不显示，绝不伪造 0」——dispatchSummaryText 的空串契约 =====
+ * 这个函数在样本不足 / 老 Host 没有字段时返回空串，调用方据此整条不渲染。
+ * 它有一个「看起来像 bug」的外表：明明有数据却不显示。后来人很容易把它当缺陷「修」成
+ *   num(dispatch.count, 0)   ← 把缺失当 0
+ * 于是用户看到「派发 0 次 · 0 批」这种假信息，正好踩碎本项目「算不出来就给 null，绝不伪造 0」的第一原则。
+ * 下面 6 条守的就是这条边界：缺字段 / 坏形状一律空串，只有四个数都真的存在才出文案。
+ * 断的是性质（空串 / 非空 / 数字可见），不断完整措辞 —— 措辞会变，性质不该变。
+ */
+
+/* 200 comparable 不为 true（样本不足）→ 空串，不占位 */
+testExtra('200 dispatchSummaryText 样本不足不给文案', () => {
+  const s = X.dispatchSummaryText({
+    count: 2, batches: 1, parallelBatches: 1, parallelism: 100, maxConcurrency: 2, comparable: false,
+  }, 'zh');
+  assert.strictEqual(s, '', 'comparable=false 必须整条不渲染，实际: ' + s);
+  assert.equal(typeof s, 'string', '返回类型必须是字符串（调用方直接判断真值）');
+});
+
+/* 201 comparable 字段缺失（老 Host 的旧 payload）→ 空串，不能默认当成可比 */
+testExtra('201 dispatchSummaryText 缺 comparable 字段 → 空串', () => {
+  const s = X.dispatchSummaryText({ count: 10, batches: 5, parallelism: 50, maxConcurrency: 4 }, 'zh');
+  assert.strictEqual(s, '', '没有 comparable 就是样本不可比，不许显示，实际: ' + s);
+});
+
+/* 202 dispatch 整个是 null / undefined（老 Host / 还没拉到）→ 空串 */
+testExtra('202 dispatchSummaryText 老 Host 没有 dispatch → 空串', () => {
+  assert.strictEqual(X.dispatchSummaryText(null, 'zh'), '');
+  assert.strictEqual(X.dispatchSummaryText(undefined, 'zh'), '');
+  assert.strictEqual(X.dispatchSummaryText(null, 'en'), '');
+  assert.strictEqual(X.dispatchSummaryText(undefined, 'en'), '');
+});
+
+/* 203 形状坏了（字符串 / 数字 / 数组）→ 空串，且不许抛异常把整条会话视图打挂 */
+testExtra('203 dispatchSummaryText 形状坏了返回空串不抛', () => {
+  [['字符串', '89'], ['数字', 89], ['布尔', true], ['数组', []]].forEach((pair) => {
+    let out;
+    assert.doesNotThrow(() => { out = X.dispatchSummaryText(pair[1], 'zh'); },
+      '非对象输入（' + pair[0] + '）把 dispatchSummaryText 抛挂了');
+    assert.strictEqual(out, '', pair[0] + ' 这种坏形状必须给空串，实际: ' + out);
+  });
+});
+
+/* 204 comparable true 但数字字段是 null → 空串（重点：null 不是 0，不能拿 0 顶） */
+testExtra('204 dispatchSummaryText 数字字段 null 不当 0', () => {
+  const base = { comparable: true, count: 10, batches: 5, parallelism: 50, maxConcurrency: 4 };
+  // 四个字段轮流置 null：任意一个缺失都不许出文案
+  ['count', 'batches', 'parallelism', 'maxConcurrency'].forEach((field) => {
+    const d = Object.assign({}, base);
+    d[field] = null;
+    assert.strictEqual(X.dispatchSummaryText(d, 'zh'), '',
+      field + '=null 被当成了 0 显示出来（伪造数据）');
+  });
+  // 老 Host 压根没有这个键（undefined）与 nan，同样空串
+  const miss = Object.assign({}, base);
+  delete miss.maxConcurrency;
+  assert.strictEqual(X.dispatchSummaryText(miss, 'zh'), '', 'maxConcurrency 缺失不许补 0');
+  assert.strictEqual(X.dispatchSummaryText(Object.assign({}, base, { count: NaN }), 'zh'), '', 'NaN 不是 0');
+});
+
+/* 205 四个数齐全 → 非空，且 zh / en 两套文案都能看出 count 与 batches（文案措辞本身不断死） */
+testExtra('205 dispatchSummaryText 四数齐全才出文案（zh / en）', () => {
+  const d = { comparable: true, count: 128, batches: 46, parallelism: 62, maxConcurrency: 7 };
+  ['zh', 'en'].forEach((lang) => {
+    const s = X.dispatchSummaryText(d, lang);
+    assert.equal(typeof s, 'string', lang + ' 返回类型不是字符串');
+    assert.ok(s.length > 0, lang + ' 四个数齐全却整条不显示（调用方会因此丢信息）');
+    assert.ok(s.indexOf('128') >= 0, lang + ' 文案里看不到派发数 128: ' + s);
+    assert.ok(s.indexOf('46') >= 0, lang + ' 文案里看不到批数 46: ' + s);
+    assert.ok(s.indexOf('62') >= 0, lang + ' 文案里看不到并行度 62: ' + s);
+  });
+  assert.notEqual(X.dispatchSummaryText(d, 'zh'), X.dispatchSummaryText(d, 'en'),
+    'zh / en 必须是两套文案（同一套说明 STRINGS 的那套键没生效）');
+});
+
 
 if (extraFailures.length) {
   console.error('FAIL extras ' + extraPassed + '/' + EXTRA_TOTAL);

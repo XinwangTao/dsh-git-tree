@@ -251,7 +251,10 @@
       /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释），
        * 所以 Enter 实际只能「选中并看这个会话的派发结构」。承诺一个做不到的动作比不承诺更糟，
        * 文案改成它真正做的事。 */
-      sessionsFoot: '点一行看派发结构 · j/k 移动',
+      /* 为什么明说「少于 3 次不显示」：实测本机 80 个会话里有 71 个（89%）根本没派发过，
+       * 选中后整条派发摘要不渲染。不给解释的话，用户分不清是「这个会话没派发」
+       * 还是「功能坏了」。空白本身没错（样本不足就不猜），但**空白需要被解释**。 */
+      sessionsFoot: '点一行看派发结构 · 派发少于 3 次的会话不显示（样本太少，不猜）',
       sessionsNoTitle: '（无标题）',
       // burn=null = Host 三项统计都没算出来（不是 0 分），必须显式说「未统计」
       sessionsUncounted: '未统计',
@@ -469,7 +472,7 @@
       sessionsPressure: '{value} /1k',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
-      sessionsFoot: 'Click a row for its dispatch stats · j/k to move',
+      sessionsFoot: 'Click a row for its dispatch stats · sessions with fewer than 3 dispatches show none',
       sessionsNoTitle: '(untitled)',
       sessionsUncounted: 'not measured',
       sessionsUncountedNote: '{n} not measured',
