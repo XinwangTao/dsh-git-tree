@@ -999,7 +999,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 251;
+const EXTRA_TOTAL = 256;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4579,6 +4579,108 @@ testExtra('251 previewIdOf 归一化，预览页大小在 Host 上限内', () =>
   assert.strictEqual(X.previewIdLabel(''), '');
   assert.strictEqual(X.previewIdLabel(null), '');
   assert.strictEqual(X.previewIdLabel(7), '');
+});
+
+/* 252 预览翻页的会话隔离：**不同 sessionId 的翻页数据不相容**。
+ * 这是整块最容易出 bug 的地方（A 预览 → 退出 → 预览 B），所以在纯函数层就把规矩钉死：
+ * merge 时 prev.sid 与本次 sid 不一致 → 旧 nodes 全部丢弃；读取侧 previewPageOf/previewPageNodes
+ * 同样按 sid 校验（即使组件某次漏清，A 的节点也进不了 B 的树）。 */
+testExtra('252 预览翻页：换会话时旧翻页节点被丢弃（不同 sessionId 不相容）', () => {
+  const a = 'session-aaaa1111';
+  const b = 'session-bbbb2222';
+  const firstA = X.mergePreviewPage(null, a, [{ seq: 900 }, { seq: 901 }], 900, true);
+  assert.strictEqual(firstA.sid, a);
+  assert.strictEqual(Array.from(firstA.nodes).length, 2);
+  // 同一个会话再并一页：追加（按 seq 升序），不丢已加载的
+  const moreA = X.mergePreviewPage(firstA, a, [{ seq: 898 }, { seq: 899 }], 898, true);
+  assert.deepStrictEqual(Array.from(moreA.nodes).map((n) => n.seq), [898, 899, 900, 901]);
+  // 换会话：A 的节点一条都不许留下
+  const firstB = X.mergePreviewPage(firstA, b, [{ seq: 5 }], 5, false);
+  assert.strictEqual(firstB.sid, b);
+  assert.deepStrictEqual(Array.from(firstB.nodes).map((n) => n.seq), [5],
+    'B 的翻页状态里出现了 A 的节点');
+  // 读取侧同样按 sid 隔离
+  assert.strictEqual(X.previewPageOf(firstA, b), null, '别的会话拿到了 A 的翻页状态');
+  assert.strictEqual(Array.from(X.previewPageNodes({ id: b, nodes: [{ seq: 1 }] }, firstA)).length, 0,
+    'A 的翻页节点被并进了 B 的树');
+  assert.strictEqual(Array.from(X.previewPageNodes({ id: a, nodes: [{ seq: 1 }] }, firstA)).length, 2);
+  assert.strictEqual(Array.from(X.previewPageNodes(null, firstA)).length, 0, '没在预览时不许有翻页节点');
+  // 与磁盘那条同一规矩：hasMore 不严格 true / 没有 nextBefore → 不能再翻
+  assert.strictEqual(X.mergePreviewPage(null, a, [{ seq: 3 }], null, true).more, false);
+  assert.strictEqual(X.mergePreviewPage(null, a, [{ seq: 3 }], 3, 'true').more, false);
+});
+
+/* 253 横幅必须跟着翻页变：没翻页说「只加载了最近 N 条」，翻过页说**实际已加载数 + 还没到底**。 */
+testExtra('253 预览横幅：没翻页说只加载了最近 N 条，翻过页说实际已加载数', () => {
+  const id = 'session-abcdef0123';
+  const page1 = { id: id, status: 'ok', nodes: [{ seq: 800 }, { seq: 801 }], hasMore: true, truncated: false };
+  const before = X.previewNoteText(page1, 'zh');
+  assert.ok(before.indexOf('2') >= 0, '未翻页要说清只加载了 2 条: ' + before);
+  assert.ok(before.indexOf('更早') >= 0, '未翻页必须说明更早的没取: ' + before);
+  const paged = { sid: id, nodes: [{ seq: 700 }, { seq: 701 }, { seq: 702 }], next: 700, more: true };
+  const after = X.previewNoteText(page1, 'zh', paged);
+  assert.notStrictEqual(after, before, '翻页前后横幅文案必须不同（否则用户看不出翻了）');
+  assert.ok(after.indexOf('5') >= 0, '翻页后要报实际已加载数（2 + 3）: ' + after);
+  assert.ok(after.indexOf('更早') >= 0, '翻过页但没到底，仍要说明还有更早的没取: ' + after);
+  // 别的会话的翻页状态不许影响这一页的文案（同一个隔离规矩）
+  const foreign = { sid: 'session-other', nodes: [{ seq: 1 }, { seq: 2 }], next: 1, more: false };
+  assert.strictEqual(X.previewNoteText(page1, 'zh', foreign), before, '别的会话的翻页状态污染了横幅');
+  const en = X.previewNoteText(page1, 'en', paged);
+  assert.ok(en.indexOf('5') >= 0, 'en 也要带实际已加载数: ' + en);
+});
+
+/* 254 翻到底（hasMore=false）：说「更早的没有了」，不许继续暗示还有。 */
+testExtra('254 预览翻到底：说明更早的没有了而不是继续假装还有', () => {
+  const id = 'session-fedcba98';
+  const page1 = { id: id, status: 'ok', nodes: [{ seq: 900 }, { seq: 901 }], hasMore: true };
+  const atEnd = { sid: id, nodes: [{ seq: 898 }, { seq: 899 }], next: null, more: false };
+  const zh = X.previewNoteText(page1, 'zh', atEnd);
+  assert.ok(zh.indexOf('没有了') >= 0, '到底时必须说更早的没有了: ' + zh);
+  assert.ok(zh.indexOf('4') >= 0, '到底时要报实际总数 4: ' + zh);
+  assert.strictEqual(zh.indexOf('还有'), -1, '到底了不该再说「还有更早的」: ' + zh);
+  const en = X.previewNoteText(page1, 'en', atEnd);
+  assert.ok(/nothing earlier/i.test(en), 'en 到底文案要写明没有更早的了: ' + en);
+});
+
+/* 255 新文案键中英齐备；翻页失败/降级要如实说明原因（成功/没翻过不占位）。 */
+testExtra('255 预览翻页文案：中英新键齐备，失败与降级如实说明', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    assert.ok(table && typeof table === 'object', lang + ' 文案表缺失');
+    ['previewLimitedMore', 'previewLimitedAll', 'previewPageFailed', 'previewPageStuck'].forEach((key) => {
+      assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+      assert.strictEqual(typeof table[key], 'string', lang + ' 的 ' + key + ' 不是字符串');
+      assert.ok(table[key].trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+    });
+    assert.ok(table.previewLimitedMore.indexOf('{n}') >= 0, lang + ' 的 more 文案没带 {n}');
+    assert.ok(table.previewLimitedAll.indexOf('{n}') >= 0, lang + ' 的 all 文案没带 {n}');
+    assert.ok(table.previewPageFailed.indexOf('{error}') >= 0, lang + ' 的失败文案没带 {error}');
+  });
+  assert.strictEqual(X.previewPageNoteText(null, 'zh'), '', '没翻过页不该占位');
+  assert.strictEqual(X.previewPageNoteText({ sid: 'a', dead: false, reason: 'x' }, 'zh'), '', '没失败不该占位');
+  const f = X.previewPageNoteText({ sid: 'a', dead: true, reason: 'HTTP 500' }, 'zh');
+  assert.ok(f.indexOf('HTTP 500') >= 0, '失败要把原因带上: ' + f);
+  assert.ok(X.previewPageNoteText({ dead: true, reason: 'degraded' }, 'zh').indexOf('zstd') >= 0,
+    'degraded 要说 zstd');
+  assert.ok(X.previewPageNoteText({ dead: true, reason: 'unsupported' }, 'en').indexOf('fetch') >= 0,
+    '没有 fetch 要说清楚');
+  const stuck = X.previewPageNoteText({ dead: true, reason: 'no-growth' }, 'zh');
+  assert.ok(stuck.length > 0 && stuck.indexOf('HTTP') < 0, '翻不动要说清是到底了而不是报错: ' + stuck);
+});
+
+/* 256 before 取值：优先 Host 的 nextBefore（它算得准），否则退回已加载的最小 seq；
+ * 两条都拿不到必须是 null —— 调用方据此不出按钮/置终态，绝不去猜一个数字。 */
+testExtra('256 previewNextBefore：优先 nextBefore，退回最小 seq，都不行给 null', () => {
+  const id = 'session-1111aaaa';
+  const prev = { id: id, nodes: [{ seq: 13825 }, { seq: 13826 }] };
+  assert.strictEqual(X.previewNextBefore(prev, null), 13825, '没有翻页状态时应退回已加载的最小 seq');
+  assert.strictEqual(X.previewNextBefore(prev, { sid: id, nodes: [], next: 13828 }), 13828,
+    'Host 给了 nextBefore 就该用它');
+  assert.strictEqual(X.previewNextBefore(prev, { sid: 'session-other', nodes: [{ seq: 1 }], next: 1 }), 13825,
+    '别的会话的 nextBefore 不许拿来用');
+  assert.strictEqual(X.previewNextBefore({ id: id, nodes: [{ note: 'x' }] }, null), null,
+    '没有 seq 时必须返回 null（不许猜数字）');
+  assert.strictEqual(X.previewNextBefore(null, null), null);
 });
 
 if (extraFailures.length) {

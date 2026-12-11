@@ -301,6 +301,13 @@
       previewEmpty: '这个会话的历史已被压缩修剪掉，读不到事件',
       previewEmptyTitle: '读不到这个会话的事件',
       previewLimited: '只加载了最近的 {n} 条记录（更早的没取）',
+      /* 往回翻过之后不能再说「只加载了最近那 500 条」：已加载数是真的，但还没到底。
+       * 到底（Host 说 hasMore=false 且拿到最后一页）时明说「更早的没有了」，绝不留一个空承诺。 */
+      previewLimitedMore: '已加载 {n} 条记录（从早到晚）· 还有更早的没取',
+      previewLimitedAll: '已加载全部 {n} 条记录 · 更早的没有了',
+      /* 翻页请求本身失败：按钮收起，把原因说在这（degraded 走 previewDegraded） */
+      previewPageFailed: '加载更早的记录失败：{error}',
+      previewPageStuck: '这一页没有更早的记录了（已经到底）',
       timeJustNow: '刚刚',
       timeMinutes: '{n} 分钟前',
       timeHours: '{n} 小时前',
@@ -540,6 +547,10 @@
       previewEmpty: 'This session history was pruned by compaction — nothing to show',
       previewEmptyTitle: 'Cannot read this session events',
       previewLimited: 'Only the latest {n} records were loaded (earlier ones not fetched)',
+      previewLimitedMore: 'Loaded {n} records (oldest first) · earlier ones not fetched yet',
+      previewLimitedAll: 'All {n} records loaded · nothing earlier',
+      previewPageFailed: 'Could not load earlier records ({error})',
+      previewPageStuck: 'That page had no earlier records (reached the beginning)',
       timeJustNow: 'just now',
       timeMinutes: '{n} min ago',
       timeHours: '{n} h ago',
@@ -883,10 +894,108 @@
     return t(lang, 'previewBanner', { id: previewIdLabel(id) });
   }
 
+  /* 预览翻页状态的形状：{ sid, nodes, next, more, loading, dead, reason }。
+   * **隔离方式**：状态里存着它属于哪个会话（sid）。所有读取点（合并进树、横幅计数、翻页按钮）
+   * 都先过 previewPageOf 校验；sid 对不上就当没有 —— 换预览 / 退出预览后即使某次渲染漏清，
+   * 上一个会话的翻页节点也进不了下一个会话的树。 */
+  function previewPageOf(page, sid) {
+    const id = typeof sid === 'string' ? sid.trim() : '';
+    if (!id) return null;
+    if (!page || typeof page !== 'object' || Array.isArray(page)) return null;
+    if (page.sid !== id) return null;
+    return page;
+  }
+
+  /** 该并进树的翻页节点：只在「预览中」且「这份翻页数据属于正在预览的那个会话」时返回，
+   * 否则空数组（preview 为 null / 换成了别的会话 / 坏形状都落到空数组，绝不串会话）。 */
+  function previewPageNodes(preview, page) {
+    const id = previewIdOf(preview);
+    if (!id) return EMPTY;
+    const owned = previewPageOf(page, id);
+    if (!owned || !Array.isArray(owned.nodes) || !owned.nodes.length) return EMPTY;
+    return owned.nodes;
+  }
+
+  /* 翻页请求的 before：优先用 Host 给的 nextBefore（它算得比客户端准）；
+   * 老 Host 不返回 nextBefore 时退回「当前已加载节点里最小的 seq」——这就是「接在最早那条之前」。
+   * 两条都拿不到（没有 seq）→ null，调用方据此把按钮置为不可用，绝不去猜一个数字。 */
+  function previewNextBefore(preview, page) {
+    const id = previewIdOf(preview);
+    if (!id) return null;
+    const owned = previewPageOf(page, id);
+    if (owned && typeof owned.next === 'number' && isFinite(owned.next)) return owned.next;
+    const list = [];
+    if (owned && Array.isArray(owned.nodes)) {
+      for (const n of owned.nodes) list.push(n);
+    }
+    const base = preview && Array.isArray(preview.nodes) ? preview.nodes : EMPTY;
+    for (const n of base) list.push(n);
+    let min = null;
+    for (const node of list) {
+      const seq = historySeqOf(node);
+      if (seq === null) continue;
+      if (min === null || seq < min) min = seq;
+    }
+    return min;
+  }
+
+  /* 合并一页更早的预览数据（纯函数，返回新状态，绝不改入参）。
+   * **不同 sid 不相容**：prev.sid 与本次 sid 不一致时，旧的 nodes 一律丢弃（不 append、不保留）——
+   * 这是「A 的翻页数据绝不能出现在 B 里」的纯函数层保证。
+   * more 与磁盘那条同一规矩：hasMore 严格 true **且** 拿到 nextBefore 才算还有下一页。 */
+  function mergePreviewPage(prev, sid, incoming, nextBefore, hasMore) {
+    const id = typeof sid === 'string' ? sid.trim() : '';
+    if (!id) return null;
+    const base = previewPageOf(prev, id);
+    const oldNodes = base && Array.isArray(base.nodes) ? base.nodes : EMPTY;
+    const nodes = mergeHistoryNodes(oldNodes, Array.isArray(incoming) ? incoming : EMPTY);
+    const nb = typeof nextBefore === 'number' && isFinite(nextBefore) ? nextBefore : null;
+    return {
+      sid: id,
+      nodes: nodes,
+      next: nb,
+      more: hasMore === true && nb !== null,
+      loading: false,
+      dead: false,
+      reason: '',
+    };
+  }
+
+  /** 翻页失败 / 降级：保留已加载的页（读到的部分不丢），只把终态与原因记下来，让按钮收起。 */
+  function previewPageFail(prev, sid, reason) {
+    const id = typeof sid === 'string' ? sid.trim() : '';
+    if (!id) return null;
+    const base = previewPageOf(prev, id);
+    return {
+      sid: id,
+      nodes: base && Array.isArray(base.nodes) ? base.nodes : EMPTY,
+      next: base ? base.next : null,
+      more: false,
+      loading: false,
+      dead: true,
+      reason: typeof reason === 'string' ? reason : 'failed',
+    };
+  }
+
+  /** 预览翻页失败的说明：只在真的失败/降级时返回非空串；
+   * 成功 / 进行中 / 没翻过一律空串（不占位）。degraded 与「没 fetch」复用已有的如实说法。 */
+  function previewPageNoteText(paged, lang) {
+    const p = paged && typeof paged === 'object' && !Array.isArray(paged) ? paged : null;
+    if (!p || p.dead !== true) return '';
+    const L = isLang(lang) ? lang : 'zh';
+    const reason = typeof p.reason === 'string' ? p.reason : 'failed';
+    if (reason === 'degraded') return t(L, 'previewDegraded');
+    if (reason === 'unsupported') return t(L, 'previewNoFetch');
+    if (reason === 'no-seq' || reason === 'no-growth') return t(L, 'previewPageStuck');
+    return t(L, 'previewPageFailed', { error: reason });
+  }
+
   /** 预览的「为什么没有树 / 只给了多少」那一句（横幅里和树区空白处共用同一份判据）。
    * loading / empty / failed（not-found / degraded / unsupported / 其它错误码）都如实说；
-   * ok 且真的被截断时才说「只加载了最近 N 条」，否则空串（不占位）。 */
-  function previewNoteText(preview, lang) {
+   * ok 且真的被截断时才说「只加载了最近 N 条」，否则空串（不占位）。
+   * 第三个参数是**被预览会话的翻页状态**（previewPageOf 同一形状）：翻过页就说实际已加载数，
+   * 到底了说「更早的没有了」—— 没翻页时逐字仍是原来那句「只加载了最近的 N 条」。 */
+  function previewNoteText(preview, lang, page) {
     const id = previewIdOf(preview);
     if (!id) return '';
     const L = isLang(lang) ? lang : 'zh';
@@ -904,6 +1013,12 @@
     if (status === 'ok') {
       const n = Array.isArray(state.nodes) ? state.nodes.length : 0;
       if (n > 0 && (state.truncated === true || state.hasMore === true)) {
+        const owned = previewPageOf(page, id);
+        if (owned && Array.isArray(owned.nodes) && owned.nodes.length > 0) {
+          const loaded = mergeHistoryNodes(owned.nodes, state.nodes).length;
+          if (owned.more === true) return t(L, 'previewLimitedMore', { n: loaded });
+          return t(L, 'previewLimitedAll', { n: loaded });
+        }
         return t(L, 'previewLimited', { n: n });
       }
     }
@@ -3641,6 +3756,7 @@
     '.gt-preview-text { flex:1 1 180px; min-width:0; font-weight:600; word-break:break-word; }',
     '.gt-preview-note { flex:0 1 auto; max-width:100%; color: var(--dsw-alias-label-secondary,#6b7280); word-break:break-word; }',
     '.gt-preview-back { flex:0 0 auto; }',
+'.gt-preview-load { flex:0 0 auto; }',
     '.gt-sessions-preview-open { flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 10px; border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-sessions-preview-note { min-width:0; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
     '.gt-preview-open { flex:0 0 auto; }',
@@ -4051,6 +4167,17 @@
           const previewState = React.useState(null);
           const preview = previewState[0];
           const setPreview = previewState[1];
+          /* 预览会话自己的翻页数据（点「加载更早的事件」补回来的那一串）。
+           * 为什么单独一份 state：diskNodes 属于**当前会话**，预览的是**另一个会话**，
+           * 两者混用会把两个会话的事件画进同一棵树（v1.30.0 注释里的那条硬规矩）。
+           * 隔离方式：① 单独 state，永不与 diskNodes 互相赋值；
+           * ② 状态里带 sid，读的时候一律过 previewPageOf 校验；
+           * ③ 进预览 / 退出预览都把代数 +1 并清空，晚到的响应按代数丢弃（防竞态串会话）。 */
+          const previewPageState = React.useState(null);
+          const previewPage = previewPageState[0];
+          const setPreviewPage = previewPageState[1];
+          const previewPageGenRef = React.useRef(0);
+          const previewIdRef = React.useRef('');
 
           // 导出菜单：点菜单外区域或按 Esc 关闭。只在打开时挂 document 监听，关掉就摘，
           // 不常驻 —— 面板被卸载/重挂时也不会留下野监听。
@@ -4385,6 +4512,24 @@
                 });
                 return;
               }
+              /* 第一页的 nextBefore / hasMore 先记进翻页状态（后续「加载更早」用它当 before）。
+               * 老 Host 不返回 nextBefore 时 previewNextBefore 退回「已加载的最小 seq」；
+               * 两条都拿不到，点击时如实置「没有位置可翻」，绝不猜一个数字。 */
+              if (hasMore) {
+                const seedNext = typeof data.nextBefore === 'number' && isFinite(data.nextBefore)
+                  ? data.nextBefore : null;
+                previewPageGenRef.current += 1;
+                setPreviewPage(function (prev) {
+                  const base = previewPageOf(prev, sid);
+                  return {
+                    sid: sid,
+                    nodes: base && Array.isArray(base.nodes) ? base.nodes : EMPTY,
+                    next: seedNext,
+                    more: true,
+                    loading: false, dead: false, reason: '',
+                  };
+                });
+              }
               finish({
                 status: 'ok', nodes: nodes, totalRecords: totalRecords,
                 hasMore: hasMore, truncated: truncated, reason: '',
@@ -4419,6 +4564,22 @@
            * 预览优先于演示：两者都开时预览说话（进预览时也已经把 demo 关掉了，这里再兜一层）。 */
           const previewActive = previewIdOf(preview) !== '';
           const previewNodes = previewActive && Array.isArray(preview.nodes) ? preview.nodes : EMPTY;
+          // 当前预览会话 id：翻页回调用它判竞态（每帧同步，闭包里读到的永远是最新的那个）
+          previewIdRef.current = previewActive ? previewIdOf(preview) : '';
+          /* 预览会话的翻页节点：sid 对不上就是空数组（previewPageOf 保证），绝不串会话 */
+          const previewPageOwned = previewActive ? previewPageOf(previewPage, previewIdOf(preview)) : null;
+          const previewPageNodesArr = previewActive ? previewPageNodes(preview, previewPage) : EMPTY;
+          const previewPageLoading = !!(previewPageOwned && previewPageOwned.loading === true);
+          // 翻页失败/降级的说明（成功、进行中、没翻过都是空串 → 不占位）
+          const previewPageNote = previewPageNoteText(previewPageOwned, lang);
+          /* 「加载更早」按钮的出现条件：真的在预览 + 第一页说了还有更早（truncated/hasMore）
+           * + 没被判定失败/到底。降级（老 Host / 没 fetch / 请求失败）时按钮收起，原因写在横幅上。 */
+          const previewCanPage = previewActive
+            && String(preview && preview.status ? preview.status : '') === 'ok'
+            && previewNodes.length > 0
+            && (preview.truncated === true || preview.hasMore === true)
+            && !(previewPageOwned && previewPageOwned.dead === true)
+            && !(previewPageOwned && previewPageOwned.more === false);
           const demoData = !previewActive && demo ? getDemoData() : null;
           const sourceNodes = previewActive ? previewNodes : (demo ? demoData.nodes : chatNodes);
           const sourceRunning = previewActive ? EMPTY : (demo ? demoData.runningCalls : chatRunning);
@@ -4452,6 +4613,11 @@
              * 不带这两项，换一个预览对象（节点数/tail 恰好相同）就会撞签、显示上一个会话的树。 */
             previewActive ? 'preview' : 'self',
             previewActive ? previewIdOf(preview) + ':' + String(preview.status || '') : '',
+            /* 预览翻页同样要进签名：翻回来几页必须重建树（同 diskNodes 那两行的道理：
+             * 条数 + 第一条的 seq 兜住「同一页内容变了」） */
+            previewPageNodesArr.length,
+            previewPageNodesArr.length ? String(historySeqOf(previewPageNodesArr[0]) === null ? '' : historySeqOf(previewPageNodesArr[0])) : '',
+            previewPageOwned ? String(previewPageOwned.more === false ? 'end' : 'more') : '',
             nodeArr.length,
             nodeTailSig(nodeArr.length > 1 ? nodeArr[nodeArr.length - 2] : null),
             nodeTailSig(nodeArr.length ? nodeArr[nodeArr.length - 1] : null),
@@ -4479,14 +4645,20 @@
             /* 行数上限：真从磁盘补回历史后，按已加载条数抬档（historyBudget 有硬上限 3000，
              * 防止 DOM 爆掉）；还没补的时候维持原来的降档逻辑（重会话 600 / 常规 1200）。 */
             /* 预览的是**另一个会话**：diskNodes 属于当前会话，绝不能并进来（会画出两个会话混在一起的东西）。 */
+            /* 预览的翻页节点也抬档：翻回多少条就按多少条给行上限（historyBudget 硬上限 3000）。
+             * 没翻页时维持原来的降档逻辑（重会话 600 / 常规 1200），横幅也照旧说「只加载了最近 N 条」。 */
             const rowCap = previewActive
-              ? (heavy ? HEAVY_MAX_ROWS : MAX_ROWS)
+              ? (previewPageNodesArr.length > 0
+                ? historyBudget(previewPageNodesArr.length + nodeArr.length).maxRows
+                : (heavy ? HEAVY_MAX_ROWS : MAX_ROWS))
               : (diskNodes.length > 0
                 ? historyBudget(diskNodes.length).maxRows
                 : (heavy ? HEAVY_MAX_ROWS : MAX_ROWS));
-            /* 磁盘历史在前、实时节点在后：同一 seq 保留实时那份（mergeHistoryNodes 的「已存在优先」） */
+            /* 磁盘历史在前、实时节点在后：同一 seq 保留实时那份（mergeHistoryNodes 的「已存在优先」）。
+             * 预览时**只并它自己那个会话的翻页节点**（previewPageNodesArr 已按 sid 校验），
+             * diskNodes 一行都不并进来 —— 两个会话的事件绝不混进同一棵树。 */
             const treeNodes = previewActive
-              ? sourceNodes
+              ? (previewPageNodesArr.length > 0 ? mergeHistoryNodes(previewPageNodesArr, sourceNodes) : sourceNodes)
               : (diskNodes.length > 0 ? mergeHistoryNodes(diskNodes, sourceNodes) : sourceNodes);
             const built = buildRelayTree(
               treeNodes, sourceRunning, sourceCatalog,
@@ -4618,6 +4790,10 @@
                  * （没在预览时是 null，与「预览没生效」可区分）。 */
                 preview: previewActive ? previewIdOf(preview) : null,
                 previewStatus: previewActive ? String(preview.status || '') : null,
+                /* 预览翻页：真实环境里「点加载更早到底有没有用」只能靠这两个数确认
+                 * （没翻页时是 0 / false，与「翻了但没拿到」可区分）。 */
+                previewPaged: previewPageNodesArr.length,
+                previewPageMore: previewPageOwned ? previewPageOwned.more === true : false,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
@@ -5464,6 +5640,92 @@
             });
           };
 
+          /* 「加载更早的事件」（预览态）：用**被预览会话的 sessionId** + before=当前最早 seq 再拉一页，
+           * 结果只进 previewPage（带 sid），绝不进 diskNodes —— 两个会话的事件不能混进一棵树。
+           * 一次点击只翻一页；失败/降级置 dead 并让按钮收起 + 横幅说明，绝不假装成功。 */
+          const loadPreviewEarlierOnce = function () {
+            const sid = previewIdRef.current;
+            if (!sid) return;
+            const owned = previewPageOf(previewPage, sid);
+            if (owned && (owned.loading === true || owned.dead === true)) return;
+            if (owned && owned.more === false) return;
+            const before = previewNextBefore(preview, previewPage);
+            if (before === null) {
+              /* 没有 seq 就没有 before：这一页之后接不上，如实置终态（不猜数字、不重复请求） */
+              setPreviewPage(function (prev) { return previewPageFail(prev, sid, 'no-seq'); });
+              return;
+            }
+            let fetchFn = null;
+            try {
+              if (typeof fetch === 'function') fetchFn = fetch;
+              else if (typeof window !== 'undefined' && typeof window.fetch === 'function') fetchFn = window.fetch;
+            } catch (err) { fetchFn = null; }
+            if (!fetchFn) {
+              setPreviewPage(function (prev) { return previewPageFail(prev, sid, 'unsupported'); });
+              return;
+            }
+            const gen = previewPageGenRef.current + 1;
+            previewPageGenRef.current = gen;
+            /* 代数 + 当前预览 id 双条件：换会话 / 退出预览后，飞在路上的旧响应一律丢弃 */
+            const alive = function () {
+              return gen === previewPageGenRef.current && previewIdRef.current === sid;
+            };
+            setPreviewPage(function (prev) {
+              const base = previewPageOf(prev, sid);
+              return {
+                sid: sid,
+                nodes: base && Array.isArray(base.nodes) ? base.nodes : EMPTY,
+                next: base ? base.next : null,
+                more: true, loading: true, dead: false, reason: '',
+              };
+            });
+            const url = '/git-tree/history?sessionId=' + encodeURIComponent(String(sid))
+              + '&before=' + encodeURIComponent(String(before))
+              + '&limit=' + PREVIEW_PAGE_LIMIT;
+            let req = null;
+            try {
+              req = fetchFn(url, { credentials: 'same-origin' });
+            } catch (err) {
+              if (alive()) setPreviewPage(function (prev) { return previewPageFail(prev, sid, 'failed'); });
+              return;
+            }
+            if (!req || typeof req.then !== 'function') {
+              if (alive()) setPreviewPage(function (prev) { return previewPageFail(prev, sid, 'failed'); });
+              return;
+            }
+            req.then(function (res) {
+              if (!res || res.ok !== true) {
+                const code = res && typeof res.status === 'number' ? res.status : 0;
+                throw new Error(code ? 'HTTP ' + code : 'bad-response');
+              }
+              return res.json();
+            }).then(function (data) {
+              if (!alive()) return;
+              if (data && data.degraded === true) {
+                setPreviewPage(function (prev) { return previewPageFail(prev, sid, 'degraded'); });
+                return;
+              }
+              if (!data || data.ok !== true || !Array.isArray(data.nodes)) {
+                setPreviewPage(function (prev) { return previewPageFail(prev, sid, 'bad-json'); });
+                return;
+              }
+              setPreviewPage(function (prev) {
+                const base = previewPageOf(prev, sid);
+                const prevLen = base && Array.isArray(base.nodes) ? base.nodes.length : 0;
+                const merged = mergePreviewPage(prev, sid, data.nodes, data.nextBefore, data.hasMore);
+                /* Host 说还有、这一页却没带来任何新记录 = 翻不动了：置终态，别让人对着死按钮反复点 */
+                if (merged && merged.nodes.length <= prevLen) {
+                  return previewPageFail(prev, sid, 'no-growth');
+                }
+                return merged;
+              });
+            }).catch(function (err) {
+              if (!alive()) return;
+              const msg = err && typeof err.message === 'string' ? err.message : 'failed';
+              setPreviewPage(function (prev) { return previewPageFail(prev, sid, msg); });
+            });
+          };
+
           // 卸载时清掉「加载中」复原定时器，别让回调打到已卸载的组件上
           React.useEffect(function () {
             return function () {
@@ -5878,6 +6140,10 @@
             setFocusLane(null);
             setDemo(false);
             setOlderDead(false);
+            /* 换了一个预览对象：上一个会话的翻页数据立即作废 ——
+             * 代数 +1 让晚到的响应被丢弃，state 置空让横幅/树回到「还没翻页」。 */
+            previewPageGenRef.current += 1;
+            setPreviewPage(null);
           };
 
           /** 返回当前会话的实时树：只清预览，不写盘、不切会话、不动会话状态。 */
@@ -5886,6 +6152,9 @@
             setQuery('');
             setSelected(null);
             setFocusLane(null);
+            /* 退出预览同样清干净：删完预览再预览别的会话时，别的会话不可能捡到这一份 */
+            previewPageGenRef.current += 1;
+            setPreviewPage(null);
           };
 
           /* 会话详情区的「看树」入口：选中一行之后才出现（放在列表外，所以不会误触，
@@ -6439,9 +6708,26 @@
                   title: previewIdOf(preview),
                   'data-session': previewIdOf(preview),
                 }, previewBannerText(preview, lang)),
-                previewNoteText(preview, lang)
+                previewNoteText(preview, lang, previewPage)
                   ? h('span', { className: 'gt-preview-note', 'data-gt': 'preview-note' },
-                    previewNoteText(preview, lang))
+                    previewNoteText(preview, lang, previewPage))
+                  : null,
+                /* 预览态的「加载更早的事件」：用被预览会话的 sessionId 翻页。
+                 * 翻不动 / 老 Host / 没 fetch → 按钮不出现，原因由下面那条 note 如实说。 */
+                previewCanPage
+                  ? h('button', {
+                    className: 'gt-btn gt-preview-load',
+                    type: 'button',
+                    'data-gt': 'preview-load-earlier',
+                    'aria-label': previewPageLoading ? tt('btnLoading') : tt('btnLoadEarlier'),
+                    title: previewPageLoading ? tt('btnLoading') : tt('btnLoadEarlier'),
+                    'aria-disabled': previewPageLoading ? 'true' : undefined,
+                    disabled: previewPageLoading === true,
+                    onClick: loadPreviewEarlierOnce,
+                  }, previewPageLoading ? tt('btnLoading') : tt('btnLoadEarlier'))
+                  : null,
+                previewPageNote
+                  ? h('span', { className: 'gt-preview-note', 'data-gt': 'preview-page-note' }, previewPageNote)
                   : null,
                 h('button', {
                   className: 'gt-btn gt-preview-back',
@@ -6488,7 +6774,7 @@
                       /* 预览读不到 / 读空：说清是哪一种，绝不落到「开始一次对话后…」那句假话上。 */
                       ? h('div', { className: 'gt-empty', 'data-gt': 'preview-empty-state' },
                           h('b', null, tt('previewEmptyTitle')),
-                          h('span', null, previewNoteText(preview, lang) || tt('previewEmpty')))
+                          h('span', null, previewNoteText(preview, lang, previewPage) || tt('previewEmpty')))
                       : searchActive
                       // 0 命中：给一行说明 + 清空入口，否则用户以为树坏了
                       ? h('div', { className: 'gt-empty' },
@@ -7061,6 +7347,13 @@
       previewNoteText: previewNoteText,
       previewOpenRow: previewOpenRow,
       PREVIEW_PAGE_LIMIT: PREVIEW_PAGE_LIMIT,
+      // 预览会话的往回翻页（previewPage 的合并/隔离/文案）：纯函数给自测直接打
+      previewPageOf: previewPageOf,
+      previewPageNodes: previewPageNodes,
+      previewNextBefore: previewNextBefore,
+      mergePreviewPage: mergePreviewPage,
+      previewPageFail: previewPageFail,
+      previewPageNoteText: previewPageNoteText,
       burnLevel: burnLevel,
       formatPressure: formatPressure,
       relativeTime: relativeTime,
