@@ -2,6 +2,41 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.54.0] - 2026-12-12
+
+这一版新增一个**排序维度** `userMessageShare`（用户消息占比，en `user message share`）：用户消息条数 ÷ 事件总数。已发布的指标都在量「多长 / 多密 / 多贵 / 在读写什么」，**没有一条回答「这个会话是人在推，还是 agent 在自己跑」**——同样是 2000 条事件，有的会话里用户说了 800 句（频繁对话、短来回），有的只说了 2 句（agent 长时间自主执行）。它的 `0` 与其它指标**方向相反**：那是真实的零（全自动会话），不是「没量到」。
+
+### Added
+
+- **新字段 `userMessageShare` = 用户消息条数 ÷ 事件总数**（`index.js` 的 `userMessageShareOf`）：**4 位小数**；`events <= 0`（分母无定义）、条数为负（坏数据，不是「少于零条消息」）、参数非有限数一律 `null`，除法之后还有一行 `Number.isFinite` 双保险。**唯一的例外是 `userMessageCount === 0` → 返回 `0`**：那是真实观测（会话里确实一条用户消息都没有），不是缺失。
+- **为什么是 4 位小数**：这个量 p50 约 `0.0231`、p10 约 `0.0141`、最小 `0.0109` —— 2 位会压成 `0.01` / `0.02` / `0.03` 几个粗糙档位，359 个不同取值的分辨力全丢；4 位时 `0.0515` 与 `0.0511` 能分开。对照 v1.51.0（`docs/ARCHITECTURE.md` 第 58 节）的教训：**小数位取决于分布，不取决于惯例**。
+- **同一趟扫描，零额外读盘、不依赖 usage**：`user/message` 记录在 `makeCounter` 里解析一次，同时喂会话标题与条数，分母就是同一趟数出来的 `records` —— 所以**没有 usage 的老会话照样能算**，覆盖率因此是 100%。
+- **`SESSION_SORT_KEYS` 从 12 个变 13 个**：`sort=userMessageShare` 可排，`null` 与其他被比较字段一致排末尾（`desc` / `asc` 都是）。Host 与客户端两份表必须逐字一致，由 278 号断言强制。
+- **已接进 v1.52.0 的条件值格**：按它排序时行上显示这个值（`用户消息占比 0.0515`，en `user msg share 0.0515`），**补零到 4 位**、**真实的 0 显示 `0.0000`**；不按它排序时不显示，`420px` 以下整格隐藏。
+- **`docs/APPS.md` 新增「`userMessageShare`：这个会话是人在推还是 agent 在跑」一节**：公式、三类 `null`、零值语义、值格可见性、与相邻指标的区别表，以及实测（覆盖率 100.0%、359 个不同取值、众数占比 1.2%、max |ρ| = 0.2523）。
+- **`docs/ARCHITECTURE.md` 新增第 60 节「同一个 `0`，在两条指标上不是一回事」**：为什么「算不出来就给 `null`」管不到零值的含义、为什么容易搞反、以及怎么把零值语义钉在回退验证里。
+
+### Changed
+
+- **`docs/APPS.md` 的排序键表从「共 12 个」改成「共 13 个」**，并把 `userMessageShare` 补进那张表；`sessions[]` 投影那一行补上这个字段、口径指针，以及「它的 `0` 是真实观测」这条与其它三条相反的语义。
+- **文案只描述占比，不评价**：标签 zh `用户消息占比` / en `user message share` —— **绝不用「自主性」「依赖度」「人机协作度」**，因为**比例低不代表坏**（长时间自主执行可能正是效率高的表现，比例高也可能只是一直在重启对话）。
+- **只改文档**：本节动 `docs/APPS.md` / `docs/ARCHITECTURE.md` / `README.md` / `CHANGELOG.md` 四个文件。`client.js` / `index.js` / `test/logic.mjs` / `test/apps-host.mjs` 的改动是实现方的；`package.json` / `scripts/*` 一行未动。
+- **`README.md` 同步值格数字（三个 → 四个）**：中文「界面」一段、「已知限制」一条以及英文对应段（`Sort by it, see it.`）原来都还写「三个 / three」，已改成四个，并把 `用户消息占比`（en `user msg share`）补进列表与示例（`用户消息占比 0.0515`）；同时点明它的 `0` 是**真实观测**（全自动会话一条用户消息都没有）、显示成 `0.0000`，不适用「没显示 = 没量到」。⚠️ 上面那条「只改文档：…`README.md` 一行未动」说的是那一趟纯文档 pass 的范围，本版最终 HEAD 上 README 已随之更新，以本条为准。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据全 PASS，`RESULT=passed`，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 60 节后重跑仍全绿）。
+- 结构自检：`[1.54.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/APPS.md` 含 `userMessageShare` 且不再出现「共 12 个」；`docs/ARCHITECTURE.md` 含「不是一回事」（三条 `node -e`，各 exit 0）。
+- **只读核对实现，不改代码**：`userMessageShareOf` 的判空顺序、`userMessageShareText` 的反向可见性、`.gt-session-sortval` 与 `@container (max-width: 420px)` 都写在 `index.js` / `client.js`，本版只按它们改文档。
+- **不在本节验证范围内**：host 348 ok / 0 FAIL（337 → +11）与 client extras 348/348（345 → +3）是实现方声明的数字，本节不代为背书；**按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`**。
+
+### 已知限制
+
+- **`userMessageShare` 的 `0` 是真实零**（全自动会话：一条用户消息都没有），与其它 12 个排序键的 `0` 语义相反 —— 读这个数之前先确认这一点，否则会把它当成「没量到」。
+- **它只数 `user/message` 这一个 type**：系统消息、工具结果、`turn/*` 事件都进分母（它们都是事件），但**都不进分子**。
+- **比例低不代表坏** —— 长时间自主执行可能正是效率高的表现；比例高也可能只是一直在重启对话。
 ## [1.53.0] - 2026-12-12
 
 这一版**只改文档**，不改一行代码：v1.52.0 已经给三个新指标（`eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio`）加了条件值格，但 `docs/APPS.md` 的第 235 行仍写着「只出现在排序键里，会话行上不显示数值」，三个指标的详细小节也各自写着「会话行上不显示这个数」。文档滞后于实现，属「文档存在 != 文档准确」的同类问题。
