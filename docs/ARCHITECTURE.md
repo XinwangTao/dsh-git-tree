@@ -399,3 +399,24 @@ burn = 100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions + 0.2*tool
 ### 一个被数据否掉的点子
 
 这一版最初要做「横向整合视图」：把压缩、派发、耗时交叉，回答「这个会话为什么慢」。先测相关性 —— 并行度 vs 中位回合耗时 `r = 0.029`（n=12），派发次数 vs 中位回合耗时 `r = −0.199`（n=14）。两个系数都接近零，任何「因为并行度低所以慢」的结论都是编的，所以这个视图没写。**先证明再实现，测不出信号就不做** —— 这比功能本身更能说明取舍标准。
+## 19. 覆盖率体检：用 Node 内置 V8 coverage / Coverage health check
+
+第 12–18 节都在回答「加什么」，这一版反过来先问「哪行代码从来没被执行过」。方法是 Node 内置的 `NODE_V8_COVERAGE`，**不装 c8**。这个仓库的约定是零依赖（`package.json` 里没有 `dependencies`），为看一次覆盖率引一棵依赖树不划算 —— V8 那层本来就在 Node 里。
+
+```text
+NODE_V8_COVERAGE=<绝对路径> node test/logic.mjs
+→ 该目录下写出若干 coverage-*.json（V8 原始格式，不是 lcov）
+```
+
+**那个坑：必须是绝对路径，而且得是 Node 能识别的本机形式。** 本机 shell 是 MSYS，`pwd -W` 不存在，要用 `cygpath -w` 把 `/d/...` 换成盘符路径再传进去；塞进 POSIX 路径，Node 会在当前目录下建一个名字带斜杠的怪文件，或者干脆什么都不写。这一步已经封在 `scripts/coverage.mjs` 里，手工跑时记得。
+
+实测（跑 `test/logic.mjs` / `test/apps-host.mjs` / `test/examples.mjs`）：
+
+```text
+index.js    函数 115，从未执行 12（10%）
+client.js   函数 385，从未执行 119（31%）
+```
+
+**关键判断：`client.js` 那 31% 是正常的，别当 KPI 刷。** 它大半是 React 事件处理器，要在真浏览器里点击才触发；现有冒烟测试是把清单渲染进 vm 再看 HTML 字符串，那一层永远够不到。把比例压下去只能写一堆为覆盖率服务的断言。真正有信息量的是 `index.js` 的 10%，其中两条是真盲区（安全侧的 `openUrl` scheme 白名单、`toolArgsRaw` 的 `data.args` 对象兜底），已各补一条测试。
+
+最后一条边界：**这个脚本不是闸门。** 不设阈值、不因覆盖率下降返回非零。覆盖率是随重构大幅波动的量，一旦设成门禁，第一次重构就会有人去删测试；体检报告是给写代码的人看的，不是给 CI 判红用的。

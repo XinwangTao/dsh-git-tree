@@ -2,6 +2,62 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.12.0] - 2026-12-11
+
+这一版**没有新功能**。它的起点是一件不太好看的事：连续三个「下一步该做什么」的候选，全被真实数据否决了，一行界面都没写。
+
+### 三个被数据否决的方向
+
+| 候选 | 实测 | 否决理由 |
+| --- | --- | --- |
+| 按项目分组 | 8 个项目组里只有 2 个真承载工作（605 / 164 个会话），另两个各 ≤3 个 | 做出来就是一张两行的表 |
+| 覆盖缺口提示 | 原假设「用户不知道 773 个会话只统计了 200 个」**是错的** | `sessionsShown` 已经在显示「显示 N / 共 773」，`sessions-partial` / `sessions-missing` 都已存在 |
+| 工具密集度 | 73 个取值，与 `pressure` 相关 −0.125（不冗余） | **被子 Agent 会话污染**：子 Agent 平均 14.7、最高 26.4；主会话平均 12.9、最高 16.7 |
+
+另外两个方向是用测量排除的，不是猜的：**性能** —— `buildRelayTree` 在 10000 个节点下只要 4.8ms，不是瓶颈；**安全** —— `sessionId` 已有 `SESSION_ID_RE = /^[A-Za-z0-9._-]+$/` 白名单 + `resolve().startsWith(root + sep)` 前缀比对，路径穿越已经防住。
+
+### 换了方法：去看「哪些代码从没被执行过」
+
+零依赖（Node 内置的 `NODE_V8_COVERAGE`，没有装 c8）实测：
+
+```text
+index.js    函数 115，从未执行 12（10%）
+client.js   函数 385，从未执行 119（31%）
+```
+
+`client.js` 的 31% 是正常的 —— 大半是 React 事件处理器，vm 冒烟测试里跑不到，不值得当 KPI 去压。`index.js` 的 12 个里有两个是真盲区：
+
+- **`openUrl` 的 scheme 白名单（安全）**：`docs/SECURITY.md` 把「任意 http(s) 页面被打开」列为资产，唯一防线就是 `if (!/^https?:\/\//i.test(url)) return false` 这一行 —— **它从未被测试执行过**。有人把这行重构掉，`file://` 或 `javascript:` 就会被当成「打开网页」执行，而没有任何测试会变红。根因是 fixture 里 url 类 app 没有 `projects`，永远走不到那里。
+- **`toolArgsRaw` 的 `data.args` 对象兜底**：真实数据走 `data.arguments`（JSON 字符串），所以 `data.args` 是对象时那行 `safeStringify(data.args)` **一次没跑过**。
+
+### Added
+
+- **没有新增任何面向用户的指标或字段**：`/git-tree/*` 的路由、请求参数、响应结构、面板全部不变。这一版是工程改进，不是功能。
+- **`scripts/coverage.mjs`**（新，零依赖）：跑三个测试，再用 V8 coverage 报出 `index.js` / `client.js` 的「从未执行函数」清单。**它明确不是 CI 闸门** —— 不设阈值，覆盖率不达标也不返回非零。是体检，不是门禁。
+- **`npm run coverage`**：上面这个脚本的包命令。
+
+### Changed
+
+- **测试**：补了两条 —— `openUrl` 的 scheme 白名单（`file://` / `javascript:` 必须 400 `bad-target`，`https://` 正常 200）、`toolArgsRaw` 的 `data.args` 对象兜底。属实现侧，本节不声明它们是否全绿。
+- **文档**：`docs/ARCHITECTURE.md` 新增第 19 节「覆盖率体检：用 Node 内置 V8 coverage」，写清为什么不用 c8、`NODE_V8_COVERAGE` 的路径坑、实测数字，以及「`client.js` 的高比例是正常的」这条判断。
+- **版本号**：`package.json` 从 `1.11.0` 升到 `1.12.0`。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "const p=require('./package.json'); console.log(p.version, p.scripts.coverage)"` → `1.12.0 node scripts/coverage.mjs`。
+- 文档自检：`CHANGELOG.md` 含 `[1.12.0]` 段且位于 `[1.11.0]` 之前；`docs/ARCHITECTURE.md` 含「覆盖率体检」一节。
+- 本节只记录文档与版本号的改动。`scripts/coverage.mjs` 的实现、补的两条测试、以及「注释掉正则守卫后新断言会变红」那次回退验证都属实现侧，不在本节声明，也没有为它们编造截图。
+
+### 已知限制
+
+- **`client.js` 的 31% 不适合降到接近 0**：React 事件处理器要在真浏览器里点击才触发。把它当指标刷，只会写出一堆为覆盖率而测的断言。
+- **它只测「函数跑过没有」，不测「跑得对不对」**：一个函数被执行过，不代表它的边界都被验证过。
+- **补的两条测试只锁住这两条防线**：`openUrl` 的白名单、`data.args` 的兜底不会被静默删掉；别处的盲区还没扫。
+- **发布流程还差一步**：`npm run changelog` 的 F3 判据要求「CHANGELOG 顶部版本 == `package.json` == 最新 git tag」，本仓库最新 tag 还是 `v1.9.0`，在 `v1.12.0` tag 打上之前这条会红。这是 tag 缺口，不是文档缺口。
+
+---
+
 ## [1.11.0] - 2026-12-11
 
 这一版原本的题目是**横向整合视图**：把压缩、派发、耗时三个指标交叉起来，回答「这个会话为什么慢」。**在写任何界面之前，先测了相关性** —— 并行度 vs 中位回合耗时 `r = 0.029`（n=12），派发次数 vs 中位回合耗时 `r = −0.199`（n=14）。两个系数都接近零，任何「因为并行度低所以慢」的结论都是编出来的，所以这个点子被放弃，一行界面都没写。

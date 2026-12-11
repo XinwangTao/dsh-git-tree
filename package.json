@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-git-tree",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "private": true,
   "type": "module",
   "description": "Lancer-style GitTree event graph in the DSH right sidebar: colored swim lanes, subagent fork beams, per-event glyphs, a launchable app toolbar, keyboard error navigation, and JSON export of the captured events.",
@@ -56,6 +56,7 @@
     "test:examples": "node test/examples.mjs",
     "pii": "node scripts/pii-scan.mjs",
     "changelog": "node scripts/check-changelog-completeness.mjs",
+    "coverage": "node scripts/coverage.mjs",
     "verify:live": "node scripts/verify-live.mjs",
     "verify:live:json": "node scripts/verify-live.mjs --json",
     "verify:history": "node scripts/verify-history-real.mjs",
