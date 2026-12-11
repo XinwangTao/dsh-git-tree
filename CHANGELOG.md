@@ -2,6 +2,48 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.19.0] - 2026-12-11
+
+这一版只改**文案**：会话面板底部原本承诺「Enter 打开」一个会话，而这个动作**做不到** —— DSH 没有切换会话的接口。
+
+原文案：
+
+```text
+点一行选中 · j/k 移动 · Enter 打开
+Click a row to select · j/k to move · Enter to open
+```
+
+`openSessionRow` 的实现只有一句 `setSessSel(id || null)`：它只选中，不打开。按 Enter 之后唯一多出来的是一行派发摘要（「派发 N 次 · N 批 · 并行 N% · 最大并发 N」），会话本身不会打开，也没有任何提示 —— 用户按了没反应，很容易读成「插件坏了」，而真相是「这个功能从来不存在」。
+
+实现一行没动 —— 这不是功能缺陷，是**承诺与能力不符**。
+
+### Added
+
+- 本版没有新增脚本、接口或字段：只改会话面板的底部文案（中英各一条），加上文档与版本号。
+
+### Changed
+
+- **会话面板底部文案改成它真正做的事**：`STRINGS.zh.sessionsFoot` → `点一行看派发结构 · j/k 移动`；`STRINGS.en.sessionsFoot` → `Click a row for its dispatch stats · j/k to move`。中英同步改，键集不变（第 8 节第 5 条不变量）。
+- **`openSessionRow` 保持原样**：仍然只 `setSessSel`，没有新造「切会话」的路径。原作者的取舍是对的 —— 找不到已验证的接口就只高亮并写注释；错的是没同步改文案。
+- **`docs/ARCHITECTURE.md` 新增第 28 节「不可能的动作不要写进文案」**：根因（DSH 无切换会话接口、`sidebarRight.openTab` 只开插件自己的标签）、原取舍为何正确、实测（选中后只多一行派发摘要）、一条判断（「做不到」可接受，「让人以为能做到」不可接受），以及可复用的规则（降级必须同时降级文案）。
+- **`package.json` 从 `1.18.0` 升到 `1.19.0`**（只动 `version`，别的键一个没动）。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.19.0`。
+- 文档自检：`CHANGELOG.md` 含 `[1.19.0]` 段且位于 `[1.18.0]` 之前；`docs/ARCHITECTURE.md` 含「不可能的动作」一节。
+- 文档自检：`git diff -- package.json` 只有 `version` 一行改动，别的键一个没动。
+- **本节不声明「测试通过」**：本版改的是文案、文档与版本号；`npm test` 未在本机运行（并发改动期间有锁），`STRINGS` 中英键集不变由实现方另行验证。
+
+### 已知限制
+
+- **会话面板仍然不能切换会话**：DSH 没有这个接口，本版只是把文案改对了。等 DSH 提供切换会话的入口后再实现真正的「打开」；在那之前按 Enter 的效果就是「选中这一行、显示它的派发结构」。
+- **`Enter` 键位保留**：它现在做的事和点击一行完全相同，没有新增行为。去掉它会同时破坏「j/k + Enter 与树视图同一套键位」的一致性，所以先留着。
+- **这类缺口测试抓不到**：代码完全按设计工作，断言全绿也不代表文案没说假话。只能靠人工核对「文案里的每个动词都能在实现里找到对应动作」。
+
+---
+
 ## [1.18.0] - 2026-12-11
 
 这一版是 v1.17.0 用户反馈「子 agent 的颜色都淡了」的**收尾**：同一句话里只剩最后一处没修 —— 子 agent 运行时那道**光束**。
