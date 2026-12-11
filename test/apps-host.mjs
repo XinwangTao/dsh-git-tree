@@ -1357,6 +1357,150 @@ ok('stats 的 session 里也有 callDensityTrend=5（与清单同一份投影）
   trendStats.status === 200 && (trendStats.body.session || {}).callDensityTrend === 5,
   JSON.stringify((trendStats.body || {}).session))
 
+// ===== 调用间隔变异系数 callGapCv = 相邻调用「隔了多少条事件」的离散度 =====
+/* 为什么单独造一组：callDensityTrend 是**方向量**（越跑越密还是越疏），这一条是**离散量**
+ * （整体波动有多大）。两个会话可以同为加速，一个机械地每 N 条调一次、一个忽而连发忽而长歇。
+ * 全部纯 .jsonl（不依赖 zstd，Node 20 上也能跑）。手算对照 —— ⚠️ 这里用**总体**标准差（除 n）：
+ *   这 n 个间隔就是该会话的全部间隔，不是从更大总体里抽的样本，除 n-1 会凭空放大离散度。
+ *   gap-246    调用在第 0/2/6/12 条事件 → 间隔 [2,4,6]，均值 4，
+ *              总体标准差 sqrt(((2-4)²+(4-4)²+(6-4)²)/3) = sqrt(8/3) ≈ 1.633 → CV ≈ 0.408
+ *   gap-equal  调用在第 0/3/6/9   → 间隔 [3,3,3] → 0（真实零：机械式节奏，不是 null）
+ *   gap-burst  调用在第 0/1/2/10/11/12 → 间隔 [1,1,8,1,1]，均值 2.4、标准差 2.8 → 1.167
+ *   gap-small  调用在第 0/1/5/6 → 间隔 [1,4,1]，均值 2、标准差 sqrt(2) → 0.707
+ *              （records 只有 7：用来证明排序真的按 callGapCv，不是按 burn ——
+ *                它的 burn 最低，CV 却排第二）
+ *   gap-consec 0/1/2 三个连着的 tool/call → 间隔 [1,1] → 0（「连着调」的平均间隔是 1，不是 0）
+ *   gap-two    2 次调用（只有 1 个间隔）→ null；gap-one 1 次调用 → null */
+const GAP_ROOT = join(FIXTURE_DIR, 'sessions-gap')
+const GAP_PROJECT = join(GAP_ROOT, '--gap-project--')
+/** 造 events 条事件，positions 里列出的下标是 tool/call，其余用 step/start 占位（同样计入事件）。 */
+const gapRecords = (positions, events) => {
+  const set = new Set(positions)
+  const rows = []
+  for (let i = 0; i < events; i += 1) {
+    rows.push(set.has(i) ? { type: 'tool/call', data: { name: 'pwsh' } } : { type: 'step/start', data: {} })
+  }
+  return rows
+}
+const GAP_SESSIONS = [
+  ['gap-246', [0, 2, 6, 12], 13, 7000],
+  ['gap-equal', [0, 3, 6, 9], 10, 6000],
+  ['gap-burst', [0, 1, 2, 10, 11, 12], 13, 5000],
+  ['gap-small', [0, 1, 5, 6], 7, 4000],
+  ['gap-consec', [0, 1, 2], 3, 3000],
+  ['gap-two', [0, 5], 6, 2000],
+  ['gap-one', [3], 4, 1000],
+]
+mkdirSync(GAP_PROJECT, { recursive: true })
+for (const [id, positions, events, ago] of GAP_SESSIONS) {
+  writePlainSession(join(GAP_PROJECT, id), gapRecords(positions, events), new Date(NOW - ago))
+}
+process.env.GITTREE_SESSIONS_ROOT = GAP_ROOT
+mod.resetSessionsCache()
+
+const gapRes = await call('/git-tree/sessions')
+const gapRows = (gapRes.body || {}).sessions || []
+const gapById = Object.fromEntries(gapRows.map(s => [s.id, s]))
+const gapIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// G1) 字段契约：7 行都**有**这个键（不是缺省 undefined），类型只允许 number|null，数值都只有 3 位小数
+ok('每行都有 callGapCv(number|null) 键，数值都只有 3 位小数',
+  gapRows.length === 7
+  && gapRows.every(s => Object.prototype.hasOwnProperty.call(s, 'callGapCv')
+    && (s.callGapCv === null || typeof s.callGapCv === 'number'))
+  && gapRows.every(s => s.callGapCv === null || Math.round(s.callGapCv * 1000) / 1000 === s.callGapCv),
+  JSON.stringify(gapRows.map(s => s.id + ':' + s.callGapCv)))
+
+// G2) 手算对照：[2,4,6] → 均值 4、总体标准差 sqrt(8/3) → 0.408（不是 0.41 / 0.4 / 0.4）
+ok('间隔 [2,4,6]（第 0/2/6/12 条事件）→ callGapCv === 0.408（总体标准差手算对照）',
+  (gapById['gap-246'] || {}).records === 13
+  && (gapById['gap-246'] || {}).toolCalls === 4
+  && (gapById['gap-246'] || {}).callGapCv === 0.408,
+  JSON.stringify(gapById['gap-246']))
+
+// G3) 全部间隔相等 → **真实 0**（机械式节奏），不是 null、不是 -0
+ok('间隔全相等（[3,3,3]）→ callGapCv === 0（真实零，不是 null）',
+  (gapById['gap-equal'] || {}).callGapCv === 0
+  && Object.is((gapById['gap-equal'] || {}).callGapCv, 0),
+  JSON.stringify(gapById['gap-equal']))
+
+// G4) 阵发式：间隔 [1,1,8,1,1] → 1.167（3 位小数，不是 1.17 / 1.1666…）
+const gapBurst = (gapById['gap-burst'] || {}).callGapCv
+ok('间隔 [1,1,8,1,1] → callGapCv === 1.167（3 位小数，不是 1.17）',
+  gapBurst === 1.167 && gapBurst !== 1.17,
+  JSON.stringify(gapById['gap-burst']))
+
+// G5) 间隔数 < 2（toolCalls < 3）→ null：1 个间隔没有离散度可言
+ok('toolCalls < 3（2 次 / 1 次调用）→ callGapCv === null',
+  (gapById['gap-two'] || {}).toolCalls === 2 && (gapById['gap-two'] || {}).callGapCv === null
+  && (gapById['gap-one'] || {}).toolCalls === 1 && (gapById['gap-one'] || {}).callGapCv === null,
+  JSON.stringify({ two: gapById['gap-two'], one: gapById['gap-one'] }))
+
+// G6) 三个连着的 tool/call：间隔 [1,1] → 0（「连着调」意味着每隔 1 条事件，不是 0 条）
+ok('三个连着的 tool/call（间隔 [1,1]）→ callGapCv === 0',
+  (gapById['gap-consec'] || {}).callGapCv === 0,
+  JSON.stringify(gapById['gap-consec']))
+
+// G7) ⚠️ 平均间隔 0 → null（分母为 0）：绝不返回 0 / Infinity。
+/* 当前用事件下标做位置，下标严格递增，所以真实流里平均间隔 >= 1；
+ * 这里直接打纯函数（位置重复 = 多个 tool/call 落在同一位置），钉死函数契约 ——
+ * 将来若改用 record.seq（多文件拼接时可能重复），这条就是真实可达的路径。 */
+const gapZeroMean = [mod.callGapCvOf([5, 5, 5]), mod.callGapCvOf([0, 0, 0])]
+ok('平均间隔 0 → callGapCv === null（不是 0、不是 Infinity）',
+  gapZeroMean.every(v => v === null),
+  JSON.stringify(gapZeroMean))
+
+// G8) 纯函数边界：非数组 / 空 / 单点 / 两点 / 非有限元素 / 字符串元素 → null（算不出来，不伪造）
+const gapBad = [
+  mod.callGapCvOf(null), mod.callGapCvOf(undefined), mod.callGapCvOf([]),
+  mod.callGapCvOf([0]), mod.callGapCvOf([0, 5]), mod.callGapCvOf([0, 1, NaN]),
+  mod.callGapCvOf([0, 1, Infinity]), mod.callGapCvOf(['0', '1', '2']),
+]
+ok('callGapCvOf 边界：坏输入一律 null（非数组/空/单点/两点/NaN/Infinity/字符串）',
+  gapBad.every(v => v === null),
+  JSON.stringify(gapBad))
+
+// G9) ⚠️ 直接断言返回值不是 Infinity / NaN：清单与纯函数两条路都不许漏出去
+const gapNumeric = gapRows.map(s => s.callGapCv).filter(v => v !== null)
+ok('callGapCv 绝不出 Infinity / NaN（清单 5 个数值 + 纯函数结果全部有限）',
+  gapNumeric.length === 5
+  && gapNumeric.every(v => Number.isFinite(v))
+  && [mod.callGapCvOf([0, 2, 6, 12]), mod.callGapCvOf([0, 1, 2, 10, 11, 12])]
+    .every(v => Number.isFinite(v)),
+  JSON.stringify(gapNumeric))
+
+// G10) 排序键真的生效（降序）：1.167 → 0.707 → 0.408 → 0（两个）→ null 在末尾。
+/* gap-small 的 records 只有 7、burn 最低，CV 却排第二 —— 这一条证明排序按的是 callGapCv
+ * 而不是回落成了默认的 burn。 */
+const gapDesc = await call('/git-tree/sessions?sort=callGapCv&order=desc')
+const gapDescIds = gapIds(gapDesc.body)
+ok('sort=callGapCv&order=desc：1.167 → 0.707 → 0.408 → 0 → 0，两个 null 在末尾',
+  gapDesc.status === 200
+  && gapDescIds[0] === 'gap-burst' && (gapById[gapDescIds[0]] || {}).callGapCv === 1.167
+  && gapDescIds[1] === 'gap-small' && (gapById[gapDescIds[1]] || {}).callGapCv === 0.707
+  && gapDescIds[2] === 'gap-246' && (gapById[gapDescIds[2]] || {}).callGapCv === 0.408
+  && new Set(gapDescIds.slice(3, 5)).size === 2
+  && gapDescIds.slice(3, 5).every(id => (gapById[id] || {}).callGapCv === 0)
+  && gapDescIds.slice(5).every(id => (gapById[id] || {}).callGapCv === null),
+  gapDescIds.join(','))
+
+// G11) 升序时 null 仍然在末尾（不能被当成最小值排到最前）
+const gapAsc = await call('/git-tree/sessions?sort=callGapCv&order=asc')
+const gapAscIds = gapIds(gapAsc.body)
+ok('sort=callGapCv&order=asc：0 → 0 → 0.408 → 0.707 → 1.167，null 仍在末尾',
+  gapAscIds.length === 7
+  && new Set(gapAscIds.slice(0, 2)).size === 2
+  && gapAscIds.slice(0, 2).every(id => (gapById[id] || {}).callGapCv === 0)
+  && gapAscIds[2] === 'gap-246' && gapAscIds[3] === 'gap-small' && gapAscIds[4] === 'gap-burst'
+  && gapAscIds.slice(5).every(id => (gapById[id] || {}).callGapCv === null),
+  gapAscIds.join(','))
+
+// G12) /stats 与清单走同一份投影（publicSession），字段不会只在一处出现
+const gapStats = await call('/git-tree/stats?sessionId=gap-246')
+ok('stats 的 session 里也有 callGapCv=0.408（与清单同一份投影）',
+  gapStats.status === 200 && (gapStats.body.session || {}).callGapCv === 0.408,
+  JSON.stringify((gapStats.body || {}).session))
+
 // ===== 每次工具调用的事件数 eventsPerCall = 事件总数 ÷ 工具调用数 =====
 /* 为什么单独造一组：已发布的指标要么是**总量**（records / toolCalls / bytes），要么是别的口径的
  * 比值（pressure 看压缩、toolEvenness 看工具用得平不平、callDensityTrend 看内部在加速还是减速），

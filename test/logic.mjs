@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 348;
+const EXTRA_TOTAL = 351;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6345,6 +6345,67 @@ testExtra('348 userMessageShare：排序键/文案/值格/悬停说明四处齐�
     'zh 排序文案应写明指标名: ' + X.STRINGS.zh.sessionsSortUserMessageShare);
   assert.ok(/user message share/i.test(X.STRINGS.en.sessionsSortUserMessageShare),
     'en 排序文案应写明指标名: ' + X.STRINGS.en.sessionsSortUserMessageShare);
+});
+
+/* ===== 349~351 调用间隔变异系数 callGapCv（v1.54.0）=============================
+ * 缺陷回顾：Host 侧新增了 callGapCv（能排序、下拉框有入口），如果客户端没有值格，
+ * 就是 v1.41.0 bytes / v1.52.0 三指标那两次「能排、看不见」的同一类缺陷。
+ * 这里守三件事：格式化精度与零值口径、null 口径、四处（排序键/文案/值格/悬停说明）齐备且不评价。
+ * ⚠️ 与另外四个值格不同：callGapCv 的 **0 是有效观测**（每个间隔都相等 = 机械式调用节奏），
+ * 必须显示成 0.000；只有 null / 非数才是「没量到」。
+ */
+
+/* 349 值格格式化：3 位小数、**补零**（Host 侧已经舍到 3 位，补零不虚报精度），中英一致 */
+testExtra('349 值格 callGapCv：3 位小数补零，中英一致', () => {
+  assert.strictEqual(X.callGapCvText(0.408, 'zh'), '调用间隔波动 0.408');
+  assert.strictEqual(X.callGapCvText(1.167, 'zh'), '调用间隔波动 1.167');
+  assert.strictEqual(X.callGapCvText(0.4, 'zh'), '调用间隔波动 0.400',
+    '补零到 3 位：一列数字小数点对齐（Host 侧已 Math.round(*1000)/1000）');
+  assert.strictEqual(X.callGapCvText(1.167, 'en'), 'call gap variability 1.167');
+  assert.strictEqual(X.callGapCvText(0.408), '调用间隔波动 0.408', 'lang 缺省应回落 zh');
+});
+
+/* 350 零值必须上屏，坏值必须空串：0.000 与「没量到」严格分开 */
+testExtra('350 值格 callGapCv：0 → 0.000（真实零），null/非数/负数 → 空串', () => {
+  assert.strictEqual(X.callGapCvText(0, 'zh'), '调用间隔波动 0.000',
+    '间隔全相等是有效观测，必须出格（不是空串、不是「—」）');
+  assert.strictEqual(X.callGapCvText(0, 'en'), 'call gap variability 0.000');
+  [null, undefined, NaN, Infinity, -Infinity, '0.408', '', {}, [], -0.001].forEach((v) => {
+    assert.strictEqual(X.callGapCvText(v, 'zh'), '', '坏值应为空串（整格不渲染）：' + String(v));
+  });
+  // 机制函数：0 出格、null 不出格
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', callGapCv: 0 }, 'callGapCv', 'zh'),
+    '调用间隔波动 0.000');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', callGapCv: null }, 'callGapCv', 'zh'), '');
+});
+
+/* 351 四处齐备 + 文案只描述不评价（波动大不代表坏） */
+testExtra('351 callGapCv：排序键/文案/值格/悬停说明四处齐备且不评价', () => {
+  assert.ok(X.SESSION_SORT_KEYS.indexOf('callGapCv') >= 0,
+    '客户端缺 callGapCv: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(X.SESSION_SORT_LABELS.callGapCv, 'sessionsSortCallGapCv', '排序标签必须指到文案键');
+  assert.strictEqual(X.STRINGS.zh.sessionsSortCallGapCv, '调用间隔波动',
+    'zh 排序文案: ' + X.STRINGS.zh.sessionsSortCallGapCv);
+  assert.ok(/call gap variability/i.test(X.STRINGS.en.sessionsSortCallGapCv),
+    'en 排序文案: ' + X.STRINGS.en.sessionsSortCallGapCv);
+  assert.strictEqual(X.SESSION_SORT_VALUE_NOTES.callGapCv, 'sessionsValueCallGapCvNote',
+    '值格缺少悬停说明映射');
+  [X.STRINGS.zh.sessionsValueCallGapCv, X.STRINGS.en.sessionsValueCallGapCv,
+    X.STRINGS.zh.sessionsValueCallGapCvNote, X.STRINGS.en.sessionsValueCallGapCvNote].forEach((s) => {
+    assert.ok(typeof s === 'string' && s.length > 0, '文案不得为空');
+  });
+  // 只描述、不评价：阵发式调用可能正是「先想很久再连着做」
+  const zhText = [X.STRINGS.zh.sessionsSortCallGapCv, X.STRINGS.zh.sessionsValueCallGapCv,
+    X.STRINGS.zh.sessionsValueCallGapCvNote].join(' ');
+  assert.strictEqual(/规律性|节奏感|稳定性|波动过|忽快忽慢|越低越好|越高越好/.test(zhText), false,
+    'zh 文案出现了评价词: ' + zhText);
+  const enText = [X.STRINGS.en.sessionsSortCallGapCv, X.STRINGS.en.sessionsValueCallGapCv,
+    X.STRINGS.en.sessionsValueCallGapCvNote].join(' ');
+  assert.strictEqual(/stability|regularity|rhythm|too (high|low)|better/i.test(enText), false,
+    'en 文案出现了评价词: ' + enText);
+  // 值格真的出格
+  assert.strictEqual(X.sessionSortKeyValueText({ callGapCv: 0.408 }, 'callGapCv', 'zh'),
+    '调用间隔波动 0.408');
 });
 
 if (extraFailures.length) {

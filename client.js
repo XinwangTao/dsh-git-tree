@@ -262,6 +262,10 @@
       /* 只描述「人推还是自动跑」：占比低不代表坏，所以不带任何方向词。
        * 6 个字，能放进 144px 的下拉框（同 283 那条尺子）。 */
       sessionsSortUserMessageShare: '用户消息占比',
+      /* 调用间隔变异系数（3 位小数）：也只描述、不评价 —— 波动大不代表坏
+       * （先想很久再连着做，是正常的阵发式工作方式），所以绝不用「规律性」「节奏感」
+       * 「稳定性」这类词。与「工具密度趋势（方向）」区分：那个问方向，这个问波动大小。 */
+      sessionsSortCallGapCv: '调用间隔波动',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
       sessionsEmpty: '没有会话',
@@ -320,6 +324,11 @@
        * 必须显示成 0.0000 而不是空串/「—」（与其它三个值格相反，见 userMessageShareText）。 */
       sessionsValueUserMessageShare: '用户消息占比 {value}',
       sessionsValueUserMessageShareNote: '用户消息条数 ÷ 事件总数（只描述人在推还是 agent 在自己跑；占比低可能是长时间自主执行，不作评价）',
+      /* 3 位小数、**补零**：0 在这里是真实的观测（每个间隔都相等 = 机械式调用节奏），
+       * 必须显示成 0.000 而不是空串/「—」（同 userMessageShare 的口径）。
+       * 文案只描述波动大小，不评价 —— 波动大可能是先想很久再连着做，那是正常的。 */
+      sessionsValueCallGapCv: '调用间隔波动 {value}',
+      sessionsValueCallGapCvNote: '相邻工具调用间隔的标准差 ÷ 平均值（只描述波动大小，不作评价）',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
       /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释）。
@@ -592,6 +601,8 @@
       sessionsSortOutputInputRatio: 'output / input tokens',
       // Same caliber as zh: descriptive only (user messages ÷ events), no verdict.
       sessionsSortUserMessageShare: 'user message share',
+      // Same caliber as zh: spread only, no verdict (bursty calls can be exactly right).
+      sessionsSortCallGapCv: 'call gap variability',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
       sessionsEmpty: 'No sessions',
@@ -626,6 +637,9 @@
       // 4 decimals, trailing zeros kept: 0 here is a real observation (no user messages at all), not "not measured".
       sessionsValueUserMessageShare: 'user msg share {value}',
       sessionsValueUserMessageShareNote: 'user messages ÷ total events (whether a human drove the session or an agent ran on its own; a low share can just mean long autonomous runs, no verdict)',
+      // 3 decimals, zero-padded: 0 is a real reading (every gap equal = mechanical cadence).
+      sessionsValueCallGapCv: 'call gap variability {value}',
+      sessionsValueCallGapCvNote: 'standard deviation ÷ mean of the gaps between adjacent tool calls (spread only, no verdict)',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsSelfHint: 'The current session already shows its live tree, so there is nothing to preview here — select another row and press Enter to see that read-only tree',
@@ -831,7 +845,8 @@
   /* userMessageShare 也必须在这份表里（Host 的 SESSION_SORT_KEYS 已经列进去、sortValue 有显式分支）：
    * 少一条 = 行上有数字、下拉框不给入口（v1.19.0 的反面缺陷，本仓库已记过两次）。
    * 两份表必须逐字一致（test/logic.mjs 278 号断言逐项 deepEqual）。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare'];
+  /* callGapCv 同理也必须在这份表里（Host 已列进去、sortValue 有显式分支，reason 见上） */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -861,6 +876,10 @@
      * 所以绝不用「自主性 / 依赖度 / 人机协作度」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
     userMessageShare: 'sessionsSortUserMessageShare',
+    /* 调用间隔变异系数：也只描述、不评价 —— 波动大可能正是「先想很久再连着做」，
+     * 那是正常的工作方式，所以绝不用「规律性 / 节奏感 / 稳定性」这类词。
+     * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
+    callGapCv: 'sessionsSortCallGapCv',
   };
   /* 燃烧分色条：复用现有泳道色板（绿 = 正常 / 蓝 = 偏高 / 粉 = 烧得最凶），不新造颜色 */
   const BURN_COLORS = { low: LANE_COLORS[2], mid: LANE_COLORS[0], high: LANE_COLORS[3] };
@@ -1518,9 +1537,23 @@
     return t(isLang(lang) ? lang : 'zh', 'sessionsValueUserMessageShare', { value: v.toFixed(4) });
   }
 
+  /* 调用间隔变异系数（Host：callGapCv = 相邻调用间隔的标准差 ÷ 平均值，**3 位**小数）。
+   *
+   * ⚠️ 判空同 userMessageShareText：这里 0 是有效观测（每个间隔都相等 = 机械式调用节奏），
+   * 必须显示成 0.000；只有 null / 非数字 / 负数 / 非有限数才是「没量到」→ 空串（整格不渲染）。
+   * 若照抄 v <= 0 → '' 的写法，「间隔完全均匀」的会话会显示成「没有这个数」，
+   * 把「测到了：节奏很机械」和「没测到」混成同一格 —— Host 侧 callGapCvOf 特意返回 0 就是为了守住它。
+   * **补零到 3 位**（0.4 → 0.400）：Host 侧已经 Math.round(*1000)/1000，所以这不虚报精度，
+   * 只是让一列数字小数点对齐（同 userMessageShare 补到 4 位的理由）。 */
+  function callGapCvText(v, lang) {
+    if (typeof v !== 'number' || !isFinite(v) || v < 0) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsValueCallGapCv', { value: v.toFixed(3) });
+  }
+
   /* 排序键 → 行上那一格的值：**这是方案 C 的核心机制**（纯函数，可直接断言）。
    *
-   * 只有四个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare）。
+   * 只有五个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
+   * v1.54.0 起含 callGapCv）。
    * 其余 9 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
    * toolEvenness / callDensityTrend）在行上都有各自的固定格，返回空串 = 不额外渲染，
    * 行 DOM 与 v1.51.0 完全一致。
@@ -1533,6 +1566,7 @@
     if (key === 'tokenInputPerEvent') return tokenInputPerEventText(session.tokenInputPerEvent, lang);
     if (key === 'outputInputRatio') return outputInputRatioText(session.outputInputRatio, lang);
     if (key === 'userMessageShare') return userMessageShareText(session.userMessageShare, lang);
+    if (key === 'callGapCv') return callGapCvText(session.callGapCv, lang);
     return '';
   }
 
@@ -1544,6 +1578,8 @@
     outputInputRatio: 'sessionsValueOutputInputRatioNote',
     // 说明里同样写清「0 = 一条用户消息都没有」与「不评价」这两件事
     userMessageShare: 'sessionsValueUserMessageShareNote',
+    // 同理：0 = 每个间隔都相等（机械式节奏），且波动大小不作评价
+    callGapCv: 'sessionsValueCallGapCvNote',
   };
 
   /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
@@ -8189,6 +8225,8 @@
       outputInputRatioText: outputInputRatioText,
       // v1.53.0：用户消息占比的格式化（0 是有效观测，4 位小数补零）
       userMessageShareText: userMessageShareText,
+      // v1.54.0：调用间隔变异系数的格式化（0 也是有效观测，3 位小数补零）
+      callGapCvText: callGapCvText,
       sessionSortKeyValueText: sessionSortKeyValueText,
       SESSION_SORT_VALUE_NOTES: SESSION_SORT_VALUE_NOTES,
       relativeTime: relativeTime,

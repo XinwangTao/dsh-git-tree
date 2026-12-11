@@ -420,8 +420,12 @@ const SESSIONS_MAX_OFFSET = 100000
  *  比例高 = 频繁对话、短来回；比例低 = agent 长时间自主执行。**比例低不代表坏**
  *  （长时间自主执行可能正是效率高的表现），所以名字只描述占比，
  *  绝不用「自主性 / 依赖度 / 人机协作度」这类评价词。
- *  与已发布指标实测最大 |ρ| 只有 0.2523（vs outputInputRatio），是又一个新轴。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare']
+ *  与已发布指标实测最大 |ρ| 只有 0.2523（vs outputInputRatio），是又一个新轴。
+ *  callGapCv 补的是**离散量**这一轴（callDensityTrend 是方向量，它问「整体波动有多大」）：
+ *  同样是「后半程更密」，一个会话机械地每 N 条调一次（CV 接近 0），一个忽而连发忽而长歇
+ *  （CV 大）。实测与 callDensityTrend 的 ρ 只有 0.3153，两者不重合。
+ *  **波动大不代表坏**（先想很久再连着做，是正常的阵发式工作方式），所以名字只描述离散度。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -496,6 +500,9 @@ function makeSession(id, project, dir, files) {
     eventsPerCall: null,
     tokenInputPerEvent: null,
     outputInputRatio: null,
+    /* 调用间隔变异系数（3 位小数）：null = 没统计出来 / 间隔不足 2 个 / 平均间隔为 0；
+     * **0 是有效观测**（每个间隔都相等 = 机械式调用节奏），与「没量到」不是一回事。 */
+    callGapCv: null,
     /* 用户消息占比（4 位小数）：null = 没统计出来；**0 是有效观测**（这个会话真的一条用户消息
      * 都没有，全自动运行），与「没量到」不是一回事 —— 这里初始值是 null，量到之后才可能是 0。 */
     userMessageShare: null,
@@ -606,6 +613,71 @@ export function callDensityTrendOf(events, callsFirst, callsSecond) {
   /* 2 位小数：这个量实测集中在 0.85~1.2，1 位会把绝大多数会话挤成 0.9/1.0/1.2，
    * 等于把方向量又拍回水平量（同 toolEvenness 用 1 位、这里必须更细的理由）。 */
   return Math.round(value * 100) / 100
+}
+
+/* ── 调用间隔变异系数 callGapCv = 相邻工具调用之间「隔了多少条事件」的离散度 ──────
+ * 已发布的两类指标都不回答这个问题：callDensityTrend 问「后半程比前半程更密还是更疏」
+ * 是**方向量**；这一条问「整体波动有多大」是**离散量** —— 两个会话可以同为加速，
+ * 一个机械地每 N 条调一次，一个忽而连发、忽而长歇。实测两者 ρ 只有 0.3153，是两条独立的轴。
+ *
+ *   把每条 tool/call 的**事件下标**（makeCounter 的 callPositions，与 callDensityTrend
+ *   同一份原料）排成 pos[0..k-1]，间隔 g[i] = pos[i+1] - pos[i]：
+ *     mean      = Σg / n
+ *     std       = sqrt(Σ(g - mean)² / n)      ← **总体**标准差（除 n），不是样本标准差（除 n-1）
+ *     callGapCv = std / mean
+ *   接近 0 = 每隔固定条数就调一次（机械、稳定）；越大 = 阵发式（有时连发、有时隔很久）。
+ *
+ * 为什么用**总体**标准差：这 n 个间隔就是「这个会话的全部间隔」，不是从更大的总体里
+ * 抽出来的样本 —— 会话背后没有第二个隐藏的间隔总体，除 n-1 只会凭空放大离散度。
+ *
+ * ⚠️ 内存：**不新增任何状态**。callPositions 本来就在（callDensityTrend 要用），
+ * 复用它 = 零额外内存、零重复记账。增量法（n / sum / sumSq）虽然也是 O(1)，但要在
+ * makeCounter 里再维护一个 lastPosition 游标 —— 两套位置口径一旦分叉（例如将来趋势改用
+ * record.seq），就会出现「趋势按一种位置算、间隔按另一种算」的静默错，那比省下的内存贵得多。
+ * 这里只在扫描结束后过一遍整数数组，算完就丢：不把间隔数组存进 session，也不写回 counter。
+ *
+ * 边界一律 null，绝不伪造（也不让浮点除零的 Infinity 漏出去）：
+ *  · 间隔数 < 2（即 toolCalls < 3）：只有一个间隔，没有离散度可言；
+ *  · mean === 0：分母为 0，变异系数无定义 —— **绝不填 0 或 Infinity**（多个 tool/call 落在
+ *    同一位置上时会这样；当前用事件下标时不可能，但函数契约必须自己挡住，将来若改用
+ *    record.seq（多文件拼接时可能重复）这就是真实可达的一条路径）；
+ *  · 非数组 / 元素不是有限数 / 算出来不是有限数：算不出来。
+ * **全部间隔相等是可算的 0**（真实零，不是 null）：那正是「机械地每 N 条调一次」，
+ * 与「没量到」是两件事。
+ * ⚠️ **3 位小数**：这个量最小值贴近 0（大量会话 < 0.05），2 位会把它们压成 0.00 / 0.01，
+ * 分辨力全丢（同 v1.51.0 给 outputInputRatio 用 3 位的教训）。
+ */
+export function callGapCvOf(callPositions) {
+  if (!Array.isArray(callPositions)) return null
+  if (callPositions.length < 3) return null
+  let prev = callPositions[0]
+  if (!Number.isFinite(prev)) return null
+  let gaps = 0
+  let sum = 0
+  let sumSq = 0
+  for (let i = 1; i < callPositions.length; i += 1) {
+    const pos = callPositions[i]
+    if (!Number.isFinite(pos)) return null
+    const gap = pos - prev
+    if (!Number.isFinite(gap)) return null
+    prev = pos
+    gaps += 1
+    sum += gap
+    sumSq += gap * gap
+  }
+  if (gaps < 2) return null
+  const mean = sum / gaps
+  // 含 NaN：!(mean > 0) 一次挡掉 0 与 NaN —— 0 是「全零间隔」，NaN 是坏输入
+  if (!(mean > 0)) return null
+  /* 浮点残差可能给出 -1e-17（全部间隔相等时）：夹到 0，否则 sqrt 出 NaN。
+   * 全部相等必须是**真实 0**，不能是 null —— 那是本指标最有信息量的一个取值。 */
+  const variance = sumSq / gaps - mean * mean
+  const std = Math.sqrt(variance > 0 ? variance : 0)
+  const value = std / mean
+  /* 双保险：上面已经挡掉 0 分母，将来若有人放宽判据，这一行仍然不会把 Infinity 放出去
+   * （JSON.stringify(Infinity) 是 null，漏出去的症状是「静默变成 null」，极难查）。 */
+  if (!Number.isFinite(value)) return null
+  return Math.round(value * 1000) / 1000
 }
 
 /* ── 每次工具调用的事件数 eventsPerCall = 事件总数 ÷ 工具调用数 ────────────────
@@ -776,6 +848,10 @@ function publicSession(session, burn) {
     /* 输出/输入 token 比（3 位小数）：同一条 measureSession 一次除法算好。null = 输入为 0
      * （分母无定义）/ 输出为 0（没有输出就没有这个比值）/ 没量到 —— 绝不退回 0 或 Infinity。 */
     outputInputRatio: typeof session.outputInputRatio === 'number' ? session.outputInputRatio : null,
+    /* 调用间隔变异系数（3 位小数，离散量）：同一条 measureSession 算好。null = 调用少于 3 次
+     * （间隔不足 2 个）/ 平均间隔为 0（分母无定义）/ 没量到 —— 绝不退回 0 或 Infinity。
+     * 真实的 0（每个间隔都相等）**会原样发出去**：那是「机械式调用节奏」，不是「没量到」。 */
+    callGapCv: typeof session.callGapCv === 'number' ? session.callGapCv : null,
     /* 用户消息占比（4 位小数）：同一条 measureSession 一次除法算好。与上面几条相反，
      * **0 会原样发出去** —— 它是有效观测（人一次都没说话），不是「没量到」；
      * null 只表示 0 条事件 / 没统计到 / 算不出来。绝不把 null 折成 0、也不把 0 折成 null。 */
@@ -1685,6 +1761,8 @@ const NO_STATS = {
   eventsPerCall: null,
   tokenInputPerEvent: null,
   outputInputRatio: null,
+  // 同上：NO_STATS 里只能是 null；真实的 0（全部间隔相等）由 measureSession 给
+  callGapCv: null,
   // ⚠️ 注意：NO_STATS 里的 userMessageShare 只能是 null（没测到）；真实的 0 是**量出来的**
   // 0，由 measureSession 给，两者在 publicSession 出口靠 null/0 区分，绝不能互相顶替。
   userMessageShare: null,
@@ -1734,6 +1812,9 @@ async function measureSession(session, deadline) {
   let trendCallsFirst = 0
   for (const index of counter.callPositions) if (index < trendHalf) trendCallsFirst += 1
   const callDensityTrend = callDensityTrendOf(counter.records, trendCallsFirst, counter.toolCalls - trendCallsFirst)
+  /* 调用间隔变异系数：与 callDensityTrend 共用同一份 callPositions（不新增状态、不重读文件），
+   * 算完就丢 —— 间隔数组不进 session，/sessions 的 200 条清单只带一个 3 位小数。 */
+  const callGapCv = callGapCvOf(counter.callPositions)
   /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
@@ -1744,6 +1825,8 @@ async function measureSession(session, deadline) {
     toolEvenness: toolEvennessOf(counter.toolNames),
     // 密度趋势（方向量）：同一趟扫描收齐的事件下标按 half 切出来的前后调用密度之比
     callDensityTrend,
+    // 调用间隔变异系数（离散量）：同一份事件下标算出来的 标准差/均值，算不出就是 null
+    callGapCv,
     // 每次调用的事件数：分子 records / 分母 toolCalls 都是上面那一趟扫描数好的，不再读盘
     eventsPerCall: eventsPerCallOf(counter.records, counter.toolCalls),
     // 每个事件的输入 token：分子就来自同一趟扫描累加的 usage.inputTokens，分母是 records
@@ -1903,6 +1986,10 @@ function sortValue(session, key, scores) {
   /* 输出/输入 token 比：与 publicSession 同一个字段（已经 3 位小数）。null（输入 0 / 输出 0 /
    * 没量到）同样交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「读了很多却一个字没写」。 */
   if (key === 'outputInputRatio') return typeof session.outputInputRatio === 'number' ? session.outputInputRatio : null
+  /* 调用间隔变异系数：与 publicSession 同一个字段（已经 3 位小数）。null（调用 < 3 次 /
+   * 平均间隔 0 / 没量到）同样交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「机械式节奏」。
+   * 真实的 0（间隔全相等）在这里是**普通数字 0**，照常参与排序。 */
+  if (key === 'callGapCv') return typeof session.callGapCv === 'number' ? session.callGapCv : null
   /* 用户消息占比：与 publicSession 同一条判据。**这里是本文件唯一把 0 当真实取值排的键** ——
    * 0 表示「人一次都没说话」这个有效观测，必须参与排序（升序排最前、降序排最后），
    * 只有 null（0 条事件 / 没统计到）交给末尾规则。把 0 也当 null 会让全自动会话
