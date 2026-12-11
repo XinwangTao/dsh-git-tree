@@ -278,6 +278,8 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 - **PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
 - **活体验证**：`npm run verify:live`（= `node scripts/verify-live.mjs`）对运行中的 DSH 打一遍 Host 路由，需要 `--url` 指到端口、401 时再补 Cookie；完整用法见下方「验证」一节。
 - **指标审查器**：`npm run metrics:check`（= `node scripts/check-metric-candidates.mjs`）在发布指标前审一份候选 JSON，四道门槛任一驳回即 exit 1 —— G1 取值数（非 null 不同取值 ≥ 3）、G2 与已发布指标的冗余（tie-aware Spearman，`max|ρ| > 0.8`）、**G3 分母污染**（`|ρ(指标, 分母)| > 0.3`）、G4 假零密度（`=0` 占比 > 30% 时比「分母 ≤ 2 / ≥ 3」两批，差 > 15 个百分点）。**它不接进测试链**（要喂真实普查数据）；先跑 `--self-test` 验审查器本身，`--help` 有输入形状与退出码。
+- **文档引用检查**：`npm run docs:refs`（= `node scripts/check-doc-refs.mjs`）扫**全部** `.md`（11 个，含 `CHANGELOG` / `CONTRIBUTING` / `examples` / `icons`），三类机械判据：文档里的「第 N 节」必须在 `docs/ARCHITECTURE.md` 有对应定义（数字精确相等，「第 33 节」存在不算「第 3 节」存在）、`CHANGELOG.md` 里的「见 vX.Y.Z」必须在该文件里定义过、文档提到的 `scripts/*.mjs` / `test/*.mjs` / `docs/*.md` 必须真的存在。exit 0 = 全通过 / 1 = 抓到悬空引用（结论为否，不是程序出错）/ 2 = 关键文件缺失或参数错；`--self-test` 用 8 条已知答案夹具验它自己真会红，`--skip c1` 可临时跳一类，`--json` 给机器读。**它没接进 `npm test`，也没接进 CI**（CI 的 test 作业只跑 `npm test` 与 `npm run pii`），要跑得手动跑；与 `scripts/docs-check.mjs` 的分工是「它扫得更宽、多查节号与版本两类，但只管引用是否存在，不管引用是否贴切」。
+
 - **安装器**：`node scripts/install.mjs --profile desktop --dry-run` 先看计划，去掉 `--dry-run` 真装。
 - **工具条配置预设**：`examples/` 有三份可直接抄的 `apps.json`——`desktop-apps.json`（4 条桌面软件）、`web-links.json`（3 条纯链接）、`mixed.json`（1 条程序 + 带 2 个项目的 `projects[]` 菜单）；字段速查、`{cwd}` 与 `shell` 的安全提醒见 `examples/README.md`。复制成插件目录的 `apps.json` 后刷新页面即生效。
 - **目录结构**：
