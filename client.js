@@ -1190,6 +1190,71 @@
     return { kind: 'none', id: null };
   }
 
+  /* ===== 焦点 ↔ 选中 的 ARIA 通道（v1.45.0）=====
+   * 病：两个列表都是「焦点不动而选中动」。aria-selected 挂在行上，可读屏器的焦点根本不在
+   * 行上 —— 选中换了人，辅助技术一个字节都收不到。
+   * ARIA APG 的两套标准解，二选一（混用会有两个焦点源，互相打架）：
+   *   A 会话列表 → aria-activedescendant：焦点留在 listbox 容器上，容器用 id 指向被选中行。
+   *   B 树视图   → roving tabindex：焦点真的移到选中行（整棵树只留一个 tab 停点）。
+   * 为什么两处不用同一套：
+   *  · 会话行本来没有 tabindex（200 行），roving 会把 200 个行都变成 tab 候选，Tab 要穿
+   *    200 次才出得去；listbox 的语义就是「一个组件 + 内部光标」，activedescendant 是它的首选。
+   *  · 树早就有 tabIndex: isSel ? 0 : -1 的 roving 逻辑（v1.4.x 起），再叠 activedescendant
+   *    就是两套模型混用 —— 类名一样、行为两样，正是这次要消掉的病。
+   * 两边都靠「稳定 id」把选中项和容器接起来，所以 id 生成器必须共用一份（下面五个函数）。
+   */
+
+  /** 把任意字符串压成合法的 HTML id 片段：只保留 [A-Za-z0-9-]，
+   * 其余字符（含 `.` `:` 空格，以及转义标记本身 `_`）一律转成 `_<hex>_`。
+   * 为什么连 `_` 也转：留着它 'a b' 与 'a_20_b' 会压成同一个 id —— 转义必须可逆。
+   * 为什么不用 encodeURIComponent：它保留 `.` `!` `*` 这些字符，而 `.` 在
+   * getElementById / CSS 选择器里都是雷（前者没问题，后者会被当类选择器）。
+   * 同一输入必然得到同一 id（两次渲染指向同一条），不同输入必然不同。 */
+  function domIdPart(value) {
+    const s = value == null ? '' : String(value);
+    if (!s) return 'none';
+    return s.replace(/[^A-Za-z0-9-]/g, function (ch) {
+      return '_' + ch.charCodeAt(0).toString(16) + '_';
+    });
+  }
+
+  /* 两个列表的前缀必须不同：两套视图虽然不同时渲染，但「id 唯一」是 HTML 的硬约束，
+   * 任何时候都不该靠「碰巧只渲染一个」来兜底。 */
+  const SESSION_OPTION_ID_PREFIX = 'gt-sess-opt-';
+  const TREE_ITEM_ID_PREFIX = 'gt-tree-item-';
+
+  /** 会话行（role=option）的稳定 id。 */
+  function sessionOptionId(sessionId) {
+    return SESSION_OPTION_ID_PREFIX + domIdPart(sessionId);
+  }
+
+  /** 树行（role=treeitem）的稳定 id。 */
+  function treeItemId(rowId) {
+    return TREE_ITEM_ID_PREFIX + domIdPart(rowId);
+  }
+
+  /** 容器上的 aria-activedescendant 取值：**只有**选中行确实在渲染出来的列表里才给 id。
+   * 无选中 / 选中行被搜索过滤掉（不在 rows 里）→ 返回 undefined，调用方据此**不渲染**该属性。
+   * 为什么不返回空串：`aria-activedescendant=""` 是合法 id 引用，会把读屏器引到一个
+   * 不存在（或别处同名）的元素上 —— 比「没有通道」更坏。 */
+  function activeDescendantId(selectedId, rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (typeof selectedId !== 'string' || !selectedId) return undefined;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] && list[i].id === selectedId) return sessionOptionId(selectedId);
+    }
+    return undefined;
+  }
+
+  /** 树的 roving tabindex：整棵树只留**一个** tab 停点。
+   * 有选中（selectedIndex >= 0）→ 选中行是停点，其余 -1；
+   * 无选中 → 第一行兜底。为什么必须有兜底：初始状态 237 个 treeitem 全是 -1 时，
+   * 实测按 220 次 Tab 也进不了树（v1.44.0 的已知缺陷），键盘用户根本够不到事件树。 */
+  function rovingTabIndex(index, selectedIndex) {
+    if (selectedIndex >= 0) return index === selectedIndex ? 0 : -1;
+    return index === 0 ? 0 : -1;
+  }
+
   /** 当前会话按 Enter 的那条解释（纯函数：只吃 h + 已经翻好的文案）。返回 null 时不渲染 ——
    * 不画一条空提示占位。不用 alert/confirm（阻塞式），也不常驻：调用方在下一次已知操作时清掉。 */
   function sessionsSelfHint(h, text) {
@@ -4021,6 +4086,9 @@
        它的内容宽 = 会话行的行宽（列表无左右内边距），所以下面的 @container 阈值可以直接对行宽。
        contain 的副作用只作用于本元素内部：行内只有普通文本 span，没有绝对/固定定位后代。 */
     '.gt-sessions-list { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; padding:2px 0; container-type:inline-size; }',
+    /* 键盘焦点落在 listbox 上（tabIndex:0）时必须看得见。用 :focus-visible（鼠标点行不画环），
+       outline 不占空间（offset 取负值，环画在盒内，不挤动任何一行 —— test 323 是这条的哨兵）。 */
+    '.gt-sessions-list:focus-visible { outline:1px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-2px; }',
     /* 「加载更早的会话」：列表之后、说明条之前的一条页脚，flex:0 0 auto 不抢列表高度 */
     '.gt-sessions-more { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:6px 10px; border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-session { display:flex; align-items:center; gap:8px; padding:4px 10px; border-radius:6px; min-width:0; cursor:pointer; }',
@@ -6283,13 +6351,14 @@
             if (key === 'ArrowDown' || key === 'j' || key === 'J') {
               ev.preventDefault();
               const next = list[cur < 0 ? 0 : Math.min(list.length - 1, cur + 1)];
-              if (next) setSelected(next.id);
+              // 键盘换行：选中变了焦点也必须跟着走（roving tabindex），见下面的 focusSelRef 副作用
+              if (next) { focusSelRef.current = true; setSelected(next.id); }
               return;
             }
             if (key === 'ArrowUp' || key === 'k' || key === 'K') {
               ev.preventDefault();
               const prev = list[cur < 0 ? 0 : Math.max(0, cur - 1)];
-              if (prev) setSelected(prev.id);
+              if (prev) { focusSelRef.current = true; setSelected(prev.id); }
               return;
             }
             // n / N：在错误行之间前后跳（上面已经按 tag 挡掉 input/textarea，输入框不吞键）
@@ -6309,18 +6378,27 @@
             }
           };
 
+          /* 选中行在可见列表里的下标（roving tabindex 的「唯一停点」就落在它身上）。
+           * 选中行被搜索过滤掉时是 -1 —— 那就退回「第一行兜底」，键盘不会卡在无停点的树上。 */
+          let treeSelIndex = -1;
+          for (let si = 0; si < visibleRows.length; si += 1) {
+            if (visibleRows[si] && visibleRows[si].id === selected) { treeSelIndex = si; break; }
+          }
+
           const rowEls = React.useMemo(function () {
-            return visibleRows.map(function (row) {
+            return visibleRows.map(function (row, rowIdx) {
               const lane = laneOf(lanes, row.lane, lang);
               const color = lane.color || LANE_COLORS[0];
               const dim = dimmed(row.lane);
               const isSel = selected === row.id;
               return h('div', {
                 key: row.id,
+                // 稳定 id：roving tabindex 靠它把焦点搬到「刚变成选中」的那一行
+                id: treeItemId(row.id),
                 role: 'treeitem',
                 'aria-level': 1,
                 'aria-selected': isSel ? 'true' : 'false',
-                tabIndex: isSel ? 0 : -1,
+                tabIndex: rovingTabIndex(rowIdx, treeSelIndex),
                 className: 'gt-row' + (isSel ? ' sel' : '') + (dim ? ' dim' : '')
                   + (flashId === row.id ? ' gt-row-flash' : ''),
                 style: { top: row.index * rowH, height: rowH, paddingLeft: lanesWidth + 6 },
@@ -6343,6 +6421,55 @@
               );
             });
           }, [visibleRows, lanes, lanesWidth, rowH, selected, focusLane, dense, flashId, query, searchActive]);
+
+          /* 键盘换行之后把**焦点**搬到新选中行 —— roving tabindex 的另一半。
+           * 为什么必须搬：不搬的话焦点会停在「刚被取消选中」的旧行上（实测 idx[1] → [2] 时
+           * 焦点还在 idx 1，那一行的 tabindex 已变 -1、aria-selected 已变 false）——
+           * 读屏器读到的就是一行已经没人选中的东西。 */
+          const focusSelRef = React.useRef(false);
+
+          /** 把这一行滚进视口，只滚「差多少」：在视口上方 → 贴顶；在下方 → 贴底；
+           * 已经在视区 → 一动不动（键盘换行时最常见的正是这种情况，滚动位置必须纹丝不动）。
+           * 为什么不用 scrollTreeRow（点击跳转那个）：它为了让上下文露出来会多滚近一屏，
+           * 键盘换行只需要一行，多滚就是「按一下跳一屏」。 */
+          const scrollRowMinimal = function (row) {
+            try {
+              const box = scrollRef.current;
+              if (!box || !row || typeof row.index !== 'number') return;
+              const view = num(box.clientHeight, 0);
+              if (view <= 0) return;
+              const cur = num(box.scrollTop, 0);
+              const top = row.index * rowH;
+              let next = cur;
+              if (top < cur) next = top;
+              else if (top + rowH > cur + view) next = top + rowH - view;
+              if (next === cur) return;
+              box.scrollTop = next;
+            } catch (err) { /* 滚不动只影响体感，不影响选中 */ }
+          };
+
+          React.useEffect(function () {
+            if (!focusSelRef.current) return;
+            focusSelRef.current = false;
+            if (!selected) return;
+            /* preventScroll:true 是硬要求：默认的 focus() 会把行滚进视口，和下面的最小滚动
+             * 打架 —— 两套滚动叠加，位置就会跳。滚多少只由 scrollRowMinimal 决定。 */
+            let el = null;
+            try {
+              if (typeof document !== 'undefined' && document.getElementById) {
+                el = document.getElementById(treeItemId(selected));
+              }
+            } catch (err) { el = null; }
+            if (el && typeof el.focus === 'function') {
+              try { el.focus({ preventScroll: true }); } catch (err) { el.focus(); }
+            }
+            for (let i = 0; i < visibleRows.length; i += 1) {
+              if (visibleRows[i] && visibleRows[i].id === selected) {
+                scrollRowMinimal(visibleRows[i]);
+                break;
+              }
+            }
+          }, [selected]);
 
           /* 每长出一行就拉一根光线：上一行的图形 → 新行的图形。
            * 为什么放在 DOM 之后：落点必须量**渲染后**的坐标（行会被压缩/换列/滚动），
@@ -6661,6 +6788,8 @@
             return h('div', {
               key: id || 'sess-' + i,
               className: 'gt-session' + (isSel ? ' sel' : '') + (isCur ? ' cur' : ''),
+              // 稳定 id：listbox 容器靠 aria-activedescendant 指向它（无选中时容器不渲染该属性）
+              id: sessionOptionId(id),
               'data-session': id,
               role: 'option',
               'aria-selected': isSel ? 'true' : 'false',
@@ -6723,12 +6852,17 @@
                 burnNone ? tt('sessionsUncounted') : String(burn)));
           });
 
+          /* aria-activedescendant 只在「选中行确实渲染着」时给值；无选中 / 选中行被过滤掉 → 不渲染
+           * 这个属性（空串是合法 id 引用，会把读屏器引到不存在的元素上，比没有通道更坏）。 */
+          const sessActiveId = activeDescendantId(sessSel, sessVisible);
+
           const sessionsEl = h('div', {
             className: 'gt-sessions',
             'data-gt': 'sessions-view',
             role: 'group',
             'aria-label': tt('sessionsTitle'),
-            tabIndex: 0,
+            /* tabIndex 从这一层挪到下面的 [role=listbox] 了：焦点只有一个入口，
+             * 否则包裹层与 listbox 各是一个 tab 停点，而 activedescendant 只覆盖其中一个。 */
             onKeyDown: onSessionsKeyDown,
           },
             h('div', { className: 'gt-sessions-bar' },
@@ -6784,10 +6918,15 @@
             sessSelfHint
               ? sessionsSelfHint(h, tt('sessionsSelfHint'))
               : null,
+            /* listbox 是这对列表的**唯一**焦点入口（tabIndex:0）：焦点留在这里，
+             * 由 aria-activedescendant 指向被选中行 —— 读屏器跟着容器走就知道选中成了谁。 */
             sessVisible.length
-              ? h('div', {
-                className: 'gt-sessions-list', role: 'listbox', 'aria-label': tt('sessionsTitle'),
-              }, sessRowEls)
+              ? h('div', Object.assign({
+                className: 'gt-sessions-list',
+                role: 'listbox',
+                'aria-label': tt('sessionsTitle'),
+                tabIndex: 0,
+              }, sessActiveId ? { 'aria-activedescendant': sessActiveId } : {}), sessRowEls)
               : null,
             /* 加载更早的会话：列表之后一条页脚，Host 没说 hasMore 时这行整个是 null */
             sessMoreEl,
@@ -7813,6 +7952,12 @@
       sessionsEnterPlan: sessionsEnterPlan,
       sessionsKeyPlan: sessionsKeyPlan,
       sessionsSelfHint: sessionsSelfHint,
+      // 焦点 ↔ 选中 的 ARIA 通道（v1.45.0）：id 生成器与两套模型（activedescendant / roving）的判据
+      domIdPart: domIdPart,
+      sessionOptionId: sessionOptionId,
+      treeItemId: treeItemId,
+      activeDescendantId: activeDescendantId,
+      rovingTabIndex: rovingTabIndex,
       PREVIEW_PAGE_LIMIT: PREVIEW_PAGE_LIMIT,
       // 预览会话的往回翻页（previewPage 的合并/隔离/文案）：纯函数给自测直接打
       previewPageOf: previewPageOf,

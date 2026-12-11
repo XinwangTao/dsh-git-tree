@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 324;
+const EXTRA_TOTAL = 337;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6012,6 +6012,162 @@ testExtra('324 回归：焦点改动没波及 v1.38.0 的 @container 与 contain
   const list = cssRuleBodies('.gt-sessions-list');
   assert.ok(list.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
     '.gt-sessions-list 丢了 container-type:inline-size —— 窄侧栏降级规则永远不触发');
+});
+
+/* ================= 焦点 ↔ 选中 的 ARIA 通道（v1.45.0） =================
+ * 实测病灶：两个列表都是「焦点不动而选中动」，且容器没有任何 ARIA 通道指向被选中项。
+ * 修法二选一（ARIA APG）：会话列表走 aria-activedescendant，树视图走 roving tabindex。
+ * 下面先打纯函数（id 生成器 / 通道取值 / 停点判据），再用 smoke 渲染断言 props 真的落在 DOM 上。
+ */
+
+/* 325 domIdPart：非法字符压成合法 id 片段，且转义可逆（'_' 本身也要转） */
+testExtra('325 焦点通道：domIdPart 把非法字符压成合法 id 片段', () => {
+  assert.equal(X.domIdPart('a.b:c d'), 'a_2e_b_3a_c_20_d', 'id 片段的转义格式变了');
+  assert.ok(/^[A-Za-z0-9_-]+$/.test(X.domIdPart('a.b:c d')), '产出必须只含 [A-Za-z0-9_-]（HTML id 允许下划线）');
+  // '_' 是转义标记本身：不转的话 'a b' 与 'a_20_b' 会压成同一个 id（转义不可逆）
+  assert.notEqual(X.domIdPart('a b'), X.domIdPart('a_20_b'), '转义必须可逆，否则两行会撞成同一个 id');
+  assert.notEqual(X.domIdPart('a.b'), X.domIdPart('a_b'), '. 与 _ 不许压成一样');
+  // 空值兜底：绝不能产出空串（空串拼上前缀后仍然是合法 id，但会与「无 id」混淆）
+  assert.equal(X.domIdPart(''), 'none');
+  assert.equal(X.domIdPart(null), 'none');
+  assert.equal(X.domIdPart(undefined), 'none');
+  assert.ok(/^[A-Za-z0-9_-]+$/.test(X.domIdPart('中文 会话/一')), '非 ASCII 也必须压成合法片段');
+});
+
+/* 326 会话行 id 稳定：同一条会话两次渲染必须给出同一 id（否则 activedescendant 会指向不存在的东西） */
+testExtra('326 焦点通道：会话行 id 稳定且带统一前缀', () => {
+  const id = 'session-734f1973-05cd-4b54-b60a-7f60880c935a';
+  assert.equal(X.sessionOptionId(id), 'gt-sess-opt-' + id, '会话行 id 前缀变了');
+  assert.equal(X.sessionOptionId(id), X.sessionOptionId(id), '同一会话两次必须相同');
+  assert.notEqual(X.sessionOptionId('a'), X.sessionOptionId('b'), '不同会话不许撞 id');
+});
+
+/* 327 树行 id 稳定，且与会话行不同前缀（两套视图的 id 不许互相冒充） */
+testExtra('327 焦点通道：树行 id 稳定且与会话行不同前缀', () => {
+  assert.equal(X.treeItemId('row-1'), 'gt-tree-item-row-1');
+  assert.equal(X.treeItemId('row-1'), X.treeItemId('row-1'));
+  assert.notEqual(X.treeItemId('x'), X.sessionOptionId('x'), '两个列表必须用不同前缀');
+});
+
+/* 328 无选中 / 选中行被过滤 → 不渲染 aria-activedescendant（undefined，而不是空串） */
+testExtra('328 焦点通道：无选中或选中行不在列表里时不渲染 aria-activedescendant', () => {
+  const rows = [{ id: 'a' }, { id: 'b' }];
+  assert.equal(X.activeDescendantId(null, rows), undefined, '无选中时必须是 undefined（不是空串）');
+  assert.equal(X.activeDescendantId('', rows), undefined);
+  assert.equal(X.activeDescendantId('gone', rows), undefined, '选中行被搜索过滤掉时不许指向不存在的元素');
+  assert.equal(X.activeDescendantId(undefined, []), undefined);
+  assert.equal(X.activeDescendantId(null, null), undefined, 'rows 坏形状也要能跑');
+});
+
+/* 329 有选中 → 通道指向被选中行的 id（正是 option 上渲出去的那个） */
+testExtra('329 焦点通道：有选中时 aria-activedescendant 指向被选中行', () => {
+  const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  assert.equal(X.activeDescendantId('b', rows), 'gt-sess-opt-b');
+  assert.equal(X.activeDescendantId('b', rows), X.sessionOptionId('b'), '通道取值必须等于行上的 id');
+  assert.notEqual(X.activeDescendantId('b', rows), X.activeDescendantId('c', rows));
+  // 行 id 含非法字符时，两边都必须走同一套转义（否则通道指向一个不存在的 id）
+  assert.equal(X.activeDescendantId('a.b', [{ id: 'a.b' }]), X.sessionOptionId('a.b'));
+});
+
+/* 330 roving tabindex：整棵树只留一个 tab 停点；无选中时第一行兜底 */
+testExtra('330 焦点通道：roving tabindex 只留一个 tab 停点（无选中时第一行兜底）', () => {
+  assert.equal(X.rovingTabIndex(0, -1), 0, '无选中时第一行必须是停点，否则键盘进不了树');
+  assert.equal(X.rovingTabIndex(1, -1), -1);
+  assert.equal(X.rovingTabIndex(0, 2), -1, '有选中时第一行必须让位');
+  assert.equal(X.rovingTabIndex(2, 2), 0);
+  const withSel = [0, 1, 2, 3, 4].map((i) => X.rovingTabIndex(i, 3)).filter((v) => v === 0);
+  assert.deepEqual(withSel, [0], '有选中时停点必须恰好一个');
+  const noSel = [0, 1, 2].map((i) => X.rovingTabIndex(i, -1)).filter((v) => v === 0);
+  assert.deepEqual(noSel, [0], '无选中时停点也必须恰好一个（第一行）');
+});
+
+/* 331 smoke：listbox 是唯一焦点入口，且无选中时不渲染 aria-activedescendant */
+testExtra('331 smoke：listbox 可聚焦且无选中时不渲染 aria-activedescendant', () => {
+  const cap = smokeResult && smokeResult.sessionsCapture;
+  assert.ok(cap, 'smoke 未渲染会话列表');
+  const list = cap.nodes.find((n) => n.props && n.props.role === 'listbox');
+  assert.ok(list, '缺少 role="listbox" 容器');
+  assert.equal(list.props.tabIndex, 0, 'listbox 必须能收焦点（tabIndex:0）');
+  assert.equal(list.props['aria-activedescendant'], undefined,
+    '无选中时不许渲染 aria-activedescendant（空串也是合法 id 引用，会指错）');
+  const wrap = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'sessions-view');
+  assert.ok(wrap, '缺少 data-gt="sessions-view" 包裹层');
+  assert.notEqual(wrap.props.tabIndex, 0,
+    '包裹层不该再是 tab 停点（否则焦点有两个入口，activedescendant 只覆盖其中一个）');
+});
+
+/* 332 smoke：200 行 option 都有唯一 id，且 id 与 data-session 一一对应 */
+testExtra('332 smoke：会话行 id 唯一、前缀统一且与 data-session 对应', () => {
+  const cap = smokeResult && smokeResult.sessionsCapture;
+  const opts = cap.nodes.filter((n) => n.props && n.props.role === 'option');
+  assert.ok(opts.length >= 2, '会话行太少: ' + opts.length);
+  const ids = opts.map((n) => n.props.id);
+  ids.forEach((id) => assert.ok(typeof id === 'string' && id.indexOf('gt-sess-opt-') === 0,
+    '行 id 缺失或前缀不对: ' + id));
+  assert.equal(new Set(ids).size, ids.length, '行 id 必须唯一（重复 id 会让 activedescendant 指错行）');
+  opts.forEach((n) => assert.equal(n.props.id, 'gt-sess-opt-' + n.props['data-session'],
+    '行 id 必须由 data-session 推出：' + n.props.id));
+});
+
+/* 333 smoke：树行都有唯一 id，初始无选中时停点只在第一行 */
+testExtra('333 smoke：树行 id 唯一、初始态 tab 停点只在第一行', () => {
+  /* 用 errorCapture：它是**单次**渲染的快照。smokeResult.captured 是多次渲染拼接的数组
+   * （savedNodes 恢复的那一份），同一个行 id 会在里面出现多次，拿它断言唯一性只会假红。 */
+  const cap = smokeResult && smokeResult.errorCapture;
+  assert.ok(cap, 'smoke 未渲染树视图');
+  const items = cap.nodes.filter((n) => n.props && n.props.role === 'treeitem');
+  assert.ok(items.length >= 2, '树行太少: ' + items.length);
+  const ids = items.map((n) => n.props.id);
+  ids.forEach((id) => assert.ok(typeof id === 'string' && id.indexOf('gt-tree-item-') === 0,
+    '树行 id 缺失或前缀不对: ' + id));
+  assert.equal(new Set(ids).size, ids.length, '树行 id 必须唯一（roving 靠它搬焦点）');
+  const stops = items.map((n, i) => (n.props.tabIndex === 0 ? i : -1)).filter((i) => i >= 0);
+  assert.deepEqual(stops, [0], '无选中时整棵树只应有一个 tab 停点（第一行兜底），实际 ' + JSON.stringify(stops));
+  items.forEach((n) => assert.ok(n.props.tabIndex === 0 || n.props.tabIndex === -1,
+    'treeitem 的 tabIndex 只能是 0 / -1，实际 ' + n.props.tabIndex));
+});
+
+/* 334 smoke：树容器走 roving，不混 aria-activedescendant（两套模型二选一） */
+testExtra('334 smoke：树容器不渲染 aria-activedescendant（roving 模型二选一）', () => {
+  const cap = smokeResult && smokeResult.errorCapture;
+  const tree = cap.nodes.find((n) => n.props && n.props.role === 'tree');
+  assert.ok(tree, '缺少 role="tree" 容器');
+  assert.equal(tree.props['aria-activedescendant'], undefined,
+    'roving tabindex 与 aria-activedescendant 不能混用：树容器不许再有通道属性');
+  // roving 模型下容器本身不该抢 tab 停点（停点在 treeitem 上）
+  assert.notEqual(tree.props.tabIndex, 0, 'roving 模型下容器不许是 tab 停点');
+});
+
+/* 335 回归：ArrowDown / ArrowUp 的换行语义与 v1.42.0 逐字一致 */
+testExtra('335 回归：ArrowDown/ArrowUp 换行语义不变（v1.42.0）', () => {
+  const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  assert.deepEqual(X.sessionsKeyPlan(rows, null, 'ArrowDown', null), { kind: 'move', id: 'a' });
+  assert.deepEqual(X.sessionsKeyPlan(rows, 'a', 'ArrowDown', null), { kind: 'move', id: 'b' });
+  assert.deepEqual(X.sessionsKeyPlan(rows, 'c', 'ArrowDown', null), { kind: 'move', id: 'c' });
+  assert.deepEqual(X.sessionsKeyPlan(rows, 'b', 'ArrowUp', null), { kind: 'move', id: 'a' });
+  assert.deepEqual(X.sessionsKeyPlan(rows, null, 'ArrowUp', null), { kind: 'move', id: 'a' });
+  assert.deepEqual(X.sessionsKeyPlan(rows, 'a', 'j', null), { kind: 'move', id: 'b' });
+  assert.deepEqual(X.sessionsKeyPlan(rows, 'b', 'k', null), { kind: 'move', id: 'a' });
+});
+
+/* 336 回归：Enter 仍是「看树」预览（v1.43.0），当前会话只给解释 */
+testExtra('336 回归：Enter 仍是预览（v1.43.0）', () => {
+  const rows = [{ id: 'a' }, { id: 'b' }];
+  assert.deepEqual(X.sessionsKeyPlan(rows, 'b', 'Enter', 'a'), { kind: 'preview', id: 'b' });
+  assert.deepEqual(X.sessionsKeyPlan(rows, 'a', 'Enter', 'a'), { kind: 'current', id: 'a' });
+  assert.deepEqual(X.sessionsKeyPlan(rows, null, 'Enter', 'a'), { kind: 'none', id: null });
+});
+
+/* 337 回归：v1.38.0 的三条 @container 与容器本体仍在（焦点改动没波及布局降级） */
+testExtra('337 回归：v1.38.0 的 @container 与 container-type 仍在', () => {
+  [
+    '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
+    '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
+    '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
+  ].forEach((r) => assert.ok(src.includes(r), 'v1.38.0 的容器查询被删/被改写：' + r));
+  const list = cssRuleBodies('.gt-sessions-list');
+  assert.ok(list.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
+    '.gt-sessions-list 丢了 container-type:inline-size');
 });
 
 if (extraFailures.length) {
