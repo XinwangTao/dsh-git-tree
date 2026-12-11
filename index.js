@@ -405,8 +405,10 @@ const SESSIONS_MAX_OFFSET = 100000
 /** /sessions 认的排序键。burn 是默认：它就是「哪个会话烧得最凶」的直接答案。
  *  pressure 补的是 burn 的盲区：burn 的 0.5·records 权重偏向「最长」，
  *  而 pressure 是「单位工作量里谁最吃力」（每千条记录的压缩次数）。
- *  toolEvenness 补的是另一侧：pressure 看压缩，它看**工具用得平不平**（越小越偏科）。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness']
+ *  toolEvenness 补的是另一侧：pressure 看压缩，它看**工具用得平不平**（越小越偏科）。
+ *  callDensityTrend 与上面几个都不同：它们全是**水平量**（总共多少次、多长），它是**方向量**
+ *  （会话内部在加速还是减速）。两个会话可以 toolCalls / records 完全相同，一个在加速一个在减速。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -477,6 +479,7 @@ function makeSession(id, project, dir, files) {
     compactions: null,
     toolCalls: null,
     toolEvenness: null,
+    callDensityTrend: null,
   }
 }
 
@@ -549,6 +552,43 @@ export function toolEvennessOf(counts) {
   return Math.round(entropy / norm * 10) / 10
 }
 
+/* ── 工具调用密度趋势 callDensityTrend = 会话内部「在加速还是减速」的方向量 ────────
+ * 已发布的指标全是**水平量**（总共多少次、多长、多偏科）：两个会话可以有完全相同的
+ * toolCalls 与 records，却一个在加速、一个在减速。这里是第一个**方向量**。
+ *
+ *   把事件序列（按落盘行顺序）对半切：
+ *     half            = floor(n / 2)
+ *     callsFirst      = 前 half 条事件里 type === 'tool/call' 的条数
+ *     callsSecond     = 后 (n - half) 条里同类型的条数
+ *     callDensityTrend = (callsSecond / (n - half)) / (callsFirst / half)
+ *   >1 = 后半更密（加速）；<1 = 后半更疏（减速）；=1 = 前后一样。
+ *
+ * 为什么它不能像 toolCalls 那样流式累加：中点 half 依赖事件总数 n，扫到一半时 n 还不知道。
+ * 做法（见 makeCounter）：只记每条 tool/call 的**事件下标**（一个整数，不是整条事件），
+ * 扫描结束后拿 half 切一刀数一遍 —— 内存是 O(调用次数)，与 15000+ 条记录 / 30MB 文件无关，
+ * 也**不需要第二遍读盘**。绝不把事件本身留在内存里。
+ *
+ * 边界一律 null，绝不伪造：
+ *  · n < 20：两半各不到 10 条，「一半」没有统计意义；
+ *  · callsFirst === 0：分母为 0，比值无定义 —— **绝不填一个「很大」的数冒充加速**；
+ *  · 参数不是有限数 / 两半长度为 0：算不出来。
+ * callsSecond === 0 是**可算的 0**（后半确实一次都没调用），不是 null。
+ */
+export const TREND_MIN_EVENTS = 20
+export function callDensityTrendOf(events, callsFirst, callsSecond) {
+  if (!Number.isFinite(events) || events < TREND_MIN_EVENTS) return null
+  if (!Number.isFinite(callsFirst) || !Number.isFinite(callsSecond)) return null
+  const half = Math.floor(events / 2)
+  const second = events - half
+  if (half <= 0 || second <= 0) return null
+  if (callsFirst <= 0 || callsSecond < 0) return null
+  const value = (callsSecond / second) / (callsFirst / half)
+  if (!Number.isFinite(value)) return null
+  /* 2 位小数：这个量实测集中在 0.85~1.2，1 位会把绝大多数会话挤成 0.9/1.0/1.2，
+   * 等于把方向量又拍回水平量（同 toolEvenness 用 1 位、这里必须更细的理由）。 */
+  return Math.round(value * 100) / 100
+}
+
 /** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。
  *  字段形状：{ id, project, title, mtime, bytes, records|null, compactions|null, toolCalls|null,
  *  burn|null, pressure|null, pressureHeavy, toolEvenness|null }
@@ -556,7 +596,8 @@ export function toolEvennessOf(counts) {
  *  burn 由调用方按「整份清单」算好再传进来：这样分母不随分页/筛选/limit 变形。
  *  不传（或传不进数字）就是 null —— 「这份清单没给它算过分」，不是「0 分」。
  *  pressure 只依赖会话自己的字段，所以在这里现算；与 sortValue 共用 pressureOf，避免两处算法分叉。
- *  pressureHeavy 没有 null 语义（布尔），pressure 为 null 时它就是 false。 */
+ *  pressureHeavy 没有 null 语义（布尔），pressure 为 null 时它就是 false。
+ *  callDensityTrend 由 measureSession 按整份磁盘历史算好（2 位小数），这里只做类型收口。 */
 function publicSession(session, burn) {
   const pressure = pressureOf(session)
   return {
@@ -576,6 +617,9 @@ function publicSession(session, burn) {
     // 工具分布均匀度（1 位小数）：measureSession 里按工具名分布算好，算不出就是 null，
     // 绝不退回 0 —— 0 读起来是「极度偏科」，而「没算出来」是另一件事。
     toolEvenness: typeof session.toolEvenness === 'number' ? session.toolEvenness : null,
+    /* 工具密度趋势（2 位小数，方向量）：同一条 measureSession 算好。null = 事件太少（< 20）、
+     * 前 half 一次调用都没有（比值无定义）、或根本没量到 —— 绝不退回 0 或 Infinity。 */
+    callDensityTrend: typeof session.callDensityTrend === 'number' ? session.callDensityTrend : null,
   }
 }
 
@@ -800,6 +844,11 @@ function makeCounter() {
     /* 工具名分布 Map<name, count>：toolEvenness 的原料，与 toolCalls 共用同一次解析。
      * 到 measureSession 末尾才折算成一个数，不把 Map 甩进 /sessions 的 200 条清单。 */
     toolNames: new Map(),
+    /* 密度趋势的原料：每条 tool/call 的**事件下标**（从 0 数）。
+     * 只存整数、每个调用一个，内存是 O(调用次数)；绝不把事件本身或整份 type 数组留在内存里
+     * （最大会话 15000+ 条 / 30MB，留下任何按条计的东西都是白烧内存）。
+     * 为什么不能边扫边数：中点 half = floor(n/2) 要等 n 定下来才知道，见 callDensityTrendOf。 */
+    callPositions: [],
     /* 回合耗时的原料：turn/start 与 turn/end 的 {turn, time}。
      * 收成两个数组、到扫描末尾再配对 —— 多文件拼接时行顺序不保证等于 seq 顺序，
      * 边扫边算会把「先 end 后 start」的文件拼法算成配对失败。 */
@@ -819,6 +868,9 @@ function makeCounter() {
           const record = JSON.parse(trimmed)
           if (record.type === 'tool/call') {
             acc.toolCalls += 1
+            // 事件下标（0 基）：acc.records 刚在上面 +1，所以减 1 就是这一条在序列里的位置。
+            // 坏 JSON 行也占一个位置（它确实是一条事件），与 records 的口径一致。
+            acc.callPositions.push(acc.records - 1)
             // 派发结构与 toolCalls 共用同一次解析：多解析一遍等于把 3 万行再走一次
             const data = record.data
             const toolName = data && typeof data.name === 'string' ? data.name : ''
@@ -1439,6 +1491,7 @@ const NO_STATS = {
   dispatch: null,
   turns: null,
   retries: null,
+  callDensityTrend: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1479,6 +1532,12 @@ async function measureSession(session, deadline) {
       return (left - right) || (a.index - b.index)
     })
     .map(({ entry }) => entry.tokens)
+  /* 密度趋势：同一趟扫描里只记了每条 tool/call 的事件下标，这里按 half = floor(n/2) 切一刀。
+   * 两半各自的调用数一次循环就能数出来 —— 不重读文件、不留事件正文。 */
+  const trendHalf = Math.floor(counter.records / 2)
+  let trendCallsFirst = 0
+  for (const index of counter.callPositions) if (index < trendHalf) trendCallsFirst += 1
+  const callDensityTrend = callDensityTrendOf(counter.records, trendCallsFirst, counter.toolCalls - trendCallsFirst)
   /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
@@ -1487,6 +1546,8 @@ async function measureSession(session, deadline) {
     toolCalls: counter.toolCalls,
     // 工具分布均匀度：同一趟扫描收齐的工具名分布折算成一个数（唯一 < 2 或 0 次调用 → null）
     toolEvenness: toolEvennessOf(counter.toolNames),
+    // 密度趋势（方向量）：同一趟扫描收齐的事件下标按 half 切出来的前后调用密度之比
+    callDensityTrend,
     rhythm,
     effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
     // 派发结构：与 toolCalls 同一次流式扫描里收齐，不额外读盘
@@ -1625,6 +1686,9 @@ function sortValue(session, key, scores) {
   // 均匀度：与 publicSession 同一个字段。null（没算出来 / 唯一工具 < 2 / 0 次调用）
   // 同样交给上面的 null 末尾规则 —— 0 在降序里会排到「最偏科」那一头去冒充真实取值。
   if (key === 'toolEvenness') return typeof session.toolEvenness === 'number' ? session.toolEvenness : null
+  /* 密度趋势：与 publicSession 同一个字段（已经 2 位小数）。null（事件 < 20 / 前 half 0 次调用 /
+   * 没量到）同样交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「急速减速」。 */
+  if (key === 'callDensityTrend') return typeof session.callDensityTrend === 'number' ? session.callDensityTrend : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }

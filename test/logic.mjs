@@ -842,6 +842,31 @@ function fakeRuntimeSmoke() {
   }));
   const sessionsEvennessCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (k4c) 工具密度趋势（Host 契约：publicSession.callDensityTrend，2 位小数）——**第一个方向量**。
+   *      2 = 后半调用密度是前半的两倍（加速 +100%）；0.33 = 只剩三分之一（减速 -67%）；
+   *      1 = 前后完全一样（p50 就是 1，必须显示成「前后均匀」而不是「加速 1.00」）；
+   *      第四行 null（事件 < 20 / 前半 0 次调用）→ **整段不渲染**。
+   *      这是端到端看门狗：把 client.js 里 trendText 的判空改成显示数字，纯函数断言仍然绿，
+   *      只有渲染能拦住「null 行凭空长出一格」。 */
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-trend-fast', project: 'p1', title: '越跑越密的会话', mtime: 2000, bytes: 8000, records: 1000, compactions: 3, toolCalls: 100, burn: 40, callDensityTrend: 2 },
+      { id: 'sess-trend-slow', project: 'p1', title: '越跑越疏的会话', mtime: 1000, bytes: 9000, records: 2000, compactions: 5, toolCalls: 200, burn: 60, callDensityTrend: 0.33 },
+      { id: 'sess-trend-flat', project: 'p1', title: '前后一样的会话', mtime: 1500, bytes: 8500, records: 1200, compactions: 4, toolCalls: 150, burn: 50, callDensityTrend: 1 },
+      { id: 'sess-trend-null', project: 'p1', title: '算不出来的会话', mtime: 3000, bytes: 7000, records: null, compactions: null, toolCalls: null, burn: null, callDensityTrend: null },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-trend',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsTrendCapture = { nodes: captured.nodes, text: captured.text };
+
   /* (k5) 插件已更新但没重启（GET /git-tree/health 的 stale / repoVersion / version）：
    *      磁盘 1.12.1、运行中 1.9.0 → 提示条出现且两个版本号都在；同一份数据 stale=false →
    *      整条不渲染（老 Host 没有这两个字段时行为与升级前一致）。health 走 props 注入：
@@ -969,6 +994,7 @@ function fakeRuntimeSmoke() {
     slowestCapture: slowestCapture, slowestDiag: slowestDiag, noSlowestCapture: noSlowestCapture,
     sessionsPressureCapture: sessionsPressureCapture, sessionsNoPressureCapture: sessionsNoPressureCapture,
     sessionsEvennessCapture: sessionsEvennessCapture,
+    sessionsTrendCapture: sessionsTrendCapture,
     staleCapture: staleCapture, staleDiag: staleDiag,
     noStaleCapture: noStaleCapture, noStaleDiag: noStaleDiag,
     staleDismissedCapture: staleDismissedCapture,
@@ -1057,7 +1083,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 277;
+const EXTRA_TOTAL = 294;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -5109,6 +5135,296 @@ testExtra('277 渲染：有值的行显示均匀度，null 行整段不渲染', 
   // 行数没变：加一格不许把别的行挤掉
   const rows = cap.nodes.filter((n) => n.props && typeof n.props.className === 'string' && n.props.className.indexOf('gt-session') >= 0 && n.props['data-session']);
   assert.strictEqual(rows.length, 3, '三个会话应都在，实际 ' + rows.length);
+});
+
+/* ── 278~284 工具均匀度（toolEvenness）也是一个排序键（v1.36.1 补）─────────────
+ * 背景：Host 从 v1.36.0 起就把 toolEvenness 列进 SESSION_SORT_KEYS（sortValue 里有显式
+ * 分支、null 排末尾），会话行上也显示了 0.44 / 0.83 这种数字 —— 但客户端那份表漏了它，
+ * 下拉框里没有这一项：**数字看得见，却没法按它排**。
+ * 这不是「UI 承诺做不到的动作」（v1.19.0），是它的反面：Host 做得到、UI 不给入口。
+ * 这里守三件事：两份表逐字一致 / 排序时 null 仍排末尾 / 文案只描述分布、不判好坏。 */
+
+/* 278 两份表逐字一致。
+ * 为什么读 index.js 源码而不是 import：两份表都是模块内 const（都没导出），
+ * 而为了读一个私有常量去 import 整份 Host 不值当；源码文本是唯一真源，
+ * 用正则抽出来逐项比对 —— 任何一边加键或删键都会变红。 */
+testExtra('278 客户端 SESSION_SORT_KEYS 与 Host 逐字一致（含 toolEvenness）', () => {
+  assert.ok(X.SESSION_SORT_KEYS.indexOf('toolEvenness') >= 0,
+    '客户端缺 toolEvenness: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(X.isSessionSortKey('toolEvenness'), true,
+    'isSessionSortKey 拒了 toolEvenness（onChange 会把用户的选项打回 burn）');
+  const hostSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+  const m = hostSrc.match(/const SESSION_SORT_KEYS = \[([^\]]*)\]/);
+  assert.ok(m, 'index.js 里找不到 SESSION_SORT_KEYS 定义');
+  const hostKeys = m[1].split(',')
+    .map((s) => s.trim().replace(/^['"]|['"]$/g, ''))
+    .filter((s) => s.length > 0);
+  assert.deepEqual(X.SESSION_SORT_KEYS, hostKeys,
+    '两份排序键表不一致：客户端 [' + X.SESSION_SORT_KEYS.join(',') + '] / Host [' + hostKeys.join(',') + ']');
+});
+
+/* 279 入口真的在界面上：下拉框的选项列表逐项等于 SESSION_SORT_KEYS，
+ *     并且每个键都有能解析成非空文本的文案（漏一条 = 下拉里出现一行空白）。 */
+testExtra('279 下拉框有 toolEvenness 选项且每个键都有双语文案', () => {
+  const cap = smokeResult && smokeResult.sessionsEvennessCapture;
+  assert.ok(cap, '缺少会话视图渲染捕获');
+  const sel = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'sessions-sort');
+  assert.ok(sel, '会话视图缺少 data-gt="sessions-sort" 排序控件');
+  const opts = Array.isArray(sel.props.children) ? sel.props.children : [sel.props.children];
+  const values = opts.map((o) => o && o.props && o.props.value);
+  assert.deepEqual(values, X.SESSION_SORT_KEYS, '下拉选项必须与 SESSION_SORT_KEYS 一一对应: ' + values.join(','));
+  const opt = opts.find((o) => o && o.props && o.props.value === 'toolEvenness');
+  assert.ok(opt, '排序控件缺少 toolEvenness 选项（这就是本 bug 本身）');
+  assert.strictEqual(opt.props.children, X.STRINGS.zh.sessionsSortToolEvenness, '选项文案应取 STRINGS.zh');
+  X.SESSION_SORT_KEYS.forEach((k) => {
+    const labelKey = X.SESSION_SORT_LABELS[k];
+    assert.ok(labelKey, '排序键缺少文案键: ' + k);
+    ['zh', 'en'].forEach((lang) => {
+      const s = X.STRINGS[lang][labelKey];
+      assert.ok(typeof s === 'string' && s.trim().length > 0, lang + ' 的 ' + labelKey + ' 为空');
+    });
+  });
+});
+
+/* 280 降序：0.9 在 0.3 前面；且不修改入参数组（sortSessions 契约：返回新数组）。 */
+testExtra('280 按工具均匀度降序排序', () => {
+  const list = [
+    { id: 'skew', toolEvenness: 0.3 },
+    { id: 'flat', toolEvenness: 0.9 },
+    { id: 'mid', toolEvenness: 0.6 },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'toolEvenness', 'desc').map((s) => s.id), ['flat', 'mid', 'skew']);
+  assert.deepEqual(list.map((s) => s.id), ['skew', 'flat', 'mid'], 'sortSessions 改了入参数组');
+});
+
+/* 281 null 排末尾（降序）：[0.3, null, 0.9] → [0.9, 0.3, null]。
+ *     口径与 Host 的 sortValue 一致：算不出来就是 null，不许当 0 参与排序
+ *     （当 0 会让「没测过」的会话沉到最底，看着像「最均匀」）。 */
+testExtra('281 工具均匀度 null 排末尾（降序，不当 0）', () => {
+  const list = [
+    { id: 'low', toolEvenness: 0.3 },
+    { id: 'nil', toolEvenness: null },
+    { id: 'high', toolEvenness: 0.9 },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'toolEvenness', 'desc').map((s) => s.id), ['high', 'low', 'nil']);
+});
+
+/* 282 升序时 null 仍排末尾（不是跑到最前面）；缺失键与坏形状（字符串）同样当 null。 */
+testExtra('282 工具均匀度升序时 null 仍排末尾', () => {
+  const list = [
+    { id: 'low', toolEvenness: 0.3 },
+    { id: 'nil', toolEvenness: null },
+    { id: 'high', toolEvenness: 0.9 },
+    { id: 'missing' },
+    { id: 'stringy', toolEvenness: '0.5' },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'toolEvenness', 'asc').map((s) => s.id),
+    ['low', 'high', 'nil', 'missing', 'stringy']);
+});
+
+/* 283 文案口径：只描述分布、不判好坏；且要短到能进 144px 的下拉框
+ *     （与 228 同一条尺子：zh <= 12 字 / en <= 32 字符，.gt-sessions-sort 是 max-width 144px）。 */
+testExtra('283 工具均匀度文案不判好坏且能放进 144px 下拉框', () => {
+  const zh = X.STRINGS.zh.sessionsSortToolEvenness;
+  const en = X.STRINGS.en.sessionsSortToolEvenness;
+  assert.ok(zh.length <= 12, 'zh 文案过长（下拉框 144px 放不下）: ' + zh);
+  assert.ok(en.length <= 32, 'en 文案过长（下拉框 144px 放不下）: ' + en);
+  assert.ok(zh.indexOf('均匀') >= 0, 'zh 文案应写明指标名（均匀度）: ' + zh);
+  assert.ok(/evenness/i.test(en), 'en 文案应写明指标名（evenness）: ' + en);
+  assert.strictEqual(/[好差优劣]/.test(zh), false, 'zh 文案出现了价值判断（只描述分布）: ' + zh);
+  assert.strictEqual(/\b(good|bad|better|worse|best|worst|poor|great|excellent|higher)\b/i.test(en), false,
+    'en 文案出现了价值判断（只描述分布）: ' + en);
+});
+
+/* 284 选这一项时请求真的带出去：URL 是唯一构建入口，sort 走编码后的键名；
+ *     不认识的键仍回落 burn —— 不能把 toolEvenness 写成默认值。 */
+testExtra('284 选工具均匀度时 URL 带 sort=toolEvenness', () => {
+  assert.strictEqual(X.sessionsListUrl('toolEvenness', 'desc', 200, 0, ''),
+    '/git-tree/sessions?sort=toolEvenness&order=desc&limit=200');
+  assert.strictEqual(X.sessionsListUrl('nope', 'desc', 200, 0, ''),
+    '/git-tree/sessions?sort=burn&order=desc&limit=200', '未知键应回落 burn');
+});
+
+/* ── 285~293 工具密度趋势 callDensityTrend（**第一个方向量**）────────────────────
+ * 已发布的指标全是水平量（总共多少次、多长、多偏科）。这个是方向量：
+ *   trend = (后半工具调用数 / 后半事件数) / (前半工具调用数 / 前半事件数)
+ * > 1 越跑越密、= 1 前后一样、< 1 越跑越疏（Host 已舍到 2 位小数）。
+ * 这里守四件事：① 方向一眼看懂（不给「0.33 是加速还是减速」这种心算）；② 正好 1 说「前后均匀」
+ * 而不是「加速 1.00」；③ null / 坏形状整段不渲染；④ 只描述、不评价。 */
+
+/* 285 加速：2 = 后半密度是前半的两倍 → 「加速 +100%」。
+ * 用百分比而不是倍数：方向词已经给了方向，数字只需要给「差多少」，免得用户心算「×2 是什么的 2 倍」。 */
+testExtra('285 密度趋势 2：文案表明在加速（+100%）', () => {
+  const zh = X.callDensityTrendText(2, 'zh');
+  const en = X.callDensityTrendText(2, 'en');
+  assert.ok(zh.indexOf('加速') >= 0, 'zh 没说明方向（加速）: ' + zh);
+  assert.ok(zh.indexOf('+100%') >= 0, 'zh 缺偏离量 +100%: ' + zh);
+  assert.strictEqual(zh.indexOf('减速'), -1, 'zh 把加速说成了减速: ' + zh);
+  assert.ok(/faster/i.test(en), 'en 没说明方向（faster）: ' + en);
+  assert.ok(en.indexOf('+100%') >= 0, 'en 缺偏离量 +100%: ' + en);
+});
+
+/* 286 减速：0.33 = 后半只剩三分之一密度 → 「减速 -67%」，且不许带「加速」两个字。 */
+testExtra('286 密度趋势 0.33：文案表明在减速（-67%）', () => {
+  const zh = X.callDensityTrendText(0.33, 'zh');
+  const en = X.callDensityTrendText(0.33, 'en');
+  assert.ok(zh.indexOf('减速') >= 0, 'zh 没说明方向（减速）: ' + zh);
+  assert.ok(zh.indexOf('-67%') >= 0, 'zh 缺偏离量 -67%: ' + zh);
+  assert.strictEqual(zh.indexOf('加速'), -1, 'zh 把减速说成了加速: ' + zh);
+  assert.ok(/slower/i.test(en), 'en 没说明方向（slower）: ' + en);
+  assert.ok(en.indexOf('-67%') >= 0, 'en 缺偏离量 -67%: ' + en);
+});
+
+/* 287 **本任务的核心**：正好 1 必须说「前后均匀」。
+ * p50 就是 1.000 —— 一半真实会话前后完全一样。写成「加速 1.00」等于给「没变化」贴了一个方向，
+ * 而且所有行的数字都在 1 附近，会让人以为有个叫「加速」的指标、值恒为 1。 */
+testExtra('287 密度趋势 1：文案表明「前后均匀」，不是「加速 1.00」', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const s = X.callDensityTrendText(1, lang);
+    assert.ok(s.length > 0, lang + ' 1 必须上屏（不是缺失）');
+    assert.strictEqual(/\d/.test(s), false, lang + ' 前后一样时不该给数字: ' + s);
+    assert.strictEqual(/加速|faster|减速|slower/i.test(s), false, lang + ' 把「没变化」贴成了方向: ' + s);
+  });
+  assert.ok(X.callDensityTrendText(1, 'zh').indexOf('前后均匀') >= 0, 'zh 1 应写「前后均匀」');
+  assert.ok(/even/i.test(X.callDensityTrendText(1, 'en')), 'en 1 应写 even');
+  // 比 2 位更细的输入（1.001 / 0.999）四舍五入后偏离 0 个百分点：同样不许输出「+0%」
+  [1.001, 0.999].forEach((v) => {
+    ['zh', 'en'].forEach((lang) => {
+      const s = X.callDensityTrendText(v, lang);
+      assert.strictEqual(/%/.test(s), false, '偏离不足 1% 不许输出 0%: ' + v + ' → ' + s);
+    });
+  });
+});
+
+/* 288 null = 没算出来（事件 < 20 / 前半 0 次调用 / 根本没量到）→ 整段不渲染。
+ * 95.8% 的会话有值，给剩下 4% 画「—」或 0 会让人以为功能坏了，或者以为「已经停手」。 */
+testExtra('288 密度趋势 null / 缺失：整段空串', () => {
+  ['zh', 'en'].forEach((lang) => {
+    assert.strictEqual(X.callDensityTrendText(null, lang), '', lang + ' null 必须空串');
+    assert.strictEqual(X.callDensityTrendText(undefined, lang), '', lang + ' undefined 必须空串');
+  });
+  const row = { id: 'sess-old-host', records: 10, compactions: 1, toolCalls: 5 };
+  assert.strictEqual(X.callDensityTrendText(row.callDensityTrend, 'zh'), '', '老 Host 缺键必须空串');
+});
+
+/* 289 坏形状一律空串且不抛：字符串 '1.5' 不是数、NaN / ±Infinity 不是有限数、负数越出比值定义域。
+ * 另一面：**0 是合法值**（Host 明说「后半一次调用都没有」= 可算的 0）→ 减速 -100%，
+ * 不能把它和 null 一起吞掉，否则「会话后半程停手」这件事永远看不见。 */
+testExtra('289 密度趋势坏形状：空串且不抛；0 是合法值', () => {
+  const bad = ['1.5', 'x', '', NaN, Infinity, -Infinity, -0.1, -1, -2, true, false, {}, [], function () {}, Symbol('2')];
+  bad.forEach((v) => {
+    assert.doesNotThrow(() => X.callDensityTrendText(v, 'zh'), '坏形状抛错了: ' + String(v));
+    assert.strictEqual(X.callDensityTrendText(v, 'zh'), '', '坏形状必须空串: ' + String(v));
+  });
+  const zero = X.callDensityTrendText(0, 'zh');
+  assert.ok(zero.indexOf('减速') >= 0 && zero.indexOf('-100%') >= 0, '0 应是减速 -100%（后半没调用），实际 ' + zero);
+});
+
+/* 290 两套文案齐备、插值真的接参数、说明交代了量纲与「1 = 一样」。 */
+testExtra('290 密度趋势文案：中英键齐备、{pct} 插值生效、说明写清量纲', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    ['sessionsTrendUp', 'sessionsTrendDown', 'sessionsTrendEven', 'sessionsTrendNote', 'sessionsSortCallDensityTrend']
+      .forEach((key) => {
+        assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+        assert.strictEqual(typeof table[key], 'string', lang + ' 的 ' + key + ' 不是字符串');
+        assert.ok(table[key].trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+      });
+    assert.ok(table.sessionsTrendUp.indexOf('{pct}') >= 0, lang + ' 加速文案没有 {pct}: ' + table.sessionsTrendUp);
+    assert.ok(table.sessionsTrendDown.indexOf('{pct}') >= 0, lang + ' 减速文案没有 {pct}: ' + table.sessionsTrendDown);
+    assert.ok(X.t(lang, 'sessionsTrendUp', { pct: 42 }).indexOf('42') >= 0, lang + ' 插值没生效');
+    // 说明文字要交代「比值怎么读」：单看「+20%」不知道是相对什么
+    assert.ok(table.sessionsTrendNote.indexOf('>1') >= 0 && table.sessionsTrendNote.indexOf('<1') >= 0,
+      lang + ' 的说明没写清方向判据: ' + table.sessionsTrendNote);
+  });
+});
+
+/* 291 只描述、不评价：加速不是好消息，减速也不是坏消息（会话收尾时调用变疏是正常的）。
+ *     顺带守下拉框宽度：.gt-sessions-sort 是 max-width:144px（同 283 的尺子）。 */
+testExtra('291 密度趋势文案不判好坏，且能放进 144px 下拉框', () => {
+  const zhText = [
+    X.STRINGS.zh.sessionsTrendUp, X.STRINGS.zh.sessionsTrendDown, X.STRINGS.zh.sessionsTrendEven,
+    X.STRINGS.zh.sessionsTrendNote, X.callDensityTrendText(2, 'zh'),
+    X.callDensityTrendText(0.33, 'zh'), X.callDensityTrendText(1, 'zh'),
+  ].join(' ');
+  assert.strictEqual(/[好差优劣]/.test(zhText), false, 'zh 文案出现了价值判断: ' + zhText);
+  const enText = [
+    X.STRINGS.en.sessionsTrendUp, X.STRINGS.en.sessionsTrendDown, X.STRINGS.en.sessionsTrendEven,
+    X.STRINGS.en.sessionsTrendNote, X.callDensityTrendText(2, 'en'),
+    X.callDensityTrendText(0.33, 'en'), X.callDensityTrendText(1, 'en'),
+  ].join(' ');
+  assert.strictEqual(/\b(good|bad|better|worse|best|worst|poor|great|excellent|higher)\b/i.test(enText), false,
+    'en 文案出现了价值判断: ' + enText);
+  assert.ok(X.STRINGS.zh.sessionsSortCallDensityTrend.length <= 12,
+    'zh 排序文案过长（144px 放不下）: ' + X.STRINGS.zh.sessionsSortCallDensityTrend);
+  assert.ok(X.STRINGS.en.sessionsSortCallDensityTrend.length <= 32,
+    'en 排序文案过长（144px 放不下）: ' + X.STRINGS.en.sessionsSortCallDensityTrend);
+  assert.ok(X.STRINGS.zh.sessionsSortCallDensityTrend.indexOf('趋势') >= 0, 'zh 排序文案要写明是趋势');
+  assert.ok(/trend/i.test(X.STRINGS.en.sessionsSortCallDensityTrend), 'en 排序文案要写明是 trend');
+});
+
+/* 292 渲染：三行有值各自长出一格（加速 / 减速 / 前后均匀），null 行整段不存在。
+ *     这条守两件事：① 纯函数对、接线没接上；② null 行凭空长出「加速 0.00」这种假数据。 */
+testExtra('292 渲染：有值的行显示方向，null 行整段不渲染', () => {
+  const cap = smokeResult && smokeResult.sessionsTrendCapture;
+  assert.ok(cap, '缺少密度趋势渲染捕获');
+  const cells = cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'session-trend');
+  assert.strictEqual(cells.length, 3, '只有三行有值，null 行必须整段不渲染，实际 ' + cells.length);
+  const texts = cells.map((n) => String(n.props.children));
+  assert.ok(texts.some((t) => t.indexOf('加速') >= 0 && t.indexOf('+100%') >= 0), '加速那行没上屏: ' + texts.join(' | '));
+  assert.ok(texts.some((t) => t.indexOf('减速') >= 0 && t.indexOf('-67%') >= 0), '减速那行没上屏: ' + texts.join(' | '));
+  assert.ok(texts.some((t) => t.indexOf('前后均匀') >= 0), '前后一样那行没写「前后均匀」: ' + texts.join(' | '));
+  texts.forEach((t) => {
+    assert.strictEqual(t.indexOf('—'), -1, '空白不许用 — 占位: ' + t);
+    assert.strictEqual(/加速\s*1(\.0+)?%?/.test(t), false, '出现了「加速 1.00」这种废话: ' + t);
+  });
+  cells.forEach((n) => {
+    assert.ok(typeof n.props.title === 'string' && n.props.title.trim().length > 0,
+      '每一格都要带说明（「+100%」单独出现，用户不知道是相对前半还是相对平均）');
+  });
+  const rows = cap.nodes.filter((n) => n.props && typeof n.props.className === 'string'
+    && n.props.className.indexOf('gt-session') >= 0 && n.props['data-session']);
+  assert.strictEqual(rows.length, 4, '四个会话应都在（加一格不许挤掉行），实际 ' + rows.length);
+});
+
+/* 293 它真的是排序键：Host 与客户端两份表逐字一致（278 已守），这里守排序行为 ——
+ *     null 与坏形状一律排末尾，升序降序都一样（不许跑到最前面冒充「最疏」）。 */
+testExtra('293 按密度趋势排序：升序降序都把 null 排末尾', () => {
+  const list = [
+    { id: 'slow', callDensityTrend: 0.33 },
+    { id: 'nil', callDensityTrend: null },
+    { id: 'fast', callDensityTrend: 2 },
+    { id: 'flat', callDensityTrend: 1 },
+    { id: 'missing' },
+    { id: 'stringy', callDensityTrend: '1.5' },
+  ];
+  assert.strictEqual(X.isSessionSortKey('callDensityTrend'), true,
+    'isSessionSortKey 拒了 callDensityTrend（onChange 会把用户的选项打回 burn）');
+  assert.deepEqual(X.sortSessions(list, 'callDensityTrend', 'desc').map((s) => s.id),
+    ['fast', 'flat', 'slow', 'nil', 'missing', 'stringy']);
+  assert.deepEqual(X.sortSessions(list, 'callDensityTrend', 'asc').map((s) => s.id),
+    ['slow', 'flat', 'fast', 'nil', 'missing', 'stringy']);
+  assert.deepEqual(list.map((s) => s.id), ['slow', 'nil', 'fast', 'flat', 'missing', 'stringy'],
+    'sortSessions 改了入参数组');
+  assert.strictEqual(X.sessionsListUrl('callDensityTrend', 'desc', 200, 0, ''),
+    '/git-tree/sessions?sort=callDensityTrend&order=desc&limit=200');
+});
+
+/* 294 这一格不能把会话行撑破（v1.27.0「右侧被裁 345px」那类 bug 的同类哨兵）。
+ * 数字来自真实测量（headless Edge + 本文件的行 CSS + 13px 基准字号）：
+ *   含趋势格的固定宽度和是 459px（不含是 402px），>=480px 整行放得下，
+ *   再窄只会挤标题/溢出右侧。所以约定：<=480px 时这一格隐藏 ——
+ *   等于把窄面板的几何还原成加这格之前。删掉这条媒体查询不会让任何纯函数用例变红，
+ *   只会让窄面板真的开始裁字，所以由这条静态契约兜住（同 238 的判据思路）。 */
+testExtra('294 趋势格窄面板（<=480px）隐藏，不撑破会话行', () => {
+  const bodies = cssRuleBodies('.gt-session-trend');
+  assert.ok(bodies.length >= 1, '找不到 .gt-session-trend 规则块，断言不能空转');
+  assert.ok(bodies.some((b) => /white-space\s*:\s*nowrap/.test(b)),
+    '趋势格必须 nowrap：换行会把整行撑高、与相邻行错位。现有规则: ' + bodies.join(' | '));
+  assert.ok(bodies.some((b) => /flex\s*:\s*0\s+0\s+auto/.test(b)),
+    '趋势格必须 flex:0 0 auto（不参与伸缩，宽度由标题让出）。现有规则: ' + bodies.join(' | '));
+  const media = /@media \(max-width: 480px\) \{ \.gt-session-trend \{ display:\s*none; \} \}/.exec(src);
+  assert.ok(media, '缺 (max-width: 480px) 下隐藏 .gt-session-trend 的媒体查询：459px 固定宽在窄面板会裁掉右侧');
 });
 
 if (extraFailures.length) {

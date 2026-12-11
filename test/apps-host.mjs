@@ -1225,6 +1225,138 @@ ok('stats 的 session 里也有 toolEvenness=0.1（与清单同一份投影）',
   evenSkewStats.status === 200 && (evenSkewStats.body.session || {}).toolEvenness === 0.1,
   JSON.stringify((evenSkewStats.body || {}).session))
 
+// ===== 工具密度趋势 callDensityTrend = 会话内部「在加速还是减速」的方向量 =====
+/* 为什么单独造一组：上面所有指标都是**水平量**（总共多少次、多长、多偏科），
+ * 这一条是第一个**方向量** —— 两个会话 toolCalls / records 可以完全一样，一个在加速一个在减速。
+ * 全部纯 .jsonl（不依赖 zstd，Node 20 上也能跑），把公式与 null 边界钉死。
+ * 每条会话 100 条事件 = 前 50 条 + 后 50 条，half 正好 50：
+ *   trend-accel    前 5 次调用 / 后 25 次 → (25/50)/(5/50) = 5        （加速，> 1）
+ *   trend-round    前 7 次调用 / 后  9 次 →  (9/50)/(7/50) = 1.2857… → 1.29（2 位小数，不是 1.3）
+ *   trend-steady   前 10 / 后 10        → 1                          （匀速，正好等于 1）
+ *   trend-decel    前 25 / 后  5        → 0.2                        （减速，< 1 且 > 0）
+ *   trend-noprefix 前  0 / 后 50        → null（callsFirst=0，分母为 0，比值无定义）
+ *   trend-short    9 + 10 = 19 条事件   → null（少于 20 条，「一半」没有统计意义） */
+const TREND_ROOT = join(FIXTURE_DIR, 'sessions-trend')
+const TREND_PROJECT = join(TREND_ROOT, '--trend-project--')
+/** 两半各造若干事件，前 N 条是 tool/call，其余用 step/start 占位（同样是事件，会计入 n）。 */
+const trendRecords = (firstEvents, firstCalls, secondEvents, secondCalls) => {
+  const rows = []
+  for (let i = 0; i < firstEvents; i += 1) {
+    rows.push(i < firstCalls ? { type: 'tool/call', data: { name: 'pwsh' } } : { type: 'step/start', data: {} })
+  }
+  for (let i = 0; i < secondEvents; i += 1) {
+    rows.push(i < secondCalls ? { type: 'tool/call', data: { name: 'pwsh' } } : { type: 'step/start', data: {} })
+  }
+  return rows
+}
+const TREND_SESSIONS = [
+  ['trend-accel', 50, 5, 50, 25, 6000],
+  ['trend-round', 50, 7, 50, 9, 5000],
+  ['trend-steady', 50, 10, 50, 10, 4000],
+  ['trend-decel', 50, 25, 50, 5, 3000],
+  ['trend-noprefix', 50, 0, 50, 50, 2000],
+  ['trend-short', 9, 5, 10, 3, 1000],
+]
+mkdirSync(TREND_PROJECT, { recursive: true })
+for (const [id, firstEvents, firstCalls, secondEvents, secondCalls, ago] of TREND_SESSIONS) {
+  writePlainSession(join(TREND_PROJECT, id), trendRecords(firstEvents, firstCalls, secondEvents, secondCalls),
+    new Date(NOW - ago))
+}
+process.env.GITTREE_SESSIONS_ROOT = TREND_ROOT
+mod.resetSessionsCache()
+
+const trendRes = await call('/git-tree/sessions')
+const trendRows = (trendRes.body || {}).sessions || []
+const trendById = Object.fromEntries(trendRows.map(s => [s.id, s]))
+const trendIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// 95) 字段契约：6 行都**有**这个键（不是缺省 undefined），类型只允许 number|null
+ok('每行都有 callDensityTrend(number|null) 键',
+  trendRows.length === 6
+  && trendRows.every(s => Object.prototype.hasOwnProperty.call(s, 'callDensityTrend')
+    && (s.callDensityTrend === null || typeof s.callDensityTrend === 'number')),
+  JSON.stringify(trendRows.map(s => s.id + ':' + s.callDensityTrend)))
+
+// 96) 匀速：前后两半调用占比相同 → 正好 1（不是 1.0000001）
+ok('匀速（前 10 / 后 10，各 50 条）→ callDensityTrend === 1',
+  (trendById['trend-steady'] || {}).records === 100
+  && (trendById['trend-steady'] || {}).callDensityTrend === 1,
+  JSON.stringify(trendById['trend-steady']))
+
+// 97) 加速：后半密得多 → (25/50)/(5/50) = 5，且必须 > 1
+const trendAccel = (trendById['trend-accel'] || {}).callDensityTrend
+ok('加速（前 5 / 后 25）→ callDensityTrend === 5 且 > 1',
+  trendAccel === 5 && trendAccel > 1,
+  JSON.stringify(trendById['trend-accel']))
+
+// 98) 减速：前半密 → 0.2，必须 < 1 且 > 0（不是 0、不是负数、不是 Infinity）
+const trendDecel = (trendById['trend-decel'] || {}).callDensityTrend
+ok('减速（前 25 / 后 5）→ callDensityTrend === 0.2 且 < 1、> 0',
+  trendDecel === 0.2 && trendDecel < 1 && trendDecel > 0,
+  JSON.stringify(trendById['trend-decel']))
+
+// 99) 关键边界：前 half 一次调用都没有 → null（比值无定义）。
+//     绝不能是 Infinity（浮点除零的诱人结果）、也不能是 0（读起来是「彻底减速」）
+const trendNoPrefix = (trendById['trend-noprefix'] || {}).callDensityTrend
+ok('前 half 0 次调用 → callDensityTrend === null（不是 Infinity、不是 0）',
+  trendNoPrefix === null && !Number.isFinite(trendNoPrefix) && trendNoPrefix !== 0,
+  JSON.stringify(trendById['trend-noprefix']))
+
+// 100) 事件太少：19 条 < 20 → null（两半各不到 10 条，「一半」没有统计意义）
+ok('事件总数 19（< 20）→ callDensityTrend === null',
+  (trendById['trend-short'] || {}).records === 19
+  && (trendById['trend-short'] || {}).callDensityTrend === null,
+  JSON.stringify(trendById['trend-short']))
+
+// 101) 2 位小数：9/7 = 1.2857… → 1.29（1 位小数会压成 1.3，等于把方向量又拍回水平量）
+ok('9/7 比值 → callDensityTrend === 1.29（2 位小数，不是 1.3 / 1 / 1.2857）',
+  (trendById['trend-round'] || {}).callDensityTrend === 1.29,
+  JSON.stringify(trendById['trend-round']))
+ok('所有取值都已经是 2 位小数（Math.round(v*100)/100 幂等）',
+  trendRows.every(s => s.callDensityTrend === null
+    || Math.round(s.callDensityTrend * 100) / 100 === s.callDensityTrend),
+  JSON.stringify(trendRows.map(s => s.id + ':' + s.callDensityTrend)))
+
+// 102) 公式直测（出口与排序都只读同一个字段，公式本身用共用函数钉死）
+/* 100 条事件 → half=50 / second=50，比值就是「后半每 50 条的调用数 / 前半每 50 条的调用数」：
+ *   (5, 5) → 1；(5, 25) → 5；(25, 5) → 0.2；(5, 0) → 0（后半真的 0 次是可算的 0，不是 null）；
+ *   (0, 50) → null；19 条 → null；20 条（下边界）→ 可算。 */
+ok('callDensityTrendOf：匀速=1 / 加速=5 / 减速=0.2 / 后半 0 次=0 / 前 half 0 次=null / 19 条=null / 20 条可算',
+  mod.callDensityTrendOf(100, 5, 5) === 1
+  && mod.callDensityTrendOf(100, 5, 25) === 5
+  && mod.callDensityTrendOf(100, 25, 5) === 0.2
+  && mod.callDensityTrendOf(100, 5, 0) === 0
+  && mod.callDensityTrendOf(100, 0, 50) === null
+  && mod.callDensityTrendOf(19, 5, 5) === null
+  && mod.callDensityTrendOf(20, 1, 1) === 1,
+  JSON.stringify([mod.callDensityTrendOf(100, 5, 5), mod.callDensityTrendOf(100, 5, 25),
+    mod.callDensityTrendOf(100, 25, 5), mod.callDensityTrendOf(100, 5, 0),
+    mod.callDensityTrendOf(100, 0, 50), mod.callDensityTrendOf(19, 5, 5),
+    mod.callDensityTrendOf(20, 1, 1)]))
+
+// 103) 排序键真的生效：降序 5 → 1.29 → 1 → 0.2，两个 null 在末尾
+const trendDesc = await call('/git-tree/sessions?sort=callDensityTrend&order=desc')
+const trendDescIds = trendIds(trendDesc.body)
+ok('sort=callDensityTrend&order=desc：5 → 1.29 → 1 → 0.2，两个 null 在末尾',
+  trendDesc.status === 200
+  && trendDescIds.slice(0, 4).join(',') === 'trend-accel,trend-round,trend-steady,trend-decel'
+  && trendDescIds.slice(4).every(id => (trendById[id] || {}).callDensityTrend === null),
+  trendDescIds.join(','))
+
+// 104) 关键反例：升序时 null 仍然在末尾（不能被当成最小值排到最前）
+const trendAsc = await call('/git-tree/sessions?sort=callDensityTrend&order=asc')
+const trendAscIds = trendIds(trendAsc.body)
+ok('sort=callDensityTrend&order=asc：0.2 → 1 → 1.29 → 5，null 仍在末尾',
+  trendAscIds.slice(0, 4).join(',') === 'trend-decel,trend-steady,trend-round,trend-accel'
+  && trendAscIds.slice(4).every(id => (trendById[id] || {}).callDensityTrend === null),
+  trendAscIds.join(','))
+
+// 105) /stats 与清单走同一份投影（publicSession），字段不会只在一处出现
+const trendStats = await call('/git-tree/stats?sessionId=trend-accel')
+ok('stats 的 session 里也有 callDensityTrend=5（与清单同一份投影）',
+  trendStats.status === 200 && (trendStats.body.session || {}).callDensityTrend === 5,
+  JSON.stringify((trendStats.body || {}).session))
+
 // ===== limit 上限 = 200（与扫盘统计上限 SESSIONS_LIMIT 一致） =====
 // 205 个会话：前 3 个有真实统计（mtime 最新，必进前 200），其余 202 个是空目录。
 const CAP_ROOT = join(FIXTURE_DIR, 'sessions-cap')

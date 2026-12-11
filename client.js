@@ -240,6 +240,14 @@
        * （191/200 同值，全是没压缩过的会话）。写「≈ 压缩次数」是让用户知道两个排序出来的
        * 顺序一样，不必白试一遍；不顺带吹这两个选项各有区分度——它们没有。 */
       sessionsSortPressure: '压力（≈压缩次数）',
+      /* 只描述分布、不判好坏（v1.36.0 口径）：0–1 是「工具调用摊得平不平」，
+       * 摊得平不代表这个会话更好（只用一种工具也可能是对的），所以不带任何方向词。
+       * 「（分布）」是为了和上面的「工具调用」（次数）区分开，不是「越高越好」。 */
+      sessionsSortToolEvenness: '工具均匀度（分布）',
+      /* 工具密度趋势是**方向量**（会话内部在加速还是减速），与上面几个「水平量」不是一类。
+       * 名字里点明「方向」，与「工具均匀度（分布）」用同一套括号写法区分维度。
+       * 10 个字，能放进 144px 的下拉框（同 283 那条尺子）。 */
+      sessionsSortCallDensityTrend: '工具密度趋势（方向）',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
       sessionsEmpty: '没有会话',
@@ -264,6 +272,25 @@
        * 给剩下 26% 画「—」会让四分之一的行看着像坏了。 */
       sessionsToolEvenness: '工具均匀 {value}',
       sessionsToolEvennessNote: '工具调用分布的均匀度（0–1，越大越均摊；只描述分布，不作评价）',
+      /* 工具密度趋势（Host：callDensityTrend，2 位小数）= 后半程每事件的工具调用数 ÷ 前半程。
+       * **这是本仓库第一个「方向量」**：其他指标都在说「总共多少」，它说「越跑越密还是越跑越疏」。
+       *
+       * 为什么不用「加速 1.00」这种「方向词 + 原值」的写法：实测 p50 就是 1.000 —— 一半会话
+       * 前后完全一样。给它们贴上「加速」，等于把「没变化」标成一个方向；而所有行的数字都是
+       * 1.00 附近，又会让人以为「有个叫加速的指标，值恒为 1」。
+       * 所以：正好 1（Host 已经舍到 2 位）→ 只写「前后均匀」，不给数字；离开 1 才写方向。
+       *
+       * 为什么偏离量用百分比而不是倍数：方向词已经说明了往那边走，数字只需要说明「差多少」。
+       * 「加速 ×2」还得心算「是前半的两倍还是两倍于平均」；「加速 +100%」不用心算。
+       * 而且倍数在减速侧会读成 0.33 倍（比 1 小），百分比侧则是 -67%，方向与量级一致。
+       *
+       * 为什么不给「快/慢」分档：没有数据支撑一条阈值。p10/p90 是 0.857/1.200，
+       * 硬切「>=1.2 算快」等于把 20% 的会话说成「快」——那是编数据。
+       * 文案只描述变化，不出现「好/差/优/劣」（同 toolEvenness 的口径）。 */
+      sessionsTrendUp: '加速 +{pct}%',
+      sessionsTrendDown: '减速 -{pct}%',
+      sessionsTrendEven: '前后均匀',
+      sessionsTrendNote: '后半程每事件的工具调用数 ÷ 前半程（>1 越跑越密，<1 越跑越疏；1 = 前后一样。只描述会话内部变化，不作评价）',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
       /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释），
@@ -523,6 +550,10 @@
       sessionsSortBytes: 'Size',
       // Same redundancy as the zh table: pressure = compactions per 1k records, identical order.
       sessionsSortPressure: 'Pressure ≈ Compactions',
+      // Spread only, no verdict (same caliber as the zh table): how evenly, not how well.
+      sessionsSortToolEvenness: 'Tool evenness (spread)',
+      // Same parenthetical convention as the zh table: this one is a direction, not a level.
+      sessionsSortCallDensityTrend: 'Density trend (direction)',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
       sessionsEmpty: 'No sessions',
@@ -538,6 +569,13 @@
       // Tool-call evenness: spread only, no verdict (a narrow toolset is not a defect).
       sessionsToolEvenness: 'tool evenness {value}',
       sessionsToolEvennessNote: 'how evenly tool calls are spread (0–1; higher is more even; describes spread, not quality)',
+      /* Same reasoning as the zh table: exactly 1 is "unchanged", and half of real sessions are
+       * exactly 1 — printing "faster 1.00" would label no-change as a direction. The number is the
+       * signed percent deviation, so the direction word plus a magnitude needs no mental arithmetic. */
+      sessionsTrendUp: 'faster +{pct}%',
+      sessionsTrendDown: 'slower -{pct}%',
+      sessionsTrendEven: 'even throughout',
+      sessionsTrendNote: 'tool-call density of the second half ÷ the first half (>1 = denser later, <1 = sparser later, 1 = unchanged; describes change inside the session, not quality)',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsFoot: 'Click a row for its dispatch stats · sessions with fewer than 3 dispatches show none',
@@ -732,7 +770,11 @@
    * 一遍是为了两件事：① 视图切换 / 本地缓存时能就地重排，不必再发一次请求；
    * ② 排序规则能被 node 直接测到。
    * 两条硬规则：null（Host 没算出来）无论 asc/desc 一律排末尾；绝不修改入参数组。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure'];
+  /* 工具均匀度（toolEvenness）必须在这份表里：Host 从 v1.36.0 起就把该键列进
+   * SESSION_SORT_KEYS（index.js），sortValue 里也有显式分支（null 排末尾），但客户端漏了它 ——
+   * 行上显示了数字，下拉框却不给入口 = UI 让用户少一个动作（v1.19.0 的反面：不是承诺做不到，
+   * 而是做到了没给入口）。两份表必须逐字一致，否则 Host 能排、界面排不了。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -741,6 +783,12 @@
     toolCalls: 'sessionsSortToolCalls',
     bytes: 'sessionsSortBytes',
     pressure: 'sessionsSortPressure',
+    /* 措辞只描述分布、不判好坏：toolEvenness 的 0–1 是「工具调用摊得平不平」，
+     * 摊得平不等于这个会话好（单一工具也可能是对的）。所以文案不许出现「越高越好」。 */
+    toolEvenness: 'sessionsSortToolEvenness',
+    /* 密度趋势也是排序键：它和 toolEvenness 都能排，但方向不同 —— 均匀度问「平不平」，
+     * 趋势问「越跑越密还是越疏」。两者的判据都只看会话自己的数据，null 一律排末尾。 */
+    callDensityTrend: 'sessionsSortCallDensityTrend',
   };
   /* 燃烧分色条：复用现有泳道色板（绿 = 正常 / 蓝 = 偏高 / 粉 = 烧得最凶），不新造颜色 */
   const BURN_COLORS = { low: LANE_COLORS[2], mid: LANE_COLORS[0], high: LANE_COLORS[3] };
@@ -1138,6 +1186,31 @@
     if (typeof evenness !== 'number' || !isFinite(evenness) || evenness < 0 || evenness > 1) return '';
     const short = String(Math.round(evenness * 100) / 100);
     return t(isLang(lang) ? lang : 'zh', 'sessionsToolEvenness', { value: short });
+  }
+
+  /* 工具密度趋势 → 会话行里那一格（**方向量**：会话内部在加速还是减速）。
+   *
+   * 量纲（Host callDensityTrendOf 的同一条定义）：把事件序列对半切，
+   *   trend = (后半工具调用数 / 后半事件数) / (前半工具调用数 / 前半事件数)
+   * > 1 = 后半更密（加速）；= 1 = 前后一样；< 1 = 后半更疏（减速）。
+   *
+   * 显示规则（同 toolEvennessText / formatPressure）：
+   *   · null / undefined / 非数字 / NaN / ±Infinity / 负数 → 空串，调用方整格不渲染；
+   *   · **0 是合法值**（后半一次工具调用都没有，Host 明说这是「可算的 0」）→ 减速 -100%。
+   *
+   * 文字口径（见 STRINGS.zh.sessionsTrendUp 上方的长注释）：
+   *   · 正好 1 → 「前后均匀」，**不给数字**（p50 就是 1，一半会话没变化，
+   *     「加速 1.00」既给没变化的东西贴了方向，又让所有行看起来都是同一个数）；
+   *   · 离开 1 → 方向词 + 有符号百分比偏离（|trend-1| 四舍五入到整数百分点）。
+   *     取整后为 0 的（只可能来自比 2 位更细的输入）也归到「前后均匀」：绝不输出「+0%」。
+   *   · 不分「快/慢」档，不写价值判断 —— 手头没有能支撑阈值的数据。 */
+  function callDensityTrendText(trend, lang) {
+    if (typeof trend !== 'number' || !isFinite(trend) || trend < 0) return '';
+    const l = isLang(lang) ? lang : 'zh';
+    if (trend === 1) return t(l, 'sessionsTrendEven');
+    const pct = Math.round(Math.abs(trend - 1) * 100);
+    if (!(pct > 0)) return t(l, 'sessionsTrendEven');
+    return trend > 1 ? t(l, 'sessionsTrendUp', { pct: pct }) : t(l, 'sessionsTrendDown', { pct: pct });
   }
 
   /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
@@ -3855,6 +3928,15 @@
     '.gt-session-pressure[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
     /* 工具分布均匀度：中性色（只描述分布，没有好坏档位，所以没有 data-level 变体） */
     '.gt-session-evenness { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
+    /* 工具密度趋势（方向量）：与均匀度同一种中性样式 —— 「在加速」不是好消息也不是坏消息，
+       所以没有 data-level 变体。宽度由 .gt-session-title（flex:1 1 auto + min-width:0，v1.27.0 的修法）
+       让出来，这一格自身 flex:0 0 auto 不参与伸缩。
+       要不要担心撑破？实测（headless Edge + 本文件的真实行 CSS + 13px 基准字号，
+       最长的 meta 文案「记录 1,000 · 压缩 3 · 工具 100」）：这一行所有 flex:0 0 auto 的格子
+       meta 135.3 + 均匀 64.1 + 趋势 56.6 + 压力 47.2 + 时间 52 + 色条 46 + 6 个 8px gap + 左右 20px 内边距
+       = 459px（不含趋势是 402px）。所以宽度 >=480px 时整行刚好放得下（480 时标题还剩 11px），
+       **低于 480px 只会挤掉标题/溢出，不会自己收窄** —— 见下面 480px 那条媒体查询。 */
+    '.gt-session-trend { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     /* 未统计（burn=null）：灰色虚线占位，不画彩色分色条，也不写 0 分 */
     '.gt-session-bar[data-level="none"] { box-sizing:border-box; background:transparent; border:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.22)); }',
     '.gt-session-score[data-level="none"] { flex:0 0 auto; font-size:10px; color: var(--dsw-alias-label-tertiary,#8b919c); }',
@@ -3879,6 +3961,13 @@
     '.gt-sessions-preview-open { flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 10px; border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-sessions-preview-note { min-width:0; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
     '.gt-preview-open { flex:0 0 auto; }',
+    /* 趋势这一格是本次新增的，所以在它自己要开始挤标题之前先撤掉：
+       480px 是本行「含趋势刚好放得下」的实测阈值（459px 固定宽 + gap/内边距 + 至少几像素标题）。
+       低于它就整格隐藏 —— 等于把 320~480px 这段的几何**还原成加这一格之前**，
+       新指标不会让任何原本没被裁的宽度开始被裁。 */
+    '@media (max-width: 480px) { .gt-session-trend { display:none; } }',
+    /* 极窄时继续退让（原有规则，未改）：连参考信息一起收掉，只留标题与色条 ——
+       它们才真正回答「哪个会话最烧」。 */
     '@media (max-width: 320px) { .gt-session-meta, .gt-session-evenness, .gt-session-time { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
     '.gt-tab-title { font-weight:600; }',
@@ -6387,6 +6476,10 @@
              * 空串 → 这一格整段不渲染（不画「—」占位：74% 的会话有值，给剩下 26% 画占位符
              * 会让四分之一的行看着像坏了）。见 toolEvennessText 的「绝不显示成 0」。 */
             const evenText = toolEvennessText(s ? s.toolEvenness : null, lang);
+            /* 工具密度趋势（Host：callDensityTrend，2 位小数）：老 Host 没有这个键 →
+             * 空串 → 这一格整段不渲染（不画「—」占位：95.8% 的会话有值，给剩下的画占位
+             * 会让零星的空白看起来像坏了）。见 callDensityTrendText 的「1 不写成加速 1.00」。 */
+            const trendText = callDensityTrendText(s ? s.callDensityTrend : null, lang);
             const title = s && typeof s.title === 'string' && s.title.trim()
               ? s.title
               : (id ? id.slice(0, 20) : tt('sessionsNoTitle'));
@@ -6415,6 +6508,15 @@
                   'data-gt': 'session-evenness',
                   title: tt('sessionsToolEvennessNote'),
                 }, evenText)
+                : null,
+              /* 方向量单独一格：它回答的是「这个会话越跑越密还是越疏」，与均匀度的「平不平」
+               * 是两个问题，并进同一格会让两个量纲（0–1 与 %）混在一句话里。 */
+              trendText
+                ? h('span', {
+                  className: 'gt-session-trend',
+                  'data-gt': 'session-trend',
+                  title: tt('sessionsTrendNote'),
+                }, trendText)
                 : null,
               // 压力 = 每千条记录的压缩次数；pressureHeavy 是唯一一档（>=20），用现有警示色
               pressText
@@ -7530,8 +7632,11 @@
       burnLevel: burnLevel,
       formatPressure: formatPressure,
       toolEvennessText: toolEvennessText,
+      callDensityTrendText: callDensityTrendText,
       relativeTime: relativeTime,
       SESSION_SORT_KEYS: SESSION_SORT_KEYS,
+      SESSION_SORT_LABELS: SESSION_SORT_LABELS,
+      isSessionSortKey: isSessionSortKey,
       BURN_COLORS: BURN_COLORS,
       readViewKey: readViewKey,
       writeViewKey: writeViewKey,
