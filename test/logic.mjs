@@ -570,6 +570,37 @@ function fakeRuntimeSmoke() {
   flushEffects();
   const recentDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
 
+  /* (m) 压缩的真实代价 + turn-end 收尾：
+   *     compaction 带 tokens/rangeStart/rangeEnd（新 Host 契约）→ 行标题要报出「切掉 6.1 万 tokens」；
+   *     turn-end completed 不许落行，interrupted 要落一行错误行（错误导航能数到 1/1）；
+   *     底部图例追加「压缩共切掉 …」。老 Host 不带这些字段时行为必须与改动前完全一致（见 (f)）。 */
+  store.set('dsh-git-tree:view.v1', 'tree');
+  store.set('dsh-git-tree:prefs', JSON.stringify({ lang: 'zh' }));
+  const compactCostNodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'compaction', seq: 2, time: 2000, tokens: 61359, rangeStart: 9, rangeEnd: 284, turn: 4 },
+    { kind: 'tool-result', seq: 3, time: 3000, callId: 'cc3', name: 'edit', args: { path: 'a.js' },
+      call: { name: 'edit', argsRaw: '{"path":"a.js"}' }, callTime: 2900, isError: false, content: '', subCalls: [] },
+    { kind: 'turn-end', seq: 4, time: 4000, turn: 4, reason: 'completed' },
+    { kind: 'turn-end', seq: 5, time: 5000, turn: 5, reason: 'interrupted' },
+  ];
+  effects.length = 0;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-compact-cost',
+    useChat: (selector) => selector({ legacy: { nodes: compactCostNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const compactCostCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const compactCostDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+  // 同一份数据去掉 turn-end 后的行数：completed 不落行、interrupted 落 1 行 → 实渲染应比它多 1
+  const compactCostRowsWithoutTurnEnd = win2.__DSH_GITTREE_DEBUG__.buildRelayTree(
+    compactCostNodes.filter((n) => n.kind !== 'turn-end'), [], [], null, [], 'zh',
+  ).rows.length;
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -579,6 +610,8 @@ function fakeRuntimeSmoke() {
     trimmedCapture: trimmedCapture, plainCapture: plainCapture, bothCapture: bothCapture, trimmedDiag: trimmedDiag,
     sessionsCapture: sessionsCapture, sessionsNullCapture: sessionsNullCapture,
     recentCapture: recentCapture, recentDiag: recentDiag,
+    compactCostCapture: compactCostCapture, compactCostDiag: compactCostDiag,
+    compactCostRowsWithoutTurnEnd: compactCostRowsWithoutTurnEnd,
   };
 }
 
@@ -661,7 +694,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 108;
+const EXTRA_TOTAL = 123;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -2047,6 +2080,167 @@ testExtra('渲染 smoke burn=null 显示未统计', () => {
   assert.equal(X.burnLevel(0), 'low');
   assert.equal(X.STRINGS.en.sessionsUncounted, 'not measured', 'en 文案缺失');
   assert.equal(X.STRINGS.zh.sessionsUncountedNote, '其中 {n} 个未统计', 'zh 说明文案缺失');
+});
+
+/* 109. formatTokens：中文大数用「万」（61359 → 6.1 万） */
+testExtra('formatTokens zh 大数用万', () => {
+  assert.equal(X.formatTokens(61359, 'zh'), '6.1 万');
+  assert.ok(X.formatTokens(61359, 'zh').indexOf('万') >= 0, 'zh 应含「万」');
+  assert.equal(X.formatTokens(72674, 'zh'), '7.3 万');
+});
+
+/* 110. formatTokens：英文大数用 k（61359 → 61.4k） */
+testExtra('formatTokens en 大数用 k', () => {
+  assert.equal(X.formatTokens(61359, 'en'), '61.4k');
+  assert.equal(X.formatTokens(72674, 'en'), '72.7k');
+  assert.equal(X.formatTokens(3883428, 'en'), '3.9M');
+  assert.equal(X.formatTokens(3883428, 'zh'), '388.3 万');
+});
+
+/* 111. formatTokens：小于 1 万不缩写，保留千分位（8747 → 8,747） */
+testExtra('formatTokens 小于一万保留千分位', () => {
+  assert.equal(X.formatTokens(8747, 'zh'), '8,747');
+  assert.equal(X.formatTokens(8747, 'en'), '8,747');
+  assert.equal(X.formatTokens(999, 'zh'), '999');
+  assert.equal(X.formatTokens(1000, 'zh'), '1,000');
+});
+
+/* 112. formatTokens：非数字 / 空串 / undefined / NaN → 空串（调用方据此不显示） */
+testExtra('formatTokens 非法输入返回空串', () => {
+  assert.equal(X.formatTokens(null, 'zh'), '');
+  assert.equal(X.formatTokens('', 'zh'), '');
+  assert.equal(X.formatTokens(undefined, 'zh'), '');
+  assert.equal(X.formatTokens(NaN, 'zh'), '');
+  assert.equal(X.formatTokens('61359', 'zh'), '');
+});
+
+/* 113. formatTokens：0 / 负数不是有效代价，别显示「0 tokens」 */
+testExtra('formatTokens 0 与负数返回空串', () => {
+  assert.equal(X.formatTokens(0, 'zh'), '');
+  assert.equal(X.formatTokens(-5, 'zh'), '');
+  assert.equal(X.formatTokens(0, 'en'), '');
+});
+
+/* 114. 渲染 smoke：带 tokens 的 compaction 节点 → 该行文本含「6.1 万」 */
+testExtra('渲染 smoke compaction 行显示切掉的 token', () => {
+  const cap = smokeResult && smokeResult.compactCostCapture;
+  assert.ok(cap, 'smoke 未渲染带 tokens 的压缩会话');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('6.1 万') >= 0, '压缩行没显示 token 代价，实际: ' + text.slice(0, 200));
+  assert.ok(text.indexOf('压缩上下文 · 切掉 6.1 万 tokens') >= 0, '压缩行标题不合契约，实际: ' + text.slice(0, 200));
+});
+
+/* 115. 渲染 smoke：不带 tokens 的 compaction 节点 → 不崩、不显示空白 tokens、退回旧文案 */
+testExtra('渲染 smoke 无 tokens 的压缩行退回旧文案', () => {
+  const cap = smokeResult && smokeResult.compactCapture;
+  assert.ok(cap, 'smoke 未渲染压缩会话');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('压缩上下文') >= 0, '缺少旧文案「压缩上下文」');
+  assert.equal(text.indexOf('切掉'), -1, '没有 tokens 时不许出现「切掉」');
+  assert.equal(text.indexOf('tokens'), -1, '没有 tokens 时不许显示空白 tokens');
+  assert.equal(cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'compact-tokens').length, 0,
+    '没有数据时底部不许出现压缩代价（不许显示 0）');
+});
+
+/* 116. 渲染 smoke：turn-end + completed → 不产生额外行（断言行数） */
+testExtra('渲染 smoke turn-end completed 不产生行', () => {
+  const cap = smokeResult && smokeResult.compactCostCapture;
+  assert.ok(cap, 'smoke 未渲染 turn-end 会话');
+  const rows = cap.nodes.filter((n) => n.props && n.props.role === 'treeitem').length;
+  assert.equal(rows, smokeResult.compactCostRowsWithoutTurnEnd + 1,
+    'completed 不该落行、interrupted 应落 1 行：实渲染 ' + rows
+    + ' / 去掉 turn-end 后 ' + smokeResult.compactCostRowsWithoutTurnEnd);
+});
+
+/* 117. 渲染 smoke：turn-end + interrupted → 一行错误行，且错误导航数到 1/1 */
+testExtra('渲染 smoke turn-end interrupted 落错误行', () => {
+  const cap = smokeResult && smokeResult.compactCostCapture;
+  assert.ok(cap, 'smoke 未渲染 turn-end 会话');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('本轮中断') >= 0, '缺少「本轮中断」行，实际: ' + text.slice(0, 200));
+  assert.ok(text.indexOf('错误 1/1') >= 0, '中断行没进错误导航，实际: ' + text.slice(0, 240));
+});
+
+/* 118. lastDiag.compactTokens 等于窗口内 compaction 的 tokens 之和 */
+testExtra('lastDiag.compactTokens 等于压缩 token 之和', () => {
+  const d = smokeResult && smokeResult.compactCostDiag;
+  assert.ok(d, 'lastDiag 未写入');
+  assert.equal(d.compactTokens, 61359, '实际 compactTokens=' + (d && d.compactTokens));
+});
+
+/* 119. 渲染 smoke：底部图例条追加「压缩共切掉 6.1 万 tokens」 */
+testExtra('渲染 smoke 底部显示压缩总代价', () => {
+  const cap = smokeResult && smokeResult.compactCostCapture;
+  assert.ok(cap, 'smoke 未渲染带 tokens 的压缩会话');
+  const el = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'compact-tokens');
+  assert.ok(el, '底部缺少 data-gt="compact-tokens"');
+  const kids = Array.isArray(el.props.children) ? el.props.children : [el.props.children];
+  const line = kids.join(' ');
+  assert.ok(line.indexOf('压缩共切掉 6.1 万 tokens') >= 0, '文案不合契约: ' + line);
+});
+
+/* 120. compaction 行 detail 带条数区间；老 Host（无 tokens/range）逐字退回旧文案 */
+testExtra('compaction 行 detail 带条数区间且老 Host 原样退回', () => {
+  const tree = X.buildRelayTree([
+    { kind: 'compaction', seq: 2, time: 2000, tokens: 61359, rangeStart: 9, rangeEnd: 284 },
+  ], [], [], null, [], 'zh');
+  const row = tree.rows[0];
+  assert.equal(row.glyph, 'wait', '分类必须仍是 wait（灰圈不动光束/图例）');
+  assert.equal(row.title, '压缩上下文 · 切掉 6.1 万 tokens');
+  assert.ok(row.detail.indexOf('第 9–284 条') >= 0, 'detail 缺条数区间: ' + row.detail);
+  assert.equal(tree.compactTokens, 61359);
+  // 老版本 Host：只写 kind/seq/time —— 必须与改动前逐字一致
+  const legacy = X.buildRelayTree([{ kind: 'compaction', seq: 1, time: 1000 }], [], [], null, [], 'zh');
+  assert.equal(legacy.rows[0].title, '压缩上下文');
+  assert.equal(legacy.rows[0].detail, '压缩历史消息');
+  assert.equal(legacy.rows[0].glyph, 'wait');
+  assert.equal(legacy.compactTokens, 0);
+  // 只有一端区间时不写半个区间
+  const half = X.buildRelayTree([{ kind: 'compaction', seq: 1, time: 1, rangeStart: 9 }], [], [], null, [], 'zh');
+  assert.equal(half.rows[0].detail, '压缩历史消息');
+});
+
+/* 121. compaction 行 en 文案（61.4k / records） */
+testExtra('compaction 行 en 文案', () => {
+  const tree = X.buildRelayTree([
+    { kind: 'compaction', seq: 1, time: 1000, tokens: 61359, rangeStart: 9, rangeEnd: 284 },
+  ], [], [], null, [], 'en');
+  assert.equal(tree.rows[0].title, 'Context compacted · 61.4k tokens');
+  assert.ok(tree.rows[0].detail.indexOf('records 9–284') >= 0, 'en detail: ' + tree.rows[0].detail);
+});
+
+/* 122. turn-end：aborted 文案 + 都分类成 error（错误导航能取到）；completed 不落行 */
+testExtra('turn-end 文案与 error 分类', () => {
+  const zh = X.buildRelayTree([{ kind: 'turn-end', seq: 1, time: 1000, turn: 1, reason: 'aborted' }], [], [], null, [], 'zh');
+  assert.equal(zh.rows.length, 1, 'aborted 应落 1 行');
+  assert.equal(zh.rows[0].title, '本轮中止');
+  assert.equal(zh.rows[0].glyph, 'error');
+  assert.equal(zh.rows[0].isError, true);
+  assert.deepEqual(X.navRows(zh.rows, 'error'), [0], '中断行必须能被错误导航取到');
+  const en = X.buildRelayTree([{ kind: 'turn-end', seq: 1, time: 1000, turn: 1, reason: 'interrupted' }], [], [], null, [], 'en');
+  assert.equal(en.rows[0].title, 'Turn interrupted');
+  assert.deepEqual(X.navRows(en.rows, 'error'), [0]);
+  const done = X.buildRelayTree([{ kind: 'turn-end', seq: 1, time: 1000, turn: 1, reason: 'completed' }], [], [], null, [], 'zh');
+  assert.equal(done.rows.length, 0, 'completed 不许落行');
+  // 缺 reason（老 Host / 残缺数据）同样不落行
+  const bare = X.buildRelayTree([{ kind: 'turn-end', seq: 1, time: 1000, turn: 1 }], [], [], null, [], 'zh');
+  assert.equal(bare.rows.length, 0, '缺 reason 时不许凭空落行');
+});
+
+/* 123. turn-end 的第四种 reason：'error'（真实数据里存在，早期版本会静默丢弃） */
+testExtra('turn-end reason=error 不能静默丢弃', () => {
+  const zh = X.buildRelayTree([{ kind: 'turn-end', seq: 1, time: 1000, turn: 1, reason: 'error' }], [], [], null, [], 'zh');
+  assert.equal(zh.rows.length, 1, 'reason=error 必须落 1 行（早期版本会静默丢掉）');
+  assert.equal(zh.rows[0].title, '本轮出错');
+  assert.equal(zh.rows[0].glyph, 'error');
+  assert.equal(zh.rows[0].isError, true);
+  assert.deepEqual(X.navRows(zh.rows, 'error'), [0], '出错行必须能被错误导航取到');
+  const en = X.buildRelayTree([{ kind: 'turn-end', seq: 1, time: 1000, turn: 1, reason: 'error' }], [], [], null, [], 'en');
+  assert.equal(en.rows[0].title, 'Turn errored');
+  // 三档文案互不相同：error / interrupted / aborted 不能混用同一个
+  const titles = new Set(['error', 'interrupted', 'aborted'].map((r) =>
+    X.buildRelayTree([{ kind: 'turn-end', seq: 1, time: 1000, turn: 1, reason: r }], [], [], null, [], 'zh').rows[0].title));
+  assert.equal(titles.size, 3, '三种异常收尾的文案必须互不相同');
 });
 
 if (extraFailures.length) {

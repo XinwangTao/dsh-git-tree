@@ -918,6 +918,179 @@ ok('真实形状 fixture：命中节点缓存后返回的节点与首次一致�
   && (realAgain.body || {}).totalRecords === 6,
   JSON.stringify({ n: ((realAgain.body && realAgain.body.nodes) || []).length, total: (realAgain.body || {}).totalRecords }))
 
+/* ===== 压缩代价与轮次结束：compaction 行不许是空的 =====
+ * 这套 fixture 复用上面同一套写法（临时根 + writePlainSession + /history），
+ * 钉的是三件真实落盘的事：
+ *   · compaction/start 建节点、compaction/summary 按 compactionId **只富化不新建**
+ *     （实测 134 start + 124 summary，各自建节点会翻倍成 258 行）；
+ *   · summary 正文绝不进响应（单条实测 9685 字 × 124 条 = 1.2MB），只要 tokens 与区间；
+ *   · turn/end 的 data.reason.kind（实测 completed 64 / interrupted 1 / aborted 1）才是
+ *     「这一轮怎么结束的」真来源。
+ * 用独立会话而不是往 sess-hist 里塞：sess-hist 的断言里有「恰好 6 个节点」，
+ * 往里加记录会顺手改掉那条断言的数字，等于把回归判据削弱了。 */
+const COMPACT_AT = new Date(NOW + 1000)
+const COMPACT_RECORDS = [
+  { type: 'session', version: 4, id: 'sess-compact' },
+  { type: 'user/message', seq: 1, time: 2001, data: { content: [{ type: 'text', text: '压缩发生了什么？' }] } },
+  // 配对组 1：start 先到，summary 后到
+  { type: 'compaction/start', seq: 2, time: 2002, data: { compactionId: 'c-a', turn: 1 } },
+  { type: 'compaction/summary', seq: 3, time: 2003, data: {
+    compactionId: 'c-a',
+    summary: [{ type: 'text', text: 'BIG_SUMMARY_BODY_SHOULD_NOT_LEAK ' + 'x'.repeat(4000) }],
+    // shadowedRange 是「未排序 seqs 的首尾」，这里首尾正好是 min/max，但判定只看 seqs
+    shadowedRange: { start: 1, end: 9 },
+    shadowedSeqs: [1, 5, 9],
+    shadowedTokenCount: 6134,
+    provider: 'jlc-direct', model: 'm', maxTokens: 65536,
+    usage: { inputTokens: 401, outputTokens: 2923, totalTokens: 83068, cacheReadTokens: 79744 },
+  } },
+  // 配对组 2：区间与 token 都取最大实测值
+  { type: 'compaction/start', seq: 4, time: 2004, data: { compactionId: 'c-b', turn: 2 } },
+  { type: 'compaction/summary', seq: 5, time: 2005, data: {
+    compactionId: 'c-b', shadowedRange: { start: 10, end: 284 }, shadowedSeqs: [10, 284], shadowedTokenCount: 72674,
+  } },
+  // 孤儿 summary：没有对应 start，也不许丢数据
+  { type: 'compaction/summary', seq: 6, time: 2006, data: {
+    compactionId: 'c-orphan', shadowedRange: { start: 5, end: 7 }, shadowedSeqs: [5, 7], shadowedTokenCount: 8747,
+  } },
+  // prune：没有 compactionId，独立一条
+  { type: 'compaction/prune', seq: 7, time: 2007, data: {
+    shadowedRange: { start: 284, end: 300 }, shadowedSeqs: [284, 290, 300], shadowedTokenCount: 2222,
+  } },
+  { type: 'turn/end', seq: 8, time: 2008, data: { turn: 1, reason: { kind: 'completed' } } },
+  { type: 'turn/end', seq: 9, time: 2009, data: { turn: 2, reason: { kind: 'interrupted' } } },
+  // 只有 start、永远等不到 summary 的那条：必须保留（不丢）
+  { type: 'compaction/start', seq: 11, time: 2011, data: { compactionId: 'c-c', turn: 3 } },
+  { type: 'turn/end', seq: 12, time: 2012, data: { turn: 3, reason: { kind: 'aborted' } } },
+]
+const COMPACT_DIR = join(SESS_PROJECT, 'sess-compact')
+writePlainSession(COMPACT_DIR, COMPACT_RECORDS, COMPACT_AT)
+mod.resetSessionsCache()
+
+const compactRes = await call('/git-tree/history?sessionId=sess-compact')
+const cNodes = (compactRes.body && compactRes.body.nodes) || []
+const cBySeq = Object.fromEntries(cNodes.map(n => [n.seq, n]))
+const cCompactions = cNodes.filter(n => n.kind === 'compaction')
+const cTurnEnds = cNodes.filter(n => n.kind === 'turn-end')
+const cAllJson = JSON.stringify(cNodes)
+
+ok('压缩 fixture：GET history → 200 且节点总数 9（2 配对 + 1 孤儿 + 1 prune + 1 未配对 start + 3 turn-end + 1 user）',
+  compactRes.status === 200 && cNodes.length === 9,
+  JSON.stringify({ status: compactRes.status, n: cNodes.length, seqs: cNodes.map(n => n.seq) }))
+
+ok('compaction/start 只产出 1 个 compaction 节点（seq=2，不是 start+summary 两条）',
+  (cBySeq[2] || {}).kind === 'compaction' && cBySeq[3] === undefined
+  && cCompactions.filter(n => n.seq === 2).length === 1,
+  JSON.stringify(cBySeq[2]) + ' seq3=' + String(cBySeq[3]))
+
+ok('配对正确性的核心：summary 不新增节点（compaction 节点 5 个，不是 8 个）',
+  cCompactions.length === 5,
+  'compaction=' + cCompactions.length + ' seqs=' + cCompactions.map(n => n.seq).join(','))
+
+const cA = cBySeq[2] || {}
+ok('配对后的节点 tokens === shadowedTokenCount 原值（6134）', cA.tokens === 6134, JSON.stringify(cA))
+
+ok('配对后的节点带 rangeStart/rangeEnd（取自 shadowedSeqs 的 min/max → 1/9）',
+  cA.rangeStart === 1 && cA.rangeEnd === 9, JSON.stringify({ s: cA.rangeStart, e: cA.rangeEnd }))
+
+ok('配对后的节点保留 start 上的 turn（c-a → turn 1，c-b → turn 2）',
+  cA.turn === 1 && (cBySeq[4] || {}).turn === 2, JSON.stringify([cA.turn, (cBySeq[4] || {}).turn]))
+
+ok('第二个配对组：tokens=72674、区间 10–284',
+  (cBySeq[4] || {}).tokens === 72674 && (cBySeq[4] || {}).rangeStart === 10
+  && (cBySeq[4] || {}).rangeEnd === 284, JSON.stringify(cBySeq[4]))
+
+const cOrphan = cBySeq[6] || {}
+ok('没有配对 start 的 summary 仍产出 compaction 节点并带 tokens（8747，不丢数据）',
+  cOrphan.kind === 'compaction' && cOrphan.tokens === 8747
+  && cOrphan.rangeStart === 5 && cOrphan.rangeEnd === 7, JSON.stringify(cOrphan))
+
+const cPrune = cBySeq[7] || {}
+ok('compaction/prune 产出 compaction 节点且带 tokens（2222）+ 区间 284–300',
+  cPrune.kind === 'compaction' && cPrune.tokens === 2222
+  && cPrune.rangeStart === 284 && cPrune.rangeEnd === 300, JSON.stringify(cPrune))
+
+ok('未配对的 compaction/start 保留原节点（seq=11，且没有编造 tokens 键）',
+  (cBySeq[11] || {}).kind === 'compaction' && !('tokens' in (cBySeq[11] || {})),
+  JSON.stringify(cBySeq[11]))
+
+ok('turn/end completed → kind=turn-end、turn=1、reason=completed',
+  (cBySeq[8] || {}).kind === 'turn-end' && (cBySeq[8] || {}).turn === 1
+  && (cBySeq[8] || {}).reason === 'completed', JSON.stringify(cBySeq[8]))
+
+ok('turn/end interrupted → kind=turn-end、reason=interrupted',
+  (cBySeq[9] || {}).kind === 'turn-end' && (cBySeq[9] || {}).reason === 'interrupted',
+  JSON.stringify(cBySeq[9]))
+
+ok('turn/end 三个 reason 全都映射（completed/interrupted/aborted），共 3 个 turn-end 节点',
+  cTurnEnds.length === 3 && cTurnEnds.map(n => n.reason).join(',') === 'completed,interrupted,aborted',
+  JSON.stringify(cTurnEnds.map(n => ({ seq: n.seq, reason: n.reason }))))
+
+ok('tokens 是数字类型（不是字符串）且等于 fixture 写的值',
+  cCompactions.every(n => n.tokens === undefined || typeof n.tokens === 'number')
+  && cCompactions.filter(n => typeof n.tokens === 'number').length === 4,
+  JSON.stringify(cCompactions.map(n => typeof n.tokens)))
+
+ok('summary 正文绝不进响应（4000 字正文不到 1MB 的响应里，节点也没有 summary 字段）',
+  !cAllJson.includes('BIG_SUMMARY_BODY_SHOULD_NOT_LEAK') && cCompactions.every(n => !('summary' in n)),
+  'jsonBytes=' + cAllJson.length)
+
+ok('压缩 fixture：nodes 仍按 seq 升序',
+  JSON.stringify(cNodes.map(n => n.seq)) === JSON.stringify([...cNodes.map(n => n.seq)].sort((a, b) => a - b)),
+  cNodes.map(n => n.seq).join(','))
+
+/* ===== 区间规范化：shadowedRange 是「未排序首尾」，不是区间 =====
+ * 本机 124 条 summary 实测：range.start 恒等于 shadowedSeqs[0]、range.end 恒等于末位，
+ * 但 119 条 start > end（例如 {start:1719, end:652}，真实跨度是 287–1719）。
+ * 面板只会写「第 X–Y 条」，照抄就会显示倒过来的区间 —— 所以区间必须由 seqs 求 min/max。
+ * 这三条就是那个数据坑的看门狗：
+ *   ① 首尾乱序 → 取 min/max
+ *   ② 倒置的首尾（start 是最大值）→ 仍取 min/max
+ *   ③ 只有 shadowedRange 没有 seqs → 一个区间都不写（宁可不显示，也不显示错的） */
+const RANGE_AT = new Date(NOW + 2000)
+const RANGE_RECORDS = [
+  { type: 'session', version: 4, id: 'sess-range' },
+  { type: 'compaction/start', seq: 1, time: 3001, data: { compactionId: 'r-1', turn: 1 } },
+  { type: 'compaction/summary', seq: 2, time: 3002, data: {
+    compactionId: 'r-1', shadowedRange: { start: 500, end: 900 },
+    shadowedSeqs: [500, 100, 900], shadowedTokenCount: 111,
+  } },
+  { type: 'compaction/start', seq: 3, time: 3003, data: { compactionId: 'r-2', turn: 2 } },
+  { type: 'compaction/summary', seq: 4, time: 3004, data: {
+    compactionId: 'r-2', shadowedRange: { start: 1719, end: 652 },
+    shadowedSeqs: [1719, 300, 652], shadowedTokenCount: 222,
+  } },
+  { type: 'compaction/start', seq: 5, time: 3005, data: { compactionId: 'r-3', turn: 3 } },
+  { type: 'compaction/summary', seq: 6, time: 3006, data: {
+    compactionId: 'r-3', shadowedRange: { start: 5, end: 7 }, shadowedTokenCount: 333,
+  } },
+]
+const RANGE_DIR = join(SESS_PROJECT, 'sess-range')
+writePlainSession(RANGE_DIR, RANGE_RECORDS, RANGE_AT)
+mod.resetSessionsCache()
+
+const rangeRes = await call('/git-tree/history?sessionId=sess-range')
+const gNodes = (rangeRes.body && rangeRes.body.nodes) || []
+const gBySeq = Object.fromEntries(gNodes.map(n => [n.seq, n]))
+
+ok('区间规范化：seqs 首尾乱序 [500,100,900] → rangeStart=100 / rangeEnd=900（取 min/max，不抄首尾）',
+  (gBySeq[1] || {}).rangeStart === 100 && (gBySeq[1] || {}).rangeEnd === 900,
+  JSON.stringify(gBySeq[1]))
+
+ok('区间规范化：倒置首尾 [1719,300,652]（raw start=1719 是最大值）→ rangeStart=300 / rangeEnd=1719',
+  (gBySeq[3] || {}).rangeStart === 300 && (gBySeq[3] || {}).rangeEnd === 1719,
+  JSON.stringify(gBySeq[3]))
+
+const gNoSeqs = gBySeq[5] || {}
+ok('区间规范化：只有 shadowedRange 没有 shadowedSeqs → 两个区间键都不写（宁可不显示也不算错）',
+  gNoSeqs.kind === 'compaction' && !('rangeStart' in gNoSeqs) && !('rangeEnd' in gNoSeqs)
+  && gNoSeqs.tokens === 333,
+  JSON.stringify(gNoSeqs))
+
+ok('区间规范化：sess-range 的 3 个 compaction 节点全部 rangeStart <= rangeEnd（不含未写区间的）',
+  gNodes.filter(n => n.kind === 'compaction').every(n => !('rangeStart' in n) || n.rangeStart <= n.rangeEnd),
+  JSON.stringify(gNodes.filter(n => n.kind === 'compaction').map(n => n.rangeStart + '-' + n.rangeEnd)))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()

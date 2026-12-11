@@ -165,6 +165,13 @@
       rowModelRetry: '模型调用重试',
       rowTurnFailed: '本轮失败',
       rowCompactDetail: '压缩历史消息',
+      // 压缩的真实代价 / turn-end 异常收尾（Host 新字段；老版本不带任何新键，渲染必须退回旧文案）
+      rowCompactTokens: '压缩上下文 · 切掉 {tokens} tokens',
+      rowCompactRange: '第 {start}–{end} 条',
+      rowTurnInterrupted: '本轮中断',
+      rowTurnAborted: '本轮中止',
+      rowTurnErrored: '本轮出错',
+      legendCompacted: '压缩共切掉 {tokens} tokens',
       rowAppTool: '工具',
       rowLaunchFailed: '启动失败',
       rowLaunched: '已启动',
@@ -355,6 +362,13 @@
       rowModelRetry: 'model call retry',
       rowTurnFailed: 'turn failed',
       rowCompactDetail: 'compact history',
+      // real cost of compaction / abnormal turn end (new Host fields; old Host omits them all)
+      rowCompactTokens: 'Context compacted · {tokens} tokens',
+      rowCompactRange: 'records {start}–{end}',
+      rowTurnInterrupted: 'Turn interrupted',
+      rowTurnAborted: 'Turn aborted',
+      rowTurnErrored: 'Turn errored',
+      legendCompacted: '{tokens} tokens compacted',
       rowAppTool: 'tool',
       rowLaunchFailed: 'launch failed',
       rowLaunched: 'launched',
@@ -779,6 +793,37 @@
     const h = Math.floor(m / 60);
     const mm = m % 60;
     return h + 'h ' + (mm < 10 ? '0' + mm : String(mm)) + 'm';
+  }
+
+  /* token 数 → 人类可读短串（压缩代价上屏用）。
+   * zh: 61359 → 「6.1 万」；en: 61359 → 「61.4k」；小于 1 万不缩写、保留千分位（8747 → 8,747）。
+   * 非数字 / 负数 / NaN / 缺省 / 0 一律返回空串 —— 调用方据此「没有数据就不显示」，
+   * 绝不把「没算出来」画成「0 tokens」。lang 必须可传，否则自测没法写死格式。 */
+  function formatTokens(n, lang) {
+    if (typeof n !== 'number' || !isFinite(n) || n <= 0) return '';
+    const langKey = lang === 'en' ? 'en' : 'zh';
+    const total = Math.round(n);
+    if (total < 1000) return String(total);
+    if (total < 10000) return String(total).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    // 英文再往上一档用 M（一次会话累计几百万 token 时「3883.4k」太难读）；中文「万」够用
+    let unit = 10000;
+    let suffix = ' 万';
+    if (langKey === 'en') {
+      unit = total >= 1000000 ? 1000000 : 1000;
+      suffix = unit === 1000000 ? 'M' : 'k';
+    }
+    let short = (total / unit).toFixed(1);
+    if (short.slice(-2) === '.0') short = short.slice(0, -2);
+    return short + suffix;
+  }
+
+  /** compaction 的「第 X–Y 条」：两端都齐才写，缺一端就整句不出现（别画半个区间）。 */
+  function compactRangeText(node, lang) {
+    if (!node || typeof node !== 'object') return '';
+    const start = num(node.rangeStart, NaN);
+    const end = num(node.rangeEnd, NaN);
+    if (!isFinite(start) || !isFinite(end)) return '';
+    return t(lang === 'en' ? 'en' : 'zh', 'rowCompactRange', { start: start, end: end });
   }
 
   /* ===== 导出（Markdown 摘要 / 独立 SVG 蓝图） =====
@@ -1944,11 +1989,42 @@
 
       if (kind === 'compaction') {
         const row = base;
+        /* 分类**不改**（仍是 wait 灰圈）：改了会牵动光束与图例。
+         * 改的只是这一行的文本 —— 新 Host 会带 tokens / rangeStart / rangeEnd / turn，
+         * 老 Host（v1.5.1）一个都不带：那种数据下这套分支必须产出和以前**一模一样**的
+         * title/detail（否则「向后兼容」就成空话了）。 */
         row.glyph = 'wait';
-        row.title = tr('rowCompact');
-        row.detail = oneLine(node.reason || node.message || tr('rowCompactDetail'), 160);
+        const tokens = num(node.tokens, 0);
+        const tokenText = tokens > 0 ? formatTokens(tokens, langKey) : '';
+        row.title = tokenText ? tr('rowCompactTokens', { tokens: tokenText }) : tr('rowCompact');
+        const rangeText = compactRangeText(node, langKey);
+        const reasonText = oneLine(node.reason || node.message || '', 160);
+        row.detail = rangeText
+          ? (reasonText ? rangeText + ' · ' + reasonText : rangeText)
+          : (reasonText || tr('rowCompactDetail'));
         // 打标记：截断之后要数「当前窗口里还剩几次压缩」（tree.compactions，给 historyHint 用）
         row.__compaction = true;
+        // 只记**能显示出来**的代价：0 / 缺省 / 非数字都按 0 算，不污染底部合计
+        row.__compactTokens = tokenText ? tokens : 0;
+        add(row);
+        return;
+      }
+
+      if (kind === 'turn-end') {
+        /* 每个 turn 收尾都会有一条 completed —— 每条都落成行就是噪声（一屏全是它），只留异常收尾。
+         * interrupted / aborted 复用错误行：glyph + isError 双打，错误导航（navRows 取并集）
+         * 于是能直接跳到「这一轮是在哪被打断的」。 */
+        const endReason = typeof node.reason === 'string' ? node.reason : '';
+        /* completed 每个 turn 都有一条，落成行就是一屏噪声 —— 只留异常收尾。
+         * 除了 interrupted / aborted，真实数据里还有 reason:'error'（本机实测 3 条），
+         * 早期只判前两者会把它**静默丢掉** —— 错误被吞掉正是这插件一直要防的事。 */
+        if (endReason !== 'interrupted' && endReason !== 'aborted' && endReason !== 'error') return;
+        const row = base;
+        row.glyph = 'error';
+        row.isError = true;
+        row.title = endReason === 'aborted' ? tr('rowTurnAborted')
+          : (endReason === 'error' ? tr('rowTurnErrored') : tr('rowTurnInterrupted'));
+        row.detail = oneLine(node.message || '', 160);
         add(row);
         return;
       }
@@ -2267,7 +2343,16 @@
     /* 窗口内（截断后仍留在树上的）压缩次数。压缩前的历史被 DSH 修剪了，结构上拿不到；
      * 这个数字是唯一能如实告诉用户「为什么面板只剩这么点」的证据。 */
     let compactions = 0;
-    rows.forEach(function (d) { if (d.__compaction) compactions += 1; });
+    /* 同一窗口里所有 compaction 切掉的 token 合计：压缩的真实代价一直是不可见的，
+     * 面板只数「压缩了几次」却不数「切掉多少」，就没法回答「这个会话为什么压力大」。
+     * 只加（行上的）正数 token，老 Host 不带 tokens 时合计恒为 0 → 底部不显示。 */
+    let compactTokens = 0;
+    rows.forEach(function (d) {
+      if (!d.__compaction) return;
+      compactions += 1;
+      const tk = num(d.__compactTokens, 0);
+      if (tk > 0) compactTokens += tk;
+    });
 
     /* ---- 8) 定稿：写 index / id 并把泳道端点接上 ---- */
     rows.forEach(function (d, i) { d.__id = 'r' + i; });
@@ -2354,7 +2439,10 @@
       lane.endMs = hi === -Infinity ? null : hi;
     });
 
-    return { rows: out, lanes: lanes, truncated: truncated, compactions: compactions, history: history };
+    return {
+      rows: out, lanes: lanes, truncated: truncated, compactions: compactions,
+      compactTokens: compactTokens, history: history,
+    };
   }
 
   /* ===== 「只显示最近 N 个子代理」：显示层后置过滤（纯函数） =====
@@ -3420,6 +3508,8 @@
           const hiddenLanes = recentView ? recentView.hiddenLanes : 0;
           const truncated = tree.truncated || 0;
           const compactions = tree.compactions || 0;
+          // 窗口内压缩合计切掉的 token（老 Host 不带 tokens 时恒为 0 → 底部整条不出现）
+          const compactTokens = num(tree.compactTokens, 0);
           const history = tree.history || null;
           /* 压缩 / 降档说明条：和「已折叠更早的 N 个事件」「加载更早的子代理」分工见 historyHint 注释 */
           const hint = historyHint({
@@ -3471,10 +3561,13 @@
                 recentOnly: recentOnly === true,
                 lanesShown: lanes.length,
                 lanesHidden: hiddenLanes,
+                /* 窗口内压缩合计切掉的 token：真实环境里「压缩代价到底多大」只能靠它验
+                 * （老 Host 不带 tokens 时是 0，和「没数据」同义）。 */
+                compactTokens: compactTokens,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
-          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes]);
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -5200,6 +5293,13 @@
                     span: formatSpan(stats.spanMs, lang),
                     errors: stats.errors,
                   })),
+              // 压缩的实际代价：没有数据时整条不出现（绝不显示「0 tokens」）
+              compactTokens > 0
+                ? h('span', {
+                  className: 'gt-legend-hint',
+                  'data-gt': 'compact-tokens',
+                }, tt('legendCompacted', { tokens: formatTokens(compactTokens, lang) }))
+                : null,
               // 长会话只加载了尾部一页时，早先的子代理不在窗口里：给一个明确的「往前翻」入口
               lanes.length <= 1 && catalogList.length > 0
                 ? h('button', {
@@ -5535,6 +5635,8 @@
       matchEvent: matchEvent,
       computeStats: computeStats,
       formatSpan: formatSpan,
+      formatTokens: formatTokens,
+      compactRangeText: compactRangeText,
       buildMarkdownExport: buildMarkdownExport,
       buildSvgExport: buildSvgExport,
       buildJsonExport: buildJsonExport,

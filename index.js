@@ -630,6 +630,71 @@ function toolArgsRaw(data) {
   return undefined
 }
 
+/** 压缩节点上的配对键：compaction/start 与 compaction/summary 靠它对齐（实测真实字段名 compactionId）。 */
+function compactionIdOf(data) {
+  if (!data || typeof data !== 'object') return null
+  /* 只认 compactionId：实测 start 与 summary 两侧都带它（37/34、562/285 两批真数据都对得上）。
+   * 不拿 data.id 兜底 —— 配错一次会把两条无关节点的代价串在一起，比少配更难查。 */
+  if (typeof data.compactionId === 'string' && data.compactionId) return data.compactionId
+  return null
+}
+
+/**
+ * 一次压缩真正切掉的那段 seq 跨度（min–max）。
+ *
+ * **坑（本机 124 条 summary 实测）**：DSH 的 `shadowedRange` **不是区间**，
+ * 它是「未排序 shadowedSeqs 的首位与末位」——`{start: seqs[0], end: seqs[末]}`，
+ * 所以 start > end 是**常态**（124 条里 119 条倒置；例如 {start:1719, end:652}，
+ * 而真实跨度是 287–1719）。直接抄它会在面板上显示一个倒过来的区间。
+ * 所以：区间一律从 shadowedSeqs 求 min/max；没有 shadowedSeqs 就**不写**
+ * rangeStart/rangeEnd（宁可不显示，也不显示错区间）。
+ * 求 min/max 用手写循环，不用 Math.min(...seqs)——实测 seqs 有 93–118 个元素，
+ * 大会话更长，展开传参有爆栈风险。
+ * 绝不读 data.summary —— 单条正文实测 9685 字，124 条 = 1.2MB，会把响应撑爆。
+ */
+function shadowedSpan(data) {
+  const seqs = Array.isArray(data.shadowedSeqs) ? data.shadowedSeqs : null
+  if (!seqs || !seqs.length) return null
+  let min = Infinity
+  let max = -Infinity
+  for (const value of seqs) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) continue
+    if (value < min) min = value
+    if (value > max) max = value
+  }
+  if (min === Infinity) return null
+  return { start: min, end: max }
+}
+
+/** 把一次压缩的**代价**写进节点：切掉多少 token、切的是哪一段（min–max）。 */
+function applyCompactionCost(node, data) {
+  if (!node || !data || typeof data !== 'object') return node
+  const tokens = typeof data.shadowedTokenCount === 'number' ? data.shadowedTokenCount
+    : (typeof data.tokens === 'number' ? data.tokens : null)
+  if (tokens !== null && Number.isFinite(tokens)) node.tokens = tokens
+  const span = shadowedSpan(data)
+  if (span) {
+    node.rangeStart = span.start
+    node.rangeEnd = span.end
+    return node
+  }
+  // 兜底只认**已经规范化过**的直写字段（同样按 min/max 摆正），
+  // 绝不回落到 shadowedRange —— 那是未排序首尾，不是区间
+  const explicitStart = typeof data.rangeStart === 'number' && Number.isFinite(data.rangeStart) ? data.rangeStart : null
+  const explicitEnd = typeof data.rangeEnd === 'number' && Number.isFinite(data.rangeEnd) ? data.rangeEnd : null
+  if (explicitStart !== null && explicitEnd !== null) {
+    node.rangeStart = Math.min(explicitStart, explicitEnd)
+    node.rangeEnd = Math.max(explicitStart, explicitEnd)
+  } else if (explicitStart !== null) {
+    node.rangeStart = explicitStart
+    node.rangeEnd = explicitStart
+  } else if (explicitEnd !== null) {
+    node.rangeStart = explicitEnd
+    node.rangeEnd = explicitEnd
+  }
+  return node
+}
+
 /**
  * 把一个会话的记录数组映射成节点数组。
  * 返回 { nodes, totalRecords }：totalRecords 是「能识别成事件的记录数」，不是原始行数。
@@ -638,6 +703,10 @@ function toolArgsRaw(data) {
 function mapRecords(lines) {
   const nodes = []
   const calls = new Map() // callId -> 待配对的 tool/call
+  /* compactionId -> 由 compaction/start 建的那个节点。
+   * 为什么必须配对：实测 134 个 start + 124 个 summary，各自建节点会翻倍成 258 行，
+   * 面板上一半是空的重复圆点。summary 只负责把 tokens/区间补进 start 的节点。 */
+  const compactions = new Map()
   let totalRecords = 0
 
   const push = (node) => {
@@ -648,7 +717,7 @@ function mapRecords(lines) {
     const trimmed = line.trim()
     if (!trimmed) continue
     // 便宜的子串预筛：3 万行里每行都 JSON.parse 太亏
-    if (!/"(user\/message|assistant\/message|tool\/call|tool\/result|compaction\/start|llm\/retry|turn\/error|command)"/.test(trimmed)) {
+    if (!/"(user\/message|assistant\/message|tool\/call|tool\/result|compaction\/start|compaction\/summary|compaction\/prune|llm\/retry|turn\/error|turn\/end|command)"/.test(trimmed)) {
       continue
     }
     let record
@@ -708,10 +777,50 @@ function mapRecords(lines) {
     }
 
     if (type === 'compaction/start') {
+      const data = record.data || {}
       const node = { kind: 'compaction', seq }
       if (time !== null) node.time = time
-      const reason = record.data && typeof record.data.reason === 'string' ? record.data.reason : null
-      if (reason) node.reason = reason
+      if (typeof data.reason === 'string' && data.reason) node.reason = data.reason
+      if (typeof data.turn === 'number') node.turn = data.turn
+      applyCompactionCost(node, data)
+      // 记进 Map：同 compactionId 的 summary 随后只富化这个节点，不再建新的
+      const compactionId = compactionIdOf(data)
+      if (compactionId) compactions.set(compactionId, node)
+      totalRecords += 1
+      push(node)
+      continue
+    }
+
+    if (type === 'compaction/summary') {
+      /* 不建新节点：按 compactionId 找到 start 建的那个，把真实代价补上去。
+       * 找不到配对 start 时才单独建一个（带 tokens），宁可多一行也不丢数据。 */
+      const data = record.data || {}
+      const compactionId = compactionIdOf(data)
+      const target = compactionId ? compactions.get(compactionId) : null
+      if (target) {
+        applyCompactionCost(target, data)
+        if (typeof data.turn === 'number' && typeof target.turn !== 'number') target.turn = data.turn
+        // 配对成功不计 totalRecords：这不产生新节点，计数跟着节点走
+      } else {
+        const node = { kind: 'compaction', seq }
+        if (time !== null) node.time = time
+        if (typeof data.turn === 'number') node.turn = data.turn
+        applyCompactionCost(node, data)
+        // 后续同 id 的记录还能继续补到这个兜底节点上
+        if (compactionId) compactions.set(compactionId, node)
+        totalRecords += 1
+        push(node)
+      }
+      continue
+    }
+
+    if (type === 'compaction/prune') {
+      // prune 没有 compactionId：独立一条，自带切掉的 token 数与区间
+      const data = record.data || {}
+      const node = { kind: 'compaction', seq }
+      if (time !== null) node.time = time
+      if (typeof data.turn === 'number') node.turn = data.turn
+      applyCompactionCost(node, data)
       totalRecords += 1
       push(node)
       continue
@@ -736,6 +845,22 @@ function mapRecords(lines) {
       if (time !== null) node.time = time
       if (typeof data.message === 'string') node.message = data.message
       if (typeof data.code === 'string') node.code = data.code
+      totalRecords += 1
+      push(node)
+      continue
+    }
+
+    if (type === 'turn/end') {
+      /* 一轮对话怎么结束的：reason.kind 原样取（实测 completed 64 / interrupted 1 / aborted 1）。
+       * 这才是 turn-error 的真正数据来源；turn/error 分支保留，但别指望它出数据。 */
+      const data = record.data || {}
+      const node = { kind: 'turn-end', seq }
+      if (time !== null) node.time = time
+      if (typeof data.turn === 'number') node.turn = data.turn
+      const reason = data.reason && typeof data.reason === 'object' && typeof data.reason.kind === 'string'
+        ? data.reason.kind
+        : (typeof data.reason === 'string' ? data.reason : null)
+      if (reason) node.reason = reason
       totalRecords += 1
       push(node)
       continue
