@@ -1764,6 +1764,160 @@ ok('stats 的 session 里也有 outputInputRatio=0.5（与清单同一份投影�
   ratioStats.status === 200 && (ratioStats.body.session || {}).outputInputRatio === 0.5,
   JSON.stringify((ratioStats.body || {}).session))
 
+// ===== 用户消息占比 userMessageShare = 用户消息数 ÷ 事件总数 =====
+/* 为什么单独造一组：已发布的指标都在量「多长 / 多密 / 多贵 / 在读写什么」，没有一条回答
+ * 「这个会话是人在推，还是 agent 在自己跑」。同样是 2000 条事件，有的会话用户说了 800 句
+ * （频繁对话、短来回），有的只说了 2 句（agent 长时间自主执行）。
+ * **占比低不代表坏**（长时间自主执行可能正是效率高的表现），所以只钉公式、精度与 0/null
+ * 边界，不判好坏 —— 文案里也不许出现「自主性 / 依赖度 / 人机协作度」。
+ * ⚠️ 这一组最关键的断言是「**真实的零**」：userMessageCount === 0 必须给 0（人一次都没说话，
+ *    全自动运行是有效观测），与 events === 0 给的 null（没量到）**不是一回事**。
+ *    注意这与其它指标相反：tokenInputPerEvent / outputInputRatio 那一侧 0 表示「没数据」，
+ *    这里 0 是量出来的结论 —— 回退验证把 0 改成 null 时，下面的断言必须变红。
+ * ⚠️ 字段路径是 record.type === 'user/message'（本机 40 个真实会话实测每条都有 6~8 条，
+ *    share 0.0109 ~ 0.24），不是 message/role 那种写法。
+ * 全部纯 .jsonl（不依赖 zstd），把公式与边界钉死：
+ *   um-fixed     10 条事件 / 2 条 user/message           → 0.2
+ *   um-round      3 条事件 / 1 条 user/message           → 0.3333（4 位，不是 0.33 / 0）
+ *   um-zero       5 条事件 / 0 条 user/message           → 0（真实零，**不是 null**）
+ *   um-noevents   0 条事件                              → null（分母为 0）
+ *   um-nousage    4 条事件 / 2 条 user/message，无 usage  → 0.5（这个指标不依赖 usage）
+ *   um-mixed      8 条事件 / 2 条 user/message + usage    → 0.25（与其它指标同处一份投影） */
+const UM_ROOT = join(FIXTURE_DIR, 'sessions-usermsg')
+const UM_PROJECT = join(UM_ROOT, '--usermsg-project--')
+/** 一条真实的 user/message：标题也从这个形状取，所以带 content[0].text。 */
+const userMsg = (text) => ({ type: 'user/message', data: { content: [{ type: 'text', text }] } })
+const UM_SESSIONS = [
+  // 10 条事件 = 2 条 user/message + 4 次 tool/call + 4 条占位
+  ['um-fixed', [userMsg('第一句'), userMsg('第二句'), ...tokCalls(4), ...Array.from({ length: 4 }, stepRecord)], 6000],
+  // 1 / 3 = 0.3333… → 0.3333（2 位会压成 0.33，整数会压成 0）
+  ['um-round', [userMsg('只说过一句'), stepRecord(), stepRecord()], 5000],
+  // 全自动运行：5 条事件、一条用户消息都没有 —— 0 是量出来的，不是「没量到」
+  ['um-zero', [...tokCalls(2), ...Array.from({ length: 3 }, stepRecord)], 4000],
+  ['um-noevents', [], 3000],
+  // 整份没有任何 usage：tokenInputPerEvent 会是 null，但 userMessageShare 照样能算
+  ['um-nousage', [userMsg('没有 usage 也照样能算'), userMsg('第二句'), stepRecord(), stepRecord()], 2000],
+  // 与 eventsPerCall / tokenInputPerEvent / outputInputRatio 同处一份投影
+  ['um-mixed', [userMsg('混合会话 A'), userMsg('混合会话 B'), usageBoth(400, 200), usageBoth(600, 300),
+    ...tokCalls(2), stepRecord(), stepRecord()], 1000],
+]
+mkdirSync(UM_PROJECT, { recursive: true })
+for (const [id, records, ago] of UM_SESSIONS) {
+  writePlainSession(join(UM_PROJECT, id), records, new Date(NOW - ago))
+}
+process.env.GITTREE_SESSIONS_ROOT = UM_ROOT
+mod.resetSessionsCache()
+
+const umRes = await call('/git-tree/sessions')
+const umRows = (umRes.body || {}).sessions || []
+const umById = Object.fromEntries(umRows.map(s => [s.id, s]))
+const umIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// 139) 字段契约：6 行都**有**这个键（不是缺省 undefined），类型只允许 number|null，且都是 4 位小数
+ok('每行都有 userMessageShare(number|null) 键，数值都只有 4 位小数',
+  umRows.length === 6
+  && umRows.every(s => Object.prototype.hasOwnProperty.call(s, 'userMessageShare')
+    && (s.userMessageShare === null || typeof s.userMessageShare === 'number'))
+  && umRows.every(s => s.userMessageShare === null
+    || Math.round(s.userMessageShare * 10000) / 10000 === s.userMessageShare),
+  JSON.stringify(umRows.map(s => s.id + ':' + s.userMessageShare)))
+
+// 140) 公式 + 字段路径：2 条 user/message / 10 条事件 = 0.2
+//      （分子读错 type（例如数成 assistant/message）时这里会变）
+const umFixed = umById['um-fixed'] || {}
+ok('2 条 user/message / 10 条事件 → userMessageShare === 0.2（事件类型取自 record.type === \'user/message\'）',
+  umFixed.records === 10
+  && umFixed.userMessageShare === 0.2,
+  JSON.stringify({ records: umFixed.records, share: umFixed.userMessageShare }))
+
+// 141) 4 位小数（不是 2 位）：1 / 3 = 0.3333… → 0.3333。
+//      为什么必须 4 位：实测 p50 约 0.0231、p10 约 0.0141，2 位会把这整段压成 0.01/0.02 两三个档位。
+ok('1 / 3 → userMessageShare === 0.3333（4 位小数，不是 0.33 / 0.3）',
+  (umById['um-round'] || {}).userMessageShare === 0.3333,
+  String((umById['um-round'] || {}).userMessageShare))
+
+// 142) 本任务最关键的边界：userMessageCount === 0 → **0**（真实零），绝不是 null
+//      会话里确实一条用户消息都没有（全自动运行），这是量出来的观测，不是「没量到」。
+const umZero = umById['um-zero'] || {}
+ok('userMessageCount=0（5 条事件）→ userMessageShare === 0（真实零，**不是 null**）',
+  umZero.records === 5
+  && umZero.userMessageShare === 0
+  && umZero.userMessageShare !== null
+  && Object.prototype.hasOwnProperty.call(umZero, 'userMessageShare'),
+  JSON.stringify({ records: umZero.records, share: umZero.userMessageShare }))
+
+// 143) 与之相反的边界：events === 0 → null（分母为 0，比值无定义；不是 0、不是 Infinity）
+const umNoEvents = umById['um-noevents'] || {}
+ok('events=0 → userMessageShare === null（不是 0、不是 Infinity）',
+  umNoEvents.records === 0
+  && umNoEvents.userMessageShare === null
+  && umNoEvents.userMessageShare !== 0
+  && !Object.is(umNoEvents.userMessageShare, Number.POSITIVE_INFINITY),
+  String(umNoEvents.userMessageShare))
+
+// 144) 这个指标**不依赖 usage**：同一条会话里 userMessageShare 有值、tokenInputPerEvent 是 null
+//      （与 tokenInputPerEvent 相反 —— 那边整份没有 usage 就只能 null）
+const umNoUsage = umById['um-nousage'] || {}
+ok('没有任何 usage → userMessageShare 仍能算（0.5），而 tokenInputPerEvent 是 null',
+  umNoUsage.userMessageShare === 0.5
+  && umNoUsage.tokenInputPerEvent === null,
+  JSON.stringify({ share: umNoUsage.userMessageShare, tokenInputPerEvent: umNoUsage.tokenInputPerEvent }))
+
+/* 145) 公式直测 + Infinity 陷阱 + 「0 是真实零」。
+ * 为什么必须直测返回值：JSON.stringify(Infinity) 是 'null'，所以「HTTP 响应里是 null」
+ * 分不清是「null」还是「漏出去的 Infinity」。这里直接拿函数返回值判 Object.is。 */
+const umInf = mod.userMessageShareOf(5, 0)
+ok('userMessageShareOf：2/10=0.2 / 1/3=0.3333 / 0/10=0（真实零）/ 分母 0=null / NaN=null / 字符串=null / 负数=null，且返回值不是 Infinity',
+  mod.userMessageShareOf(2, 10) === 0.2
+  && mod.userMessageShareOf(1, 3) === 0.3333
+  && mod.userMessageShareOf(10, 10) === 1
+  && mod.userMessageShareOf(0, 10) === 0
+  && mod.userMessageShareOf(0, 10) !== null
+  && umInf === null
+  && !Object.is(umInf, Number.POSITIVE_INFINITY)
+  && mod.userMessageShareOf(0, 0) === null
+  && mod.userMessageShareOf(1, 0) === null
+  && mod.userMessageShareOf(NaN, 10) === null
+  && mod.userMessageShareOf('2', 10) === null
+  && mod.userMessageShareOf(2, NaN) === null
+  && mod.userMessageShareOf(-1, 10) === null
+  && mod.userMessageShareOf(Number.POSITIVE_INFINITY, 10) === null,
+  JSON.stringify([mod.userMessageShareOf(2, 10), mod.userMessageShareOf(1, 3),
+    mod.userMessageShareOf(0, 10), umInf, mod.userMessageShareOf('2', 10)]))
+
+// 146) 排序键真的生效（降序）：0.5 → 0.3333 → 0.25 → 0.2 → 0 → null。
+//      ⚠️ 0 必须排在 null **前面**：它是有值观测，不是「没算出来」。
+const umDesc = await call('/git-tree/sessions?sort=userMessageShare&order=desc')
+const umDescIds = umIds(umDesc.body)
+ok('sort=userMessageShare&order=desc：0.5 → 0.3333 → 0.25 → 0.2 → 0 → null（0 在 null 前面）',
+  umDesc.status === 200
+  && umDescIds.join(',') === 'um-nousage,um-round,um-mixed,um-fixed,um-zero,um-noevents',
+  umDescIds.join(','))
+
+// 147) 关键反例：升序时 0 排最前、**null 仍然在末尾**（既不能把 null 当 0 排最前，
+//      也不能把真实的 0 当 null 沉到末尾）
+const umAsc = await call('/git-tree/sessions?sort=userMessageShare&order=asc')
+const umAscIds = umIds(umAsc.body)
+ok('sort=userMessageShare&order=asc：0 → 0.2 → 0.25 → 0.3333 → 0.5 → null（null 仍在末尾）',
+  umAsc.status === 200
+  && umAscIds.join(',') === 'um-zero,um-fixed,um-mixed,um-round,um-nousage,um-noevents',
+  umAscIds.join(','))
+
+// 148) 四个新指标共存：um-mixed 一条会话同时算出 userMessageShare 0.25 / eventsPerCall 4 /
+//      tokenInputPerEvent 125 / outputInputRatio 0.5（新指标不能挤掉前几版字段）
+ok('userMessageShare / eventsPerCall / tokenInputPerEvent / outputInputRatio 同时在投影里（0.25 / 4 / 125 / 0.5）',
+  (umById['um-mixed'] || {}).userMessageShare === 0.25
+  && (umById['um-mixed'] || {}).eventsPerCall === 4
+  && (umById['um-mixed'] || {}).tokenInputPerEvent === 125
+  && (umById['um-mixed'] || {}).outputInputRatio === 0.5,
+  JSON.stringify(umById['um-mixed']))
+
+// 149) /stats 与清单走同一份投影（publicSession），字段不会只在一处出现
+const umStats = await call('/git-tree/stats?sessionId=um-zero')
+ok('stats 的 session 里也有 userMessageShare=0（真实零同样出现在单会话视图里）',
+  umStats.status === 200 && (umStats.body.session || {}).userMessageShare === 0,
+  JSON.stringify((umStats.body || {}).session))
+
 // ===== limit 上限 = 200（与扫盘统计上限 SESSIONS_LIMIT 一致） =====
 // 205 个会话：前 3 个有真实统计（mtime 最新，必进前 200），其余 202 个是空目录。
 const CAP_ROOT = join(FIXTURE_DIR, 'sessions-cap')

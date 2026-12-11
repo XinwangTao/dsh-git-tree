@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 345;
+const EXTRA_TOTAL = 348;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6282,6 +6282,69 @@ testExtra('345 回归：现有 7 个格子与五档 @container 逐字仍在', ()
     '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
     '@container (max-width: 470px) { .gt-sessions-count { min-width:0; overflow:hidden; text-overflow:ellipsis; } }',
   ].forEach((s) => assert.ok(src.includes(s), '既有 @container 档被删/被改写：' + s));
+});
+
+/* ===== v1.53.0 用户消息占比（userMessageShare = 用户消息数 ÷ 事件总数）=====
+ * 这一条与其它三个值格**方向相反**：别的指标 0 表示「没数据」，这里 0 是量出来的观测
+ * （会话里一条用户消息都没有 = 全自动运行），必须显示成 0.0000 而不是空串/「—」。
+ * 精度 4 位且**补零**：实测 p50 约 0.0231、p10 约 0.0141，2 位会把这整段压成 0.01/0.02
+ * 两三个档位，359 个不同取值的分辨力全丢 —— 所以这里不用 shortDecimals（它会去掉尾零，
+ * 把 0.2 显示成 0.2，与 Host 的 4 位口径对不上，也让 0 看起来像「没有」）。
+ */
+
+/* 346 4 位小数且补零：0.2 → 0.2000（不压成 0.2）、1 → 1.0000、中英双语 + 缺省 zh */
+testExtra('346 值格 userMessageShare：4 位小数补零，中英一致', () => {
+  assert.strictEqual(X.userMessageShareText(0.2, 'zh'), '用户消息占比 0.2000', '补零到 4 位');
+  assert.strictEqual(X.userMessageShareText(0.3333, 'zh'), '用户消息占比 0.3333');
+  assert.strictEqual(X.userMessageShareText(0.0109, 'zh'), '用户消息占比 0.0109',
+    '实测最小值量级：2 位会把 0.0109 压成 0.01');
+  assert.strictEqual(X.userMessageShareText(1, 'zh'), '用户消息占比 1.0000');
+  assert.strictEqual(X.userMessageShareText(0.2, 'en'), 'user msg share 0.2000');
+  assert.strictEqual(X.userMessageShareText(0.2), '用户消息占比 0.2000', 'lang 缺省应回落 zh');
+});
+
+/* 347 关键：0 必须显示成 0.0000（真实零值），而 null / 坏形状才是空串 */
+testExtra('347 值格 userMessageShare：0 显示成 0.0000（真实零），null → 空串', () => {
+  // 这一条是本指标与其它三个值格相反的地方：0 是观测，不是「没量到」
+  assert.strictEqual(X.userMessageShareText(0, 'zh'), '用户消息占比 0.0000', '真实的 0 必须显示');
+  assert.notStrictEqual(X.userMessageShareText(0, 'zh'), '', '0 不能当成「没有」画成空串');
+  assert.strictEqual(X.userMessageShareText(0, 'en'), 'user msg share 0.0000');
+  // null / 缺失 / 坏形状 / 负数 / 非有限数 → 空串（整格不渲染：那是「没测到」）
+  [null, undefined, NaN, Infinity, -Infinity, '', '0.2', {}, [], -0.5, -1].forEach((v) => {
+    assert.strictEqual(X.userMessageShareText(v, 'zh'), '',
+      '应为空串（没量到）：值=' + String(v));
+  });
+});
+
+/* 348 机制 + 入口 + 文案口径：排序键、文案、值格、悬停说明四处都要在 */
+testExtra('348 userMessageShare：排序键/文案/值格/悬停说明四处齐备且不评价', () => {
+  assert.ok(X.SESSION_SORT_KEYS.indexOf('userMessageShare') >= 0,
+    '客户端缺 userMessageShare: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(X.isSessionSortKey('userMessageShare'), true,
+    'isSessionSortKey 拒了它（onChange 会把用户的选项打回 burn）');
+  assert.strictEqual(X.SESSION_SORT_LABELS.userMessageShare, 'sessionsSortUserMessageShare');
+  ['zh', 'en'].forEach((lang) => {
+    const label = X.STRINGS[lang][X.SESSION_SORT_LABELS.userMessageShare];
+    assert.ok(typeof label === 'string' && label.trim().length > 0, lang + ' 排序文案为空');
+    const noteKey = X.SESSION_SORT_VALUE_NOTES.userMessageShare;
+    assert.ok(noteKey, '值格缺悬停说明的键');
+    assert.ok(typeof X.STRINGS[lang][noteKey] === 'string' && X.STRINGS[lang][noteKey].trim().length > 0,
+      lang + ' 悬停说明为空');
+  });
+  // 「按什么排就看什么」：值格真的出格，且 0 也出格
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', userMessageShare: 0.25 }, 'userMessageShare', 'zh'),
+    '用户消息占比 0.2500');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', userMessageShare: 0 }, 'userMessageShare', 'zh'),
+    '用户消息占比 0.0000', '真实零也要出格（不能整格不渲染）');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', userMessageShare: null }, 'userMessageShare', 'zh'), '');
+  // 文案只描述、不评价：绝不用「自主性 / 依赖度 / 人机协作度」这类词（占比低不代表坏）
+  const zhText = [X.STRINGS.zh.sessionsSortUserMessageShare, X.STRINGS.zh.sessionsValueUserMessageShare,
+    X.STRINGS.zh.sessionsValueUserMessageShareNote].join(' ');
+  assert.strictEqual(/自主性|依赖度|人机协作度/.test(zhText), false, 'zh 文案出现了评价词: ' + zhText);
+  assert.ok(X.STRINGS.zh.sessionsSortUserMessageShare.indexOf('用户消息占比') >= 0,
+    'zh 排序文案应写明指标名: ' + X.STRINGS.zh.sessionsSortUserMessageShare);
+  assert.ok(/user message share/i.test(X.STRINGS.en.sessionsSortUserMessageShare),
+    'en 排序文案应写明指标名: ' + X.STRINGS.en.sessionsSortUserMessageShare);
 });
 
 if (extraFailures.length) {

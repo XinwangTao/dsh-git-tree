@@ -259,6 +259,9 @@
        * 比值低不代表坏（读完长文档写一句结论，可能正是对的），所以绝不用
        * 「话多」「啰嗦」「高效」「产出比」这类带方向的词。 */
       sessionsSortOutputInputRatio: '输出/输入 token',
+      /* 只描述「人推还是自动跑」：占比低不代表坏，所以不带任何方向词。
+       * 6 个字，能放进 144px 的下拉框（同 283 那条尺子）。 */
+      sessionsSortUserMessageShare: '用户消息占比',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
       sessionsEmpty: '没有会话',
@@ -313,6 +316,10 @@
       sessionsValueEventsPerCallNote: '事件总数 ÷ 工具调用数（越大 = 调用之间的空隙越大；只描述比值，不作评价）',
       sessionsValueTokenInputPerEventNote: '输入 token 总数 ÷ 事件数（每件事吃掉多少上下文；token 多不代表坏）',
       sessionsValueOutputInputRatioNote: '输出 token ÷ 输入 token（这个会话在读还是在写；比值低可能正是对的）',
+      /* 4 位小数、**补零**：0 在这里是真实的观测（一条用户消息都没有 = 全自动运行），
+       * 必须显示成 0.0000 而不是空串/「—」（与其它三个值格相反，见 userMessageShareText）。 */
+      sessionsValueUserMessageShare: '用户消息占比 {value}',
+      sessionsValueUserMessageShareNote: '用户消息条数 ÷ 事件总数（只描述人在推还是 agent 在自己跑；占比低可能是长时间自主执行，不作评价）',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
       /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释）。
@@ -583,6 +590,8 @@
       sessionsSortTokenInputPerEvent: 'input tokens per event',
       // Same caliber as zh: descriptive only (output ÷ input), no verdict.
       sessionsSortOutputInputRatio: 'output / input tokens',
+      // Same caliber as zh: descriptive only (user messages ÷ events), no verdict.
+      sessionsSortUserMessageShare: 'user message share',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
       sessionsEmpty: 'No sessions',
@@ -614,6 +623,9 @@
       sessionsValueEventsPerCallNote: 'total events ÷ tool calls (larger = wider gaps between calls; describes the ratio only, no verdict)',
       sessionsValueTokenInputPerEventNote: 'input tokens ÷ events (how much context each event consumed; more tokens is not worse)',
       sessionsValueOutputInputRatioNote: 'output tokens ÷ input tokens (whether the session read or wrote; a low ratio can be exactly right)',
+      // 4 decimals, trailing zeros kept: 0 here is a real observation (no user messages at all), not "not measured".
+      sessionsValueUserMessageShare: 'user msg share {value}',
+      sessionsValueUserMessageShareNote: 'user messages ÷ total events (whether a human drove the session or an agent ran on its own; a low share can just mean long autonomous runs, no verdict)',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsSelfHint: 'The current session already shows its live tree, so there is nothing to preview here — select another row and press Enter to see that read-only tree',
@@ -816,7 +828,10 @@
   /* eventsPerCall 也必须在这份表里：Host 的 SESSION_SORT_KEYS（index.js）把它列进去、
    * sortValue 里有显式分支（null 排末尾），客户端少一条 = 行上有数字、下拉框不给入口。
    * 两份表必须逐字一致（test/logic.mjs 278 号断言逐项 deepEqual）。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio'];
+  /* userMessageShare 也必须在这份表里（Host 的 SESSION_SORT_KEYS 已经列进去、sortValue 有显式分支）：
+   * 少一条 = 行上有数字、下拉框不给入口（v1.19.0 的反面缺陷，本仓库已记过两次）。
+   * 两份表必须逐字一致（test/logic.mjs 278 号断言逐项 deepEqual）。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -841,6 +856,11 @@
      * 只写了一句结论，不代表会话「啰嗦」或「低效」。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
     outputInputRatio: 'sessionsSortOutputInputRatio',
+    /* 用户消息条数 ÷ 事件总数（4 位小数）：只描述「这个会话是人在推还是 agent 在自己跑」，
+     * **不评价** —— 占比低不代表坏（长时间自主执行可能正是效率高的表现），
+     * 所以绝不用「自主性 / 依赖度 / 人机协作度」这类词。
+     * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
+    userMessageShare: 'sessionsSortUserMessageShare',
   };
   /* 燃烧分色条：复用现有泳道色板（绿 = 正常 / 蓝 = 偏高 / 粉 = 烧得最凶），不新造颜色 */
   const BURN_COLORS = { low: LANE_COLORS[2], mid: LANE_COLORS[0], high: LANE_COLORS[3] };
@@ -1485,18 +1505,34 @@
     return t(isLang(lang) ? lang : 'zh', 'sessionsValueOutputInputRatio', { value: shortDecimals(v, 3) });
   }
 
+  /* 用户消息占比（Host：userMessageShare = 用户消息数 ÷ 事件总数，**4 位**小数）。
+   *
+   * ⚠️ 判空与上面三个值格**相反**：这里 0 是有效观测（这个会话一条用户消息都没有 = 全自动运行），
+   * 必须显示成 0.0000；只有 null / 非数字 / 负数 / 非有限数才是「没量到」→ 空串（整格不渲染）。
+   * 若照抄 v <= 0 → '' 的写法，全自动会话会显示成「没有这个数」，把「测到了：人一次都没说话」
+   * 和「没测到」混成同一格 —— Host 侧 userMessageShareOf 特意返回 0 就是为了守住这条区分。
+   * **补零到 4 位**（0.2 → 0.2000，不是 shortDecimals）：实测 p50 约 0.0231、p10 约 0.0141，
+   * 这个量的分辨力全在小数位上，2 位会把 0.0141 / 0.0231 / 0.0345 全压成 0.01/0.02/0.03。 */
+  function userMessageShareText(v, lang) {
+    if (typeof v !== 'number' || !isFinite(v) || v < 0) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsValueUserMessageShare', { value: v.toFixed(4) });
+  }
+
   /* 排序键 → 行上那一格的值：**这是方案 C 的核心机制**（纯函数，可直接断言）。
    *
-   * 只有三个「没有自己格子」的排序键会返回非空串。其余 9 个键（burn / mtime / records /
-   * compactions / toolCalls / bytes / pressure / toolEvenness / callDensityTrend）在行上
-   * 都有各自的固定格，返回空串 = 不额外渲染，行 DOM 与 v1.51.0 完全一致。
-   * 值不是有限正数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，
-   * 不画「—」也不画 0（同 toolEvennessText / formatPressure 的口径）。 */
+   * 只有四个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare）。
+   * 其余 9 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
+   * toolEvenness / callDensityTrend）在行上都有各自的固定格，返回空串 = 不额外渲染，
+   * 行 DOM 与 v1.51.0 完全一致。
+   * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
+   * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
+   * ⚠️ 唯一的例外在 userMessageShareText 里：它对 0 返回真实文本（那是量出来的 0）。 */
   function sessionSortKeyValueText(session, key, lang) {
     if (!session || typeof session !== 'object') return '';
     if (key === 'eventsPerCall') return eventsPerCallText(session.eventsPerCall, lang);
     if (key === 'tokenInputPerEvent') return tokenInputPerEventText(session.tokenInputPerEvent, lang);
     if (key === 'outputInputRatio') return outputInputRatioText(session.outputInputRatio, lang);
+    if (key === 'userMessageShare') return userMessageShareText(session.userMessageShare, lang);
     return '';
   }
 
@@ -1506,6 +1542,8 @@
     eventsPerCall: 'sessionsValueEventsPerCallNote',
     tokenInputPerEvent: 'sessionsValueTokenInputPerEventNote',
     outputInputRatio: 'sessionsValueOutputInputRatioNote',
+    // 说明里同样写清「0 = 一条用户消息都没有」与「不评价」这两件事
+    userMessageShare: 'sessionsValueUserMessageShareNote',
   };
 
   /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
@@ -6934,8 +6972,9 @@
              * 空串 → 这一格整段不渲染（不画「—」占位：95.8% 的会话有值，给剩下的画占位
              * 会让零星的空白看起来像坏了）。见 callDensityTrendText 的「1 不写成加速 1.00」。 */
             const trendText = callDensityTrendText(s ? s.callDensityTrend : null, lang);
-            /* 当前排序键的值（v1.52.0，方案 C「按什么排就看什么」）：只有排序键是三个新指标
-             * （eventsPerCall / tokenInputPerEvent / outputInputRatio）且这一行有值时才出格。
+            /* 当前排序键的值（v1.52.0，方案 C「按什么排就看什么」）：只有排序键是这几个没有
+             * 自己格子的指标（eventsPerCall / tokenInputPerEvent / outputInputRatio /
+             * v1.53.0 的 userMessageShare）且这一行有值时才出格。
              * 空串 → 整格不渲染：其它 9 个排序键下行的 DOM 与 v1.51.0 逐字节相同。 */
             const sortValText = sessionSortKeyValueText(s, sessSort, lang);
             const title = s && typeof s.title === 'string' && s.title.trim()
@@ -8148,6 +8187,8 @@
       eventsPerCallText: eventsPerCallText,
       tokenInputPerEventText: tokenInputPerEventText,
       outputInputRatioText: outputInputRatioText,
+      // v1.53.0：用户消息占比的格式化（0 是有效观测，4 位小数补零）
+      userMessageShareText: userMessageShareText,
       sessionSortKeyValueText: sessionSortKeyValueText,
       SESSION_SORT_VALUE_NOTES: SESSION_SORT_VALUE_NOTES,
       relativeTime: relativeTime,

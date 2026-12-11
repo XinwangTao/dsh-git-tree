@@ -415,8 +415,13 @@ const SESSIONS_MAX_OFFSET = 100000
  *  实测与本仓库已发布指标的最大 |ρ| 只有 0.0193（与 eventsPerCall 几乎完全正交）。
  *  outputInputRatio 又问**另一个问题**：这个会话到底是在读还是在写 —— 输入与输出之比。
  *  它与 tokenInputPerEvent 实测 ρ = −0.513（同为 token 口径，方向相关但不重合）：
- *  一个会话可以「每件事都吃很多上下文」（tokenInputPerEvent 高）同时又「几乎只读不写」（比值低）。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio']
+ *  一个会话可以「每件事都吃很多上下文」（tokenInputPerEvent 高）同时又「几乎只读不写」（比值低）。
+ *  userMessageShare 问的是**谁在推这个会话**：用户消息数 ÷ 事件总数。
+ *  比例高 = 频繁对话、短来回；比例低 = agent 长时间自主执行。**比例低不代表坏**
+ *  （长时间自主执行可能正是效率高的表现），所以名字只描述占比，
+ *  绝不用「自主性 / 依赖度 / 人机协作度」这类评价词。
+ *  与已发布指标实测最大 |ρ| 只有 0.2523（vs outputInputRatio），是又一个新轴。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -491,6 +496,9 @@ function makeSession(id, project, dir, files) {
     eventsPerCall: null,
     tokenInputPerEvent: null,
     outputInputRatio: null,
+    /* 用户消息占比（4 位小数）：null = 没统计出来；**0 是有效观测**（这个会话真的一条用户消息
+     * 都没有，全自动运行），与「没量到」不是一回事 —— 这里初始值是 null，量到之后才可能是 0。 */
+    userMessageShare: null,
   }
 }
 
@@ -693,10 +701,45 @@ export function outputInputRatioOf(totalOutputTokens, totalInputTokens) {
   return Math.round(value * 1000) / 1000
 }
 
+/* ── 用户消息占比 userMessageShare = 用户消息数 ÷ 事件总数 ──────────────────────
+ * 已发布的指标都在量「多长 / 多密 / 多贵 / 在读写什么」，没有一条回答
+ * 「这个会话是人在推，还是 agent 在自己跑」：同样是 2000 条事件，有的会话里用户说了 800 句
+ * （频繁对话、短来回），有的只说了 2 句（agent 长时间自主执行）。
+ *
+ * 语义：**比例低不代表坏** —— 长时间自主执行可能正是效率高的表现；比例高也可能只是一直在
+ * 重启对话。所以名字只描述占比本身，绝不用「自主性 / 依赖度 / 人机协作度」这类评价词。
+ *
+ * 分子来自 makeCounter 的同一趟流式扫描（数 user/message 的条数），分母是同一趟的 records，
+ * 不需要第二次读盘。实测 1034 个真实会话覆盖 100%、359 个不同取值、众数占比 1.2%（无堆积），
+ * 与已发布三个指标的最大 |ρ| 只有 0.2523。
+ *
+ * ⚠️ 这里的 0 与其它指标**相反**，是本文件唯一把 0 当有效观测的指标：
+ *  · events <= 0：分母为 0，比值无定义 → null（**绝不填 0 或 Infinity**）；
+ *  · userMessages === 0：**这是真实的零** —— 会话里确实一条用户消息都没有（全自动运行），
+ *    它是有效观测，必须返回 0。若像 tokenInputPerEvent 那样返回 null，就把
+ *    「测到了：人一次都没说话」和「没测到」混成同一格；
+ *  · userMessages < 0 或参数不是有限数（字符串 / NaN / undefined）：算不出来 → null；
+ *  · 算出来不是有限数：null（Infinity 双保险）。
+ * **4 位小数**（不是 2 位）：实测 p50 约 0.0231、p10 约 0.0141、最小 0.0109 ——
+ *  2 位会把这整段压成 0.01/0.02 这种两三个粗糙档位，359 个不同取值的分辨力全丢。
+ */
+export function userMessageShareOf(userMessages, events) {
+  if (!Number.isFinite(userMessages) || !Number.isFinite(events)) return null
+  if (events <= 0) return null
+  if (userMessages < 0) return null // 负的条数是坏数据，不是「少于零条消息」
+  const value = userMessages / events
+  /* 双保险：上面已经挡掉 0 分母，但将来若有人放宽判据，这一行仍然不会把 Infinity 放出去
+   * （JSON.stringify(Infinity) 是 null，漏出去的症状是「静默变成 null」，极难查）。 */
+  if (!Number.isFinite(value)) return null
+  return Math.round(value * 10000) / 10000
+}
+
 /** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。
  *  字段形状：{ id, project, title, mtime, bytes, records|null, compactions|null, toolCalls|null,
- *  burn|null, pressure|null, pressureHeavy, toolEvenness|null }
+ *  burn|null, pressure|null, pressureHeavy, toolEvenness|null, ... , userMessageShare: number|null }
  *  —— 凡是「没算出来」的统计字段都是 null，没有一个会退化成 0。
+ *  ⚠️ 唯一例外是 userMessageShare：它的 **0 是有效观测**（这个会话一条用户消息都没有），
+ *  null 才是「没量到」（0 条事件 / 没统计到）—— 两者在这个出口严格分开。
  *  burn 由调用方按「整份清单」算好再传进来：这样分母不随分页/筛选/limit 变形。
  *  不传（或传不进数字）就是 null —— 「这份清单没给它算过分」，不是「0 分」。
  *  pressure 只依赖会话自己的字段，所以在这里现算；与 sortValue 共用 pressureOf，避免两处算法分叉。
@@ -733,6 +776,10 @@ function publicSession(session, burn) {
     /* 输出/输入 token 比（3 位小数）：同一条 measureSession 一次除法算好。null = 输入为 0
      * （分母无定义）/ 输出为 0（没有输出就没有这个比值）/ 没量到 —— 绝不退回 0 或 Infinity。 */
     outputInputRatio: typeof session.outputInputRatio === 'number' ? session.outputInputRatio : null,
+    /* 用户消息占比（4 位小数）：同一条 measureSession 一次除法算好。与上面几条相反，
+     * **0 会原样发出去** —— 它是有效观测（人一次都没说话），不是「没量到」；
+     * null 只表示 0 条事件 / 没统计到 / 算不出来。绝不把 null 折成 0、也不把 0 折成 null。 */
+    userMessageShare: typeof session.userMessageShare === 'number' ? session.userMessageShare : null,
   }
 }
 
@@ -943,6 +990,9 @@ function makeCounter() {
     compactions: 0,
     toolCalls: 0,
     title: null,
+    /* 用户消息条数（userMessageShare 的分子）：与标题同一次解析里数出来。
+     * 标题只要第一条，条数要**全部** —— 所以这里不能再「抓到标题就停」（见下面的 line）。 */
+    userMessages: 0,
     // 压缩节奏的原料：只收 compaction/start 的 seq（到 measureSession 末尾才折算成 rhythm，
     // 不塞回返回值 —— 200 个会话 × 700 个数字太大）
     compactionSeqs: [],
@@ -1059,11 +1109,17 @@ function makeCounter() {
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
-      if (acc.title === null && trimmed.includes('user/message')) {
+      /* user/message 一次解析喂两个用途：标题（只要第一条）与条数（userMessageShare 的分子，
+       * 需要全部）—— 所以**不能**再像以前那样「抓到标题就短路」，否则分子最多只能数到 1。
+       * 先做子串判断，只有可能命中才 parse（巨型会话 3 万行不能每行都解析）。 */
+      if (trimmed.includes('user/message')) {
         try {
           const record = JSON.parse(trimmed)
-          if (record && record.type === 'user/message') acc.title = titleOf(record)
-        } catch { /* 同上 */ }
+          if (record && record.type === 'user/message') {
+            acc.userMessages += 1
+            if (acc.title === null) acc.title = titleOf(record)
+          }
+        } catch { /* 半行/坏 JSON：不计数；它仍占一个 records 位置，与 records 的口径一致 */ }
       }
     },
     feed(text) {
@@ -1629,6 +1685,9 @@ const NO_STATS = {
   eventsPerCall: null,
   tokenInputPerEvent: null,
   outputInputRatio: null,
+  // ⚠️ 注意：NO_STATS 里的 userMessageShare 只能是 null（没测到）；真实的 0 是**量出来的**
+  // 0，由 measureSession 给，两者在 publicSession 出口靠 null/0 区分，绝不能互相顶替。
+  userMessageShare: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1691,6 +1750,8 @@ async function measureSession(session, deadline) {
     tokenInputPerEvent: tokenInputPerEventOf(counter.inputTokens, counter.records),
     // 输出/输入 token 比：分子分母都是同一趟扫描累加的 usage.outputTokens / inputTokens
     outputInputRatio: outputInputRatioOf(counter.outputTokens, counter.inputTokens),
+    // 用户消息占比：分子是同一趟扫描数出来的 user/message 条数，分母是 records
+    userMessageShare: userMessageShareOf(counter.userMessages, counter.records),
     rhythm,
     effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
     // 派发结构：与 toolCalls 同一次流式扫描里收齐，不额外读盘
@@ -1842,6 +1903,11 @@ function sortValue(session, key, scores) {
   /* 输出/输入 token 比：与 publicSession 同一个字段（已经 3 位小数）。null（输入 0 / 输出 0 /
    * 没量到）同样交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「读了很多却一个字没写」。 */
   if (key === 'outputInputRatio') return typeof session.outputInputRatio === 'number' ? session.outputInputRatio : null
+  /* 用户消息占比：与 publicSession 同一条判据。**这里是本文件唯一把 0 当真实取值排的键** ——
+   * 0 表示「人一次都没说话」这个有效观测，必须参与排序（升序排最前、降序排最后），
+   * 只有 null（0 条事件 / 没统计到）交给末尾规则。把 0 也当 null 会让全自动会话
+   * 在所有排序下都沉到末尾，看起来像「没测过」。 */
+  if (key === 'userMessageShare') return typeof session.userMessageShare === 'number' ? session.userMessageShare : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }
