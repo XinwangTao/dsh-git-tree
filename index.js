@@ -1513,11 +1513,20 @@ async function sessionsSnapshot() {
   return sessionsInflight
 }
 
-/** /health 只读缓存，**不为它去扫盘**；没扫过就是 0/0/false。 */
+/**
+ * /health 的 sessions 摘要：**只读缓存，绝不为它去扫盘**（会话根可能有上千个目录，扫一次要解压几百个）。
+ *
+ * 冷缓存 = 还没扫过盘 = **不知道**，所以三个统计量一律 null，另配 cached:false。
+ * 这里返回 0 是伪造：0 读起来是「一个会话都没有」，而实际可能有 972 个
+ * （活实例实测：/health 报 total:0，同一时刻 /sessions 报 total:972）。
+ * /health 恰恰是面板空白时第一个被查的诊断端点，伪造的 0 会让人查错方向。
+ * 戒律：**算不出来就给 null，绝不伪造 0**（同 burn / pressure / callsPerTurn）。
+ * 0 只留给「真扫过且确实是 0」，不用靠 total === null 去猜——cached 是显式标志。
+ */
 function sessionsCacheSummary() {
   const value = sessionsCache.root === sessionsRoot() ? sessionsCache.value : null
-  if (!value) return { scanned: 0, total: 0, partial: false }
-  return { scanned: value.sessions.length, total: value.total, partial: value.partial }
+  if (!value) return { scanned: null, total: null, partial: null, cached: false }
+  return { scanned: value.sessions.length, total: value.total, partial: value.partial, cached: true }
 }
 
 /**

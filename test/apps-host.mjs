@@ -2248,20 +2248,51 @@ ok('health 仍含原有 5 个键且类型不变',
   && Number.isInteger(h.count) && (h.error === null || typeof h.error === 'string')
   && typeof h.version === 'string' && h.version.length > 0,
   JSON.stringify({ ok: h.ok, source: h.source, count: h.count, error: h.error, version: h.version }))
-ok('health.sessions 是对象且含 scanned/total/partial（复用 30 秒缓存，不为 health 扫盘）',
+ok('health.sessions 是对象且含 scanned/total/partial/cached（复用 30 秒缓存，不为 health 扫盘）',
   Boolean(h.sessions) && typeof h.sessions === 'object'
-  && Number.isInteger(h.sessions.scanned) && h.sessions.total === 201 && h.sessions.partial === false,
+  && Number.isInteger(h.sessions.scanned) && h.sessions.total === 201 && h.sessions.partial === false
+  && h.sessions.cached === true,
   JSON.stringify(h.sessions))
+ok('health.sessions 预热后 total > 0（扫到的确实是 201 个，不是 0）',
+  h.sessions.total > 0 && h.sessions.total === 201, JSON.stringify({ total: h.sessions.total }))
 
-// 未扫过盘时 health 必须是 0/0/false（证明 health 自己不会触发扫盘）
+/* ── 冷缓存：不知道 ≠ 0（v1.35.0）───────────────────────────────────────────
+ * /health 是面板空白时的**第一诊断端点**。冷缓存返回 0 会把「还没预热」伪装成
+ * 「一个会话都没有」——活实例实测 /health 报 total:0 而同一时刻 /sessions 报 972，
+ * 直接把人带去查错方向。
+ * 戒律：算不出来就给 null，绝不伪造 0（同 burn / pressure / callsPerTurn）。
+ * 同时这段仍要证明 health 自己**不扫盘**：连调两次 health，cached 必须还是 false。 */
 const UNTOUCHED_ROOT = join(FIXTURE_DIR, 'sessions-untouched')
 mkdirSync(UNTOUCHED_ROOT, { recursive: true })
 process.env.GITTREE_SESSIONS_ROOT = UNTOUCHED_ROOT
 mod.resetSessionsCache()
 const healthCold = await call('/git-tree/health')
 const cold = healthCold.body.sessions || {}
-ok('health 未扫过盘时 sessions=0/0/false（不为 health 扫盘）',
-  cold.scanned === 0 && cold.total === 0 && cold.partial === false, JSON.stringify(cold))
+ok('health 冷缓存 → sessions.total === null（不知道，不是 0）',
+  cold.total === null, JSON.stringify(cold))
+ok('health 冷缓存 → scanned / partial 也一律 null（三个统计量一致地「未知」）',
+  cold.scanned === null && cold.partial === null, JSON.stringify(cold))
+ok('health 冷缓存 → cached === false（显式标志，消费者不用靠 total === null 去猜）',
+  cold.cached === false, JSON.stringify(cold))
+const healthColdAgain = await call('/git-tree/health')
+const coldAgain = healthColdAgain.body.sessions || {}
+ok('连调两次 /health 仍是 cached=false（health 绝不为这个字段去扫盘）',
+  coldAgain.cached === false && coldAgain.total === null, JSON.stringify(coldAgain))
+
+/* 反向：**真扫过且确实是 0** 必须还是 0，不能被这次修法连坐成 null。
+ * 空目录扫盘 → total 0 + cached:true，与「未知」的 null 明确区分开。 */
+const EMPTY_REAL_ROOT = join(FIXTURE_DIR, 'sessions-empty-real')
+mkdirSync(EMPTY_REAL_ROOT, { recursive: true })
+process.env.GITTREE_SESSIONS_ROOT = EMPTY_REAL_ROOT
+mod.resetSessionsCache()
+const emptyScan = await call('/git-tree/sessions')
+ok('空会话根扫盘 → total === 0（真的 0，不是 null）',
+  emptyScan.status === 200 && emptyScan.body.total === 0, JSON.stringify({ status: emptyScan.status, total: emptyScan.body.total }))
+const healthEmpty = await call('/git-tree/health')
+const empty = healthEmpty.body.sessions || {}
+ok('空会话根预热后 health.sessions 是 0 且 cached=true（0 与 null 可区分）',
+  empty.total === 0 && empty.scanned === 0 && empty.partial === false && empty.cached === true,
+  JSON.stringify(empty))
 
 delete process.env.GITTREE_SESSIONS_ROOT
 
