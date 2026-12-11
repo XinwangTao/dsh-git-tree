@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-git-tree",
-  "version": "1.33.0",
+  "version": "1.34.0",
   "private": true,
   "type": "module",
   "description": "Lancer-style GitTree event graph in the DSH right sidebar: colored swim lanes, subagent fork beams, per-event glyphs, a launchable app toolbar, keyboard error navigation, and JSON export of the captured events.",
@@ -50,11 +50,12 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --check client.js && node --check index.js && node --check scripts/verify-live.mjs && node --check scripts/verify-history-real.mjs && node --check scripts/check-changelog-completeness.mjs && node --check test/examples.mjs && node --check scripts/lint-css-geometry.mjs && node scripts/lint-css-geometry.mjs && node test/logic.mjs && node test/apps-host.mjs && node test/examples.mjs && node scripts/check-changelog-completeness.mjs && node test/install.mjs && node scripts/docs-check.mjs",
+    "test": "node --check client.js && node --check index.js && node --check scripts/verify-live.mjs && node --check scripts/verify-history-real.mjs && node --check scripts/check-changelog-completeness.mjs && node --check test/examples.mjs && node --check scripts/lint-css-geometry.mjs && node scripts/lint-css-geometry.mjs && node test/logic.mjs && node test/apps-host.mjs && node test/examples.mjs && node scripts/check-changelog-completeness.mjs && node test/install.mjs && node test/fresh.mjs && node scripts/docs-check.mjs",
     "docs-check": "node scripts/docs-check.mjs",
     "test:logic": "node test/logic.mjs",
     "test:host": "node test/apps-host.mjs",
     "test:examples": "node test/examples.mjs",
+    "test:fresh": "node test/fresh.mjs",
     "pii": "node scripts/pii-scan.mjs",
     "changelog": "node scripts/check-changelog-completeness.mjs",
     "coverage": "node scripts/coverage.mjs",
