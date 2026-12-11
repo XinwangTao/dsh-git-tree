@@ -252,3 +252,20 @@ burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions
 ### 一个典型的信息丢失点
 
 `scanSessions()` 内部一直算着 `total` / `missing`，但路由只下发了 `sessions` / `truncated` / `partial`，于是界面永远显示不出「200 / 312」这种「这一页之外还有多少」的事实。v1.4.0 把它们一并下发。这类「内部算好了、响应里没带」的字段是最典型的丢失点：加字段时要拿 Host 的内部返回值与响应体逐个核，不能只看面板有没有报错。
+
+## 13. 压缩的代价 / The price of compaction
+
+这个插件最初的动机就是「会话被压缩太多次、压力太大」。但到 1.5.1 为止，面板上的 compaction 行**只有一个灰色圆点**：没有切掉多少、没有切的是哪一段。而 `shadowedTokenCount` 一直躺在磁盘上每一条 `compaction/summary` 里 —— 五版下来没人读。
+
+本机最大会话（29 MB / 30688 条记录）这次按 `compaction/summary` 重数：**124 次压缩，合计切掉 3,883,428 tokens**，单次 6,134 – 72,674；另有 22 条 `compaction/prune`（另一种收缩事件）；`turn/end` 的 `reason.kind` 为 `completed` 64 / `interrupted` 1 / `aborted` 1。第 11 节表格里的 107 次是同一次统计对象、更早一次的旧口径，与这次不是同一次计数。
+
+### 三条必须守住的取舍
+
+1. **`compaction/start` 与 `compaction/summary` 必须配对，不能各建一个节点**。两者描述同一次压缩：前者是开始（带 `compactionId` 与 `turn`），后者是结果（带 `shadowedTokenCount` 与 `shadowedRange`）。实测这个会话是 **134 个 start + 124 个 summary** —— 各建一个就是约 **258 行**噪声，配对后约 **134 行**。用户要看的是「切了几次、每次切多少」，不是同一次压缩被拆成上下两行。找不到配对 start 的 summary 仍然单独成节点：多一行比丢数据好。
+2. **摘要正文不传给面板**。`compaction/summary` 的 `summary` 单条约 9685 字，124 条合计约 **1.2 MB**。这条路由是「从磁盘读历史」的桥，响应体大小直接决定翻页手感；面板只需要 token 数与 seq 区间，所以进响应的是 `tokens` / `rangeStart` / `rangeEnd`，正文留在磁盘上。
+3. **`completed` 不上屏，只上 `interrupted` / `aborted`**。`turn/end` 每个 turn 一条，`completed` 占绝大多数（64 / 66）；它就是「这一轮正常结束」，画出来等于每轮插一行，几轮之后满屏都是它。中断与中止是异常收尾，用户需要看见，也只有它们值得进错误导航，所以按 `error` 分类。
+
+### 一条判断：数据在磁盘上不等于用户看得见
+
+`shadowedTokenCount` 从第一个版本起就在每一条 `compaction/summary` 里，字段名、语义、量级都明明白白。它没被显示，原因不是「没数据」，也不是「性能」—— 是这个能力从来没有人把它接到屏幕上。上一节末尾的 `total` / `missing` 是同一类：Host 内部算好了，响应里没带。**加字段与读字段之间隔着一次「有人真的去接线」**，而这一层最容易被记成「已经做了」。所以「数据都在、界面却空着」这种排查，结论只能是「链路断了」，不能是「数据不够」。
+

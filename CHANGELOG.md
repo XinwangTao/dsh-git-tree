@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.6.0] - 2026-12-11
+
+1.5.1 修的是「拿不到就报 null」，这一版回答的是**这个插件最初的问题**：会话到底被压缩了多少、每次切掉了什么。到 1.5.1 为止，面板上的 compaction 行只有一个灰色圆点 —— 没有切掉多少、没有切的是哪一段。而这些数据一直躺在磁盘上每一条 `compaction/summary` 里，五个版本没人读。
+
+本机最大会话（29 MB / 30688 条记录）实测：**124 次压缩，合计切掉 3,883,428 tokens**，单次 6,134 – 72,674；另有 22 条 `compaction/prune`；`turn/end` 的 `reason.kind` 为 `completed` 64 / `interrupted` 1 / `aborted` 1。
+
+### Added
+
+- **`compaction` 节点带上真实代价**（Host）：`mapRecords` 里 `compaction/start` 建节点，同 `compactionId` 的 `compaction/summary` **按 id 配对富化**，补进 `tokens`（`shadowedTokenCount` 原值）/ `rangeStart` / `rangeEnd`（`shadowedRange`）/ `turn`。两者**不各建一个节点** —— 实测 134 个 start + 124 个 summary，正确产出约 134 个 compaction 节点，各建一个就是约 258 行噪声。找不到配对 start 的 summary 仍单独成节点，不丢数据。
+- **`compaction/prune` 也产出 compaction 节点**（Host）：带 `tokens` 与区间，独立一条（它没有 `compactionId`）。
+- **`turn-end` 节点**（Host）：`turn/end` 映射成 `{ kind:'turn-end', seq, time, turn, reason }`，`reason` 原样取 `data.reason.kind`。此前代码里的 `turn-error` 分支一直没有真实数据来源，这次找到了。
+- **面板显示压缩代价**（面板）：新增纯函数 `formatTokens`（`6.1 万` / `61.4k` / `8,747`；0 与缺省给空串，不显示「0 tokens」）；compaction 行标题变成「压缩上下文 · 切掉 6.1 万 tokens」，detail 补「第 9–284 条」；`turn-end` 里只有 `interrupted` / `aborted` 上屏（按错误行渲染，错误导航能找到），`completed` 不上屏；底部统计追加「压缩共切掉 N tokens」，没有数据时不显示。
+
+### Changed
+
+- **文档**：`docs/APPS.md` 新增「`/git-tree/history` 里与上下文压缩有关的节点」小节 —— 两类节点的字段表、配对规则、以及**这些键可能缺省（Host 只写有的键，不写 `null`）**，消费方必须逐键判空、不能把缺省当成「切掉了 0 个 token」。`docs/ARCHITECTURE.md` 新增第 13 节「压缩的代价」（配对、正文不传、`completed` 不上屏三条取舍，以及「数据在磁盘上不等于用户看得见」这条判断）。
+- **不传摘要正文**：`compaction/summary` 的 `summary` 单条约 9685 字，124 条合计约 1.2 MB。`/git-tree/history` 只带 token 数与 seq 区间，正文留在磁盘上 —— 这条路由是从磁盘读历史的桥，响应体大小直接决定翻页手感。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0（全仓扫描 0 条命中）。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.6.0`；`CHANGELOG.md` 含 `[1.6.0]` 段且位于 `[1.5.1]` 之前；`docs/APPS.md` 同时出现 `turn-end` 与 `shadowedTokenCount`。
+- 本节只记录文档与版本号的改动；`tokens` 配对、面板行文案、`turn-end` 分类这些**运行时行为**属实现侧，不在此声明，也没有为它们编造截图。
+
+### 已知限制
+
+- **旧 Host 的节点没有这些键**：v1.5.1 及更早的 Host 产出的 compaction 节点没有 `tokens` / `rangeStart` / `rangeEnd` / `turn`。面板在这种数据上退回原文案 —— 升级 Host 之前看不到任何代价数字，也不会显示成「0 tokens」。
+- **`tokens` 是被切掉的原文 token 数，不是钱**：它衡量「这段历史有多大」，不换算成费用或耗时；`summary` 与 `prune` 描述的是两种不同收缩事件，同时存在时各自计数，不要把它们相加后当成「净省下的上下文」。
+- **摘要正文取不到**：面板只有 token 数与区间，压缩摘要本身仍在磁盘上，界面里没有任何入口展开它。
+- **发布流程还差一步**：`npm run changelog` 的 F3 判据要求「CHANGELOG 顶部版本 == `package.json` == 最新 git tag」，本仓库还没有 `v1.6.0` tag，在 tag 打上之前这条会红。
+
+---
+
 ## [1.5.1] - 2026-12-11
 
 1.5.0 解决「图太宽」，这一版修的是**自相矛盾**。本仓库从 1.3.0 起就立了一条原则：拿不到就报 `null`，**绝不伪造 0** —— `records` / `compactions` / `toolCalls` 一直是这么做的，代码里还专门写了注释。`burn` 却违反了它自己：三项统计都没算出来时，它照样返回 0。

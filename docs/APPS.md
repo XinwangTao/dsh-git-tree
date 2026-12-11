@@ -223,10 +223,28 @@
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
 - `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。
 - `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。
-- `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
+- `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
 - `/git-tree/launch` 成功时 `launched` 形状：`{ app, path }` 或 `{ app, project, path }`（带项目时）。请求里的 `cwd` 必须是绝对且存在的目录，否则被忽略（不报错）。
 - 七条路由都先过 DSH 的 `connection.requestRejection` 信任栅栏：未认证/跨源请求在业务逻辑之前就被拒。
+
+### `/git-tree/history` 里与上下文压缩有关的节点
+
+`nodes[]` 除常规事件（`user` / `assistant` / `tool-call` / `tool-result` / `command` / `model-retry` …）外，还有两类描述「上下文被切掉多少」的节点：
+
+| `kind` | 来自磁盘上的哪条记录 | 字段 |
+| --- | --- | --- |
+| `compaction` | `compaction/start` 建节点；同一 `compactionId` 的 `compaction/summary` **不建新节点**，只把 `tokens` / `rangeStart` / `rangeEnd` 补进来；`compaction/prune` 独立产出一条带 `tokens` 的节点 | `kind` / `seq` / `time`，可选 `tokens` / `rangeStart` / `rangeEnd` / `turn` |
+| `turn-end` | `turn/end` | `kind` / `seq` / `time` / `turn` / `reason` |
+
+- `tokens`：这次压缩切掉的 token 数，取自 `shadowedTokenCount` 原值（整数，不做单位换算）。
+- `rangeStart` / `rangeEnd`：被切掉的记录区间，取自 `shadowedRange.start` / `.end`（即第几条到第几条）。
+- `turn`：这次压缩发生在第几轮（`compaction/start` 的 `data.turn`）；`turn-end` 的 `turn` 来自 `turn/end`。
+- `reason`：`turn-end` 上原样取 `data.reason.kind`，实测取值 `completed` / `interrupted` / `aborted` / `error`（**四种都真实出现过**；`error` 尤其容易被漏掉 —— 早期只判前三种，那 3 条错误收尾被静默丢弃）；`compaction` 节点只在记录自带了字符串 `reason` 时才带（多数压缩节点没有这个键）。
+- **配对不是可选优化**：`compaction/start` 与 `compaction/summary` 描述的是同一次压缩，各建一个节点会让行数近乎翻倍。实测本机最大会话 **134 个 start + 124 个 summary**，配对后约 134 个 `compaction` 节点；不配对就是约 258 行。找不到配对 start 的 summary 仍单独成节点（不丢数据）。
+- `compaction/summary` 的正文（`summary` 字段）**不进入响应**：单条约 9685 字，124 条合计约 1.2 MB，而面板只需要 token 数与区间。
+
+> **这些键可能缺省，缺省不等于 0。** Host 只写它真有的键，**不写 `null`**：老版本 Host 的 `compaction` 节点这四个键一个都没有；`prune` 节点没有 `turn`；配对失败的 summary 兜底节点只有记录自带 `turn` 时才有。消费方必须逐键判空（例如 `typeof node.tokens === 'number'`），不能假定键存在，也不能把缺省当成「切掉了 0 个 token」——那会把「不知道」显示成一个具体的数。
 
 ### `/git-tree/sessions` 的查询参数与 `burn`
 
