@@ -172,6 +172,10 @@
       rowTurnAborted: '本轮中止',
       rowTurnErrored: '本轮出错',
       legendCompacted: '压缩共切掉 {tokens} tokens',
+      // 压缩节奏：单次代价之外，「在加速还是稳定」才是上下文失控的早期信号
+      compactRhythmAccelerating: '压缩在加速（间隔 {first} → {second} 条）',
+      compactRhythmSteady: '压缩节奏稳定（平均每 {avg} 条）',
+      compactRhythmSlowing: '压缩在变慢（间隔 {first} → {second} 条）',
       rowAppTool: '工具',
       rowLaunchFailed: '启动失败',
       rowLaunched: '已启动',
@@ -369,6 +373,10 @@
       rowTurnAborted: 'Turn aborted',
       rowTurnErrored: 'Turn errored',
       legendCompacted: '{tokens} tokens compacted',
+      // compaction rhythm: a single cost snapshot cannot show whether it is speeding up
+      compactRhythmAccelerating: 'compaction accelerating ({first} → {second})',
+      compactRhythmSteady: 'compaction steady (~{avg} events)',
+      compactRhythmSlowing: 'compaction slowing ({first} → {second})',
       rowAppTool: 'tool',
       rowLaunchFailed: 'launch failed',
       rowLaunched: 'launched',
@@ -824,6 +832,114 @@
     const end = num(node.rangeEnd, NaN);
     if (!isFinite(start) || !isFinite(end)) return '';
     return t(lang === 'en' ? 'en' : 'zh', 'rowCompactRange', { start: start, end: end });
+  }
+
+  /* ===== 压缩节奏：压缩在加速还是稳定 =====
+   * 为什么需要它：v1.6.0 只报「这次切掉多少 tokens」，那是单次快照。真正有价值的信号是**节奏**：
+   * 间隔一次比一次短 = 上下文正在失控（本机实测 319→151、117→19 在加速；215→299 在变慢、健康）。
+   * 算法冻结在本函数里（Host 侧 /stats 用同一套口径），两边不许各自发挥：
+   *   count < 6 → unknown（样本不足绝不下判断，不显示「未知」占位）
+   *   gaps[i] = seq[i+1] - seq[i]；half = floor(gaps.length / 2)，前一半 gaps[0..half-1]、后一半 gaps[half..]
+   *   ratio = round(第一半均值 / 第二半均值 * 10) / 10（第二半均值为 0 时 null）
+   *   ratio >= 1.5 → accelerating；ratio <= 0.67 → slowing；否则 steady
+   * 语义：ratio > 1 = 后半程压缩得更频繁 = 在加速。 */
+  function compactionRhythm(seqList) {
+    const seqs = [];
+    if (Array.isArray(seqList)) {
+      for (let i = 0; i < seqList.length; i += 1) {
+        const s = seqList[i];
+        if (typeof s === 'number' && isFinite(s)) seqs.push(s);
+      }
+    }
+    /* 乱序 / 重复都可能传进来（磁盘历史与实时节点合并后尤其）：先排序去重，
+     * 否则间隔会是负数或 0，「第一次压缩」也会被重复计一次。 */
+    seqs.sort(function (a, b) { return a - b; });
+    const uniq = [];
+    for (let i = 0; i < seqs.length; i += 1) {
+      if (i === 0 || seqs[i] !== seqs[i - 1]) uniq.push(seqs[i]);
+    }
+    const count = uniq.length;
+    if (count < 6) {
+      return { count: count, trend: 'unknown', ratio: null, firstAvg: null, secondAvg: null };
+    }
+    const gaps = [];
+    for (let i = 1; i < count; i += 1) gaps.push(uniq[i] - uniq[i - 1]);
+    const half = Math.floor(gaps.length / 2);
+    /* count >= 6 → gaps >= 5 → half >= 2，两半都非空（不必再判空） */
+    const mean = function (arr) {
+      let sum = 0;
+      for (let i = 0; i < arr.length; i += 1) sum += arr[i];
+      return sum / arr.length;
+    };
+    const firstAvg = Math.round(mean(gaps.slice(0, half)));
+    const secondAvg = Math.round(mean(gaps.slice(half)));
+    const ratio = secondAvg > 0 ? Math.round((firstAvg / secondAvg) * 10) / 10 : null;
+    let trend = 'unknown';
+    if (ratio !== null) {
+      if (ratio >= 1.5) trend = 'accelerating';
+      else if (ratio <= 0.67) trend = 'slowing';
+      else trend = 'steady';
+    }
+    return {
+      count: count, trend: trend, ratio: ratio, firstAvg: firstAvg, secondAvg: secondAvg,
+    };
+  }
+
+  /** 压缩节奏的一句文案；样本不足 / 未知趋势返回空串（调用方据此整条不渲染，不显示「未知」占位）。 */
+  function compactionRhythmText(rhythm, lang) {
+    if (!rhythm || !(num(rhythm.count, 0) >= 6)) return '';
+    const langKey = lang === 'en' ? 'en' : 'zh';
+    const first = num(rhythm.firstAvg, 0);
+    const second = num(rhythm.secondAvg, 0);
+    if (rhythm.trend === 'accelerating') {
+      return t(langKey, 'compactRhythmAccelerating', { first: first, second: second });
+    }
+    if (rhythm.trend === 'slowing') {
+      return t(langKey, 'compactRhythmSlowing', { first: first, second: second });
+    }
+    if (rhythm.trend === 'steady') {
+      /* 稳定档两半均值本就接近，两半中点即总体平均（两半长度最多差 1），不为此多存一个字段。 */
+      return t(langKey, 'compactRhythmSteady', { avg: Math.round((first + second) / 2) });
+    }
+    return '';
+  }
+
+  /* 火花线几何：每根竖条 x ∝ 这次压缩在窗口里的 seq（铺满 120px），高度 ∝ 这次切掉的 tokens
+   * （按窗口内最大值归一化，最小 2px 保证看得见）。老 Host 一个 tokens 都不带 → 全部 2px 细线：
+   * 「这里发生过压缩」本身就是有效信息，绝不编造高度。返回 [{x, y, h}]，不碰 DOM。 */
+  function rhythmBars(marks, firstSeq, lastSeq) {
+    const out = [];
+    if (!Array.isArray(marks) || !marks.length) return out;
+    const W = 120;
+    const H = 16;
+    const MIN_H = 2;
+    let maxTokens = 0;
+    const list = [];
+    for (let i = 0; i < marks.length; i += 1) {
+      const m = marks[i];
+      if (!m || typeof m !== 'object') continue;
+      const seq = num(m.seq, NaN);
+      if (!isFinite(seq)) continue;
+      const tk = num(m.tokens, 0);
+      if (tk > maxTokens) maxTokens = tk;
+      list.push({ seq: seq, tokens: tk > 0 ? tk : 0 });
+    }
+    list.sort(function (a, b) { return a.seq - b.seq; });
+    if (!list.length) return out;
+    let lo = num(firstSeq, NaN);
+    let hi = num(lastSeq, NaN);
+    /* 窗口首尾拿不到 / 退化成一个点（只有 1 次压缩）时按序号把条铺开，别让它们叠在 x=0 */
+    const byIndex = !(isFinite(lo) && isFinite(hi) && hi > lo);
+    const span = byIndex ? 0 : hi - lo;
+    for (let i = 0; i < list.length; i += 1) {
+      const t = byIndex
+        ? (list.length > 1 ? i / (list.length - 1) : 0)
+        : (list[i].seq - lo) / span;
+      const x = Math.max(0, Math.min(W - 2, Math.round(t * (W - 2))));
+      const h = maxTokens > 0 ? Math.max(MIN_H, Math.round((H * list[i].tokens) / maxTokens)) : MIN_H;
+      out.push({ x: x, y: H - h, h: h });
+    }
+    return out;
   }
 
   /* ===== 导出（Markdown 摘要 / 独立 SVG 蓝图） =====
@@ -2347,12 +2463,20 @@
      * 面板只数「压缩了几次」却不数「切掉多少」，就没法回答「这个会话为什么压力大」。
      * 只加（行上的）正数 token，老 Host 不带 tokens 时合计恒为 0 → 底部不显示。 */
     let compactTokens = 0;
+    /* 压缩节奏要的是「每次压缩发生在第几条」——单次代价（compactTokens）永远看不出加速还是稳定。
+     * 只收留在树上的 compaction 行（与 compactions 同一批），乱序交给 compactionRhythm 排序去重。 */
+    const compactionMarks = [];
     rows.forEach(function (d) {
       if (!d.__compaction) return;
       compactions += 1;
       const tk = num(d.__compactTokens, 0);
       if (tk > 0) compactTokens += tk;
+      const seq = num(d.seq, NaN);
+      if (!isFinite(seq)) return;
+      compactionMarks.push({ seq: seq, tokens: tk > 0 ? tk : 0 });
     });
+    compactionMarks.sort(function (a, b) { return a.seq - b.seq; });
+    const compactionSeqs = compactionMarks.map(function (m) { return m.seq; });
 
     /* ---- 8) 定稿：写 index / id 并把泳道端点接上 ---- */
     rows.forEach(function (d, i) { d.__id = 'r' + i; });
@@ -2442,6 +2566,9 @@
     return {
       rows: out, lanes: lanes, truncated: truncated, compactions: compactions,
       compactTokens: compactTokens, history: history,
+      /* 压缩节奏的两个数据源（纯新增键，rows / lanes 结构不动）：
+       * compactionSeqs 给算法（升序 seq）；compactionMarks 给火花线（seq + 该次切掉的 tokens）。 */
+      compactionSeqs: compactionSeqs, compactionMarks: compactionMarks,
     };
   }
 
@@ -2742,6 +2869,12 @@
     '.gt-stats { white-space:nowrap; }',
     '.gt-legend { flex:0 0 auto; display:flex; flex-wrap:wrap; gap:2px 10px; padding:5px 10px; font-size:10.5px; line-height:1.5; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-legend-hint { color: var(--dsw-alias-label-tertiary,#8b919c); opacity:.8; }',
+    /* 压缩节奏（底部一行 + 火花线）：加速时用警示色，其余保持次要文字色；颜色全走 token 不写死 */
+    '.gt-rhythm { color: var(--dsw-alias-label-tertiary,#8b919c); opacity:.85; }',
+    '.gt-rhythm[data-trend="accelerating"] { color: var(--dsw-alias-state-warn-label,#f59e0b); opacity:1; }',
+    '.gt-spark { flex:0 0 auto; width:120px; height:16px; vertical-align:middle; }',
+    '.gt-spark rect { fill: var(--dsw-alias-label-tertiary,#8b919c); opacity:.5; }',
+    '.gt-spark[data-trend="accelerating"] rect { fill: var(--dsw-alias-state-warn-label,#f59e0b); opacity:.9; }',
     /* 错误导航条：紧贴图例上方一条独立行（顶栏已经排了 8 个按钮 + 搜索框，再挤会压扁搜索框） */
     '.gt-nav { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:3px 10px; font-size:10.5px; border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-nav-count { font-variant-numeric: tabular-nums; }',
@@ -3510,6 +3643,13 @@
           const compactions = tree.compactions || 0;
           // 窗口内压缩合计切掉的 token（老 Host 不带 tokens 时恒为 0 → 底部整条不出现）
           const compactTokens = num(tree.compactTokens, 0);
+          /* 压缩节奏：单次代价看不出「在加速还是稳定」，间隔序列才看得出。
+           * 样本 < 6 次一律 unknown → 文案为空 → 底部整条不渲染（不显示「未知」占位）。 */
+          const rhythm = compactionRhythm(tree.compactionSeqs);
+          const rhythmText = compactionRhythmText(rhythm, lang);
+          const showRhythm = rhythmText !== '';
+          // 火花线数据：没有 tokens 的老 Host 也画（等高细线），所以这里不做 tokens 判空
+          const rhythmMarks = tree.compactionMarks || EMPTY;
           const history = tree.history || null;
           /* 压缩 / 降档说明条：和「已折叠更早的 N 个事件」「加载更早的子代理」分工见 historyHint 注释 */
           const hint = historyHint({
@@ -3564,10 +3704,13 @@
                 /* 窗口内压缩合计切掉的 token：真实环境里「压缩代价到底多大」只能靠它验
                  * （老 Host 不带 tokens 时是 0，和「没数据」同义）。 */
                 compactTokens: compactTokens,
+                /* 压缩节奏的趋势：真实环境里「底部那行为什么没出现」只能靠它确认
+                 * （count < 6 时是 unknown，与「没数据」同义）。 */
+                compactTrend: rhythm.trend,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
-          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens]);
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -5300,6 +5443,27 @@
                   'data-gt': 'compact-tokens',
                 }, tt('legendCompacted', { tokens: formatTokens(compactTokens, lang) }))
                 : null,
+              /* 压缩节奏：紧挨着「共切掉多少」——前者是一次快照，后者才是「在加速还是稳定」。
+               * 火花线纯装饰（aria-hidden），读屏只读文案；没有 tokens 数据时它是等高细线。 */
+              showRhythm
+                ? h('svg', {
+                  className: 'gt-spark',
+                  'data-gt': 'compact-spark',
+                  'data-trend': rhythm.trend,
+                  width: 120, height: 16, viewBox: '0 0 120 16',
+                  'aria-hidden': 'true', focusable: 'false',
+                }, rhythmBars(rhythmMarks, history ? history.firstSeq : NaN, history ? history.lastSeq : NaN)
+                  .map(function (b, i) {
+                    return h('rect', { key: 'spark' + i, x: b.x, y: b.y, width: 2, height: b.h, rx: 0.5 });
+                  }))
+                : null,
+              showRhythm
+                ? h('span', {
+                  className: 'gt-legend-hint gt-rhythm',
+                  'data-gt': 'compact-rhythm',
+                  'data-trend': rhythm.trend,
+                }, rhythmText)
+                : null,
               // 长会话只加载了尾部一页时，早先的子代理不在窗口里：给一个明确的「往前翻」入口
               lanes.length <= 1 && catalogList.length > 0
                 ? h('button', {
@@ -5637,6 +5801,9 @@
       formatSpan: formatSpan,
       formatTokens: formatTokens,
       compactRangeText: compactRangeText,
+      compactionRhythm: compactionRhythm,
+      compactionRhythmText: compactionRhythmText,
+      rhythmBars: rhythmBars,
       buildMarkdownExport: buildMarkdownExport,
       buildSvgExport: buildSvgExport,
       buildJsonExport: buildJsonExport,

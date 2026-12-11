@@ -487,6 +487,37 @@ function titleOf(record) {
   return null
 }
 
+/**
+ * 压缩节奏：看「整份磁盘历史」的 compaction/start seq，判断上下文是不是在失控。
+ * 只认 compaction/start —— 每条压缩一定有一条 start，summary 可能缺；混进 summary/prune
+ * 会把同一次压缩重复计数。阈值与客户端那一份冻结一致（改阈值等于两边打架）：
+ *   ratio = 前一半平均间隔 / 后一半平均间隔；>=1.5 accelerating，<=0.67 slowing，否则 steady。
+ * 语义：ratio > 1 = 后半程压缩更密 = 在加速（上下文失控的早期信号）。
+ * 样本不足（count < 6）不下判断；乱序/重复输入先排序去重。
+ */
+function compactionRhythm(seqList) {
+  const seqs = Array.isArray(seqList)
+    ? Array.from(new Set(seqList.filter(n => typeof n === 'number' && Number.isFinite(n)))).sort((a, b) => a - b)
+    : []
+  const count = seqs.length
+  if (count < 6) return { count, trend: 'unknown', ratio: null, firstAvg: null, secondAvg: null }
+  const gaps = []
+  for (let i = 0; i + 1 < seqs.length; i += 1) gaps.push(seqs[i + 1] - seqs[i])
+  const half = Math.floor(gaps.length / 2)
+  const mean = (arr) => arr.reduce((sum, v) => sum + v, 0) / arr.length
+  const firstAvg = Math.round(mean(gaps.slice(0, half)))
+  const secondAvg = Math.round(mean(gaps.slice(half)))
+  // ratio 固定 1 位小数：两位不同长度的会话直接比才好读，也不给界面留长浮点尾巴
+  const ratio = secondAvg > 0 ? Math.round(firstAvg / secondAvg * 10) / 10 : null
+  let trend = 'unknown'
+  if (ratio !== null) {
+    if (ratio >= 1.5) trend = 'accelerating'
+    else if (ratio <= 0.67) trend = 'slowing'
+    else trend = 'steady'
+  }
+  return { count, trend, ratio, firstAvg, secondAvg }
+}
+
 /** 逐行数记录：条数、tool/call、compaction/start，并抓第一条 user/message 当标题。 */
 function makeCounter() {
   const acc = {
@@ -494,6 +525,9 @@ function makeCounter() {
     compactions: 0,
     toolCalls: 0,
     title: null,
+    // 压缩节奏的原料：只收 compaction/start 的 seq（到 measureSession 末尾才折算成 rhythm，
+    // 不塞回返回值 —— 200 个会话 × 700 个数字太大）
+    compactionSeqs: [],
     carry: '',
     line(line) {
       const trimmed = line.trim()
@@ -507,7 +541,11 @@ function makeCounter() {
       }
       if (trimmed.includes('compaction/start')) {
         try {
-          if (JSON.parse(trimmed).type === 'compaction/start') acc.compactions += 1
+          const record = JSON.parse(trimmed)
+          if (record.type === 'compaction/start') {
+            acc.compactions += 1
+            if (typeof record.seq === 'number') acc.compactionSeqs.push(record.seq)
+          }
         } catch { /* 同上 */ }
       }
       if (acc.title === null && trimmed.includes('user/message')) {
@@ -954,7 +992,8 @@ async function readSessionLines(files, deadline) {
   return { lines, timedOut: false }
 }
 
-const NO_STATS = { title: null, records: null, compactions: null, toolCalls: null }
+/* rhythm 也必须是 null：空目录 / 本机解不动 zstd 时「不知道」，不是「steady」。 */
+const NO_STATS = { title: null, records: null, compactions: null, toolCalls: null, rhythm: null }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
 async function measureSession(session, deadline) {
@@ -983,7 +1022,14 @@ async function measureSession(session, deadline) {
     }
   }
   if (counter.carry.trim()) counter.line(counter.carry)
-  return { title: counter.title, records: counter.records, compactions: counter.compactions, toolCalls: counter.toolCalls }
+  /* 节奏只带结论对象，不带 seq 数组：调用方（/sessions 的 200 条清单）不需要原始序列。 */
+  return {
+    title: counter.title,
+    records: counter.records,
+    compactions: counter.compactions,
+    toolCalls: counter.toolCalls,
+    rhythm: compactionRhythm(counter.compactionSeqs),
+  }
 }
 
 /** 并发上限 4 + 总预算：超时的会话保留 null 并置 partial。 */
@@ -1305,8 +1351,12 @@ export function apply(ctx) {
         const measured = await measureSession(found, Date.now() + SESSIONS_BUDGET_MS)
         if (measured) Object.assign(found, measured)
       }
+      /* 压缩节奏走的是同一条 measureSession：它解压的是**整份磁盘历史**，
+       * 所以这里看到的是全会话上百次压缩，而不是面板窗口里的那几次。（实测最大会话 134 次）
+       * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null —— 不伪造成 steady 或 0。 */
+      const rhythm = found.rhythm === undefined ? null : found.rhythm
       // burn 与清单同一份分母（都按 value.all 算），点开单会话看到的分不会和列表里不一样
-      sendJson(res, 200, { ok: true, session: publicSession(found, burnMap(value.all).get(found)) })
+      sendJson(res, 200, { ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm })
     },
   }), 'git-tree: GET /git-tree/stats')
 

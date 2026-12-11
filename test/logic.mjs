@@ -601,6 +601,45 @@ function fakeRuntimeSmoke() {
     compactCostNodes.filter((n) => n.kind !== 'turn-end'), [], [], null, [], 'zh',
   ).rows.length;
 
+  /* (n) 压缩节奏（够样本）：10 次等间隔压缩、每次都带 tokens
+   *     → 底部必须出现 data-gt="compact-rhythm" 且文案含「稳定」，火花线每条一个 rect。 */
+  const rhythmEvenNodes = [{ kind: 'user', seq: 1, time: 1000, content: 'hi' }];
+  for (let i = 0; i < 10; i += 1) {
+    rhythmEvenNodes.push({
+      kind: 'compaction', seq: 11 + i * 10, time: 2000 + i * 100,
+      tokens: 3000 + i * 100, reason: '压缩',
+    });
+  }
+  effects.length = 0;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-rhythm-even',
+    useChat: (selector) => selector({ legacy: { nodes: rhythmEvenNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const rhythmCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const rhythmDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  /* (o) 样本不足：只有 3 次压缩 → 底部不许出现节奏（不显示「未知」占位）。 */
+  const rhythmFewNodes = [{ kind: 'user', seq: 1, time: 1000, content: 'hi' }];
+  for (let i = 0; i < 3; i += 1) {
+    rhythmFewNodes.push({
+      kind: 'compaction', seq: 11 + i * 10, time: 2000 + i * 100, tokens: 3000, reason: '压缩',
+    });
+  }
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-rhythm-few',
+    useChat: (selector) => selector({ legacy: { nodes: rhythmFewNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const rhythmFewCapture = { nodes: captured.nodes, text: captured.text };
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -612,6 +651,7 @@ function fakeRuntimeSmoke() {
     recentCapture: recentCapture, recentDiag: recentDiag,
     compactCostCapture: compactCostCapture, compactCostDiag: compactCostDiag,
     compactCostRowsWithoutTurnEnd: compactCostRowsWithoutTurnEnd,
+    rhythmCapture: rhythmCapture, rhythmDiag: rhythmDiag, rhythmFewCapture: rhythmFewCapture,
   };
 }
 
@@ -694,7 +734,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 123;
+const EXTRA_TOTAL = 135;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -2241,6 +2281,175 @@ testExtra('turn-end reason=error 不能静默丢弃', () => {
   const titles = new Set(['error', 'interrupted', 'aborted'].map((r) =>
     X.buildRelayTree([{ kind: 'turn-end', seq: 1, time: 1000, turn: 1, reason: r }], [], [], null, [], 'zh').rows[0].title));
   assert.equal(titles.size, 3, '三种异常收尾的文案必须互不相同');
+});
+
+/* 124. compactionRhythm([])：空输入 → count 0 / unknown / ratio null（不下判断） */
+testExtra('compactionRhythm 空输入不下判断', () => {
+  const h = X.compactionRhythm([]);
+  assert.equal(h.count, 0);
+  assert.equal(h.trend, 'unknown');
+  assert.equal(h.ratio, null);
+  assert.equal(h.firstAvg, null);
+  assert.equal(h.secondAvg, null);
+  // 非数组（老 Host 字段缺失 / 脏数据）同样不许抛
+  const bare = X.compactionRhythm(null);
+  assert.equal(bare.count, 0);
+  assert.equal(bare.trend, 'unknown');
+});
+
+/* 125. 5 个 seq（样本不足）：必须是 unknown，不许给出 accelerating / steady 判断 */
+testExtra('compactionRhythm 5 次压缩样本不足', () => {
+  const h = X.compactionRhythm([10, 20, 30, 40, 50]);
+  assert.equal(h.count, 5);
+  assert.equal(h.trend, 'unknown', '样本不足时不许下判断，实际 ' + h.trend);
+  assert.equal(h.ratio, null);
+});
+
+/* 126. 恰好 6 个 seq：有判断（不再是 unknown） */
+testExtra('compactionRhythm 恰好 6 次开始判断', () => {
+  const h = X.compactionRhythm([10, 20, 30, 40, 50, 60]);
+  assert.equal(h.count, 6);
+  assert.ok(h.trend === 'accelerating' || h.trend === 'steady' || h.trend === 'slowing',
+    '6 次压缩必须有明确趋势，实际 ' + h.trend);
+  assert.equal(h.trend, 'steady', '等间隔应为 steady，实际 ' + h.trend);
+  assert.equal(h.ratio, 1);
+});
+
+/* 127. 等间隔 → steady、ratio 1（11 个 seq，间隔恒为 10） */
+testExtra('compactionRhythm 等间隔判稳定', () => {
+  const h = X.compactionRhythm([10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+  assert.equal(h.count, 10);
+  assert.equal(h.trend, 'steady');
+  assert.equal(h.ratio, 1);
+  assert.equal(h.firstAvg, 10);
+  assert.equal(h.secondAvg, 10);
+});
+
+/* 128. 间隔递减（前 4 段 20、后 4 段 10）→ accelerating、ratio 2
+ * 注：brief 里给的样本 [10..90,104] 最后一段是 14（间隔在**变大**），按冻结算法是 steady，
+ * 与「断言 accelerating」自相矛盾；这里换成真正在加速的样本，阈值一个字没改。 */
+testExtra('compactionRhythm 间隔递减判加速', () => {
+  const h = X.compactionRhythm([10, 30, 50, 70, 90, 100, 110, 120, 130]);
+  assert.equal(h.trend, 'accelerating', '实际 trend=' + h.trend + ' ratio=' + h.ratio);
+  assert.equal(h.ratio, 2, 'ratio 应为 2，实际 ' + h.ratio);
+  assert.equal(h.firstAvg, 20);
+  assert.equal(h.secondAvg, 10);
+  // 上屏文案必须与冻结契约逐字一致（zh/en 各一条，键集相等有 1 号用例把关）
+  assert.equal(X.compactionRhythmText(h, 'zh'), '压缩在加速（间隔 20 → 10 条）');
+  assert.equal(X.compactionRhythmText(h, 'en'), 'compaction accelerating (20 → 10)');
+});
+
+/* 129. 间隔递增 → slowing（前半段 ~10、后半段 ~18） */
+testExtra('compactionRhythm 间隔递增判变慢', () => {
+  const h = X.compactionRhythm([10, 20, 30, 40, 50, 60, 80, 100, 120, 140]);
+  assert.equal(h.trend, 'slowing', '实际 trend=' + h.trend + ' ratio=' + h.ratio);
+  assert.equal(h.ratio, 0.6, 'ratio 应为 0.6，实际 ' + h.ratio);
+  assert.equal(h.firstAvg, 10);
+  assert.equal(h.secondAvg, 18);
+  assert.equal(X.compactionRhythmText(h, 'zh'), '压缩在变慢（间隔 10 → 18 条）');
+  assert.equal(X.compactionRhythmText(h, 'en'), 'compaction slowing (10 → 18)');
+});
+
+/* 130. ratio 保留 1 位小数（1.0 这种形状，不是长浮点） */
+testExtra('compactionRhythm ratio 只留一位小数', () => {
+  const even = X.compactionRhythm([10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+  assert.equal(String(even.ratio), '1', 'ratio 形状不对: ' + String(even.ratio));
+  const slow = X.compactionRhythm([10, 20, 30, 40, 50, 60, 80, 100, 120, 140]);
+  assert.equal(String(slow.ratio), '0.6');
+  const acc = X.compactionRhythm([10, 30, 50, 70, 90, 100, 110, 120, 130]);
+  assert.equal(String(acc.ratio), '2');
+  ['1', '0.6', '2'].forEach((form) => {
+    const decimals = form.indexOf('.') >= 0 ? form.split('.')[1].length : 0;
+    assert.ok(decimals <= 1, 'ratio 小数位超过 1: ' + form);
+  });
+});
+
+/* 131. 乱序输入先排序：不崩，且与升序输入逐字段一致（负间隔会让 trend 乱判） */
+testExtra('compactionRhythm 乱序输入先排序', () => {
+  const small = X.compactionRhythm([50, 10, 30]);
+  assert.equal(small.count, 3, '乱序 3 个应去重计数为 3');
+  assert.equal(small.trend, 'unknown');
+  const unsorted = X.compactionRhythm([130, 10, 30, 50, 70, 90, 100, 110, 120]);
+  const sorted = X.compactionRhythm([10, 30, 50, 70, 90, 100, 110, 120, 130]);
+  assert.deepEqual(unsorted, sorted, '乱序结果必须与升序一致');
+  assert.equal(unsorted.trend, 'accelerating');
+});
+
+/* 132. 重复 seq 去重：不产生 0 间隔，也不把「同一次压缩」数两次 */
+testExtra('compactionRhythm 重复 seq 去重', () => {
+  const dup = X.compactionRhythm([10, 10, 20, 20, 30]);
+  assert.equal(dup.count, 3, 'count 应是去重后的次数，实际 ' + dup.count);
+  assert.equal(dup.trend, 'unknown');
+  const many = X.compactionRhythm([10, 10, 20, 20, 30, 30, 40, 40, 50, 50, 60, 60]);
+  assert.equal(many.count, 6, '去重后应是 6 次，实际 ' + many.count);
+  assert.equal(many.trend, 'steady', '0 间隔若混进来会判成加速，实际 ' + many.trend);
+  assert.equal(many.ratio, 1);
+});
+
+/* 133. 只有 2 个 seq：间隔只有 1 个，样本不足 → unknown */
+testExtra('compactionRhythm 两个 seq 样本不足', () => {
+  const h = X.compactionRhythm([10, 50]);
+  assert.equal(h.count, 2);
+  assert.equal(h.trend, 'unknown');
+  assert.equal(h.ratio, null);
+});
+
+/* 134. 渲染 smoke：10 个等间隔 compaction → 底部出现 compact-rhythm 且文案含「稳定」 */
+testExtra('渲染 smoke 压缩节奏稳定', () => {
+  const cap = smokeResult && smokeResult.rhythmCapture;
+  assert.ok(cap, 'smoke 未渲染 10 个等间隔压缩的会话');
+  const el = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'compact-rhythm');
+  assert.ok(el, '底部缺少 data-gt="compact-rhythm"');
+  const kids = Array.isArray(el.props.children) ? el.props.children : [el.props.children];
+  const line = kids.join(' ');
+  assert.ok(line.indexOf('稳定') >= 0, '文案不含「稳定」: ' + line);
+  assert.equal(line, '压缩节奏稳定（平均每 10 条）', '文案不合契约: ' + line);
+  // 火花线：每次压缩一个 rect，且整块对读屏隐藏
+  const spark = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'compact-spark');
+  assert.ok(spark, '底部缺少火花线 compact-spark');
+  assert.equal(spark.props['aria-hidden'], 'true', '火花线必须 aria-hidden（纯装饰）');
+  const sparkKids = Array.isArray(spark.props.children) ? spark.props.children : [spark.props.children];
+  const bars = sparkKids.filter((k) => k && k.type === 'rect');
+  assert.equal(bars.length, 10, '火花线应有 10 根竖条，实际 ' + bars.length);
+  // 几何：x 随 seq 递增且落在 120px 内；高度按 tokens 归一化（最大那次顶满 16px，最小 2px）
+  const xs = bars.map((k) => k.props.x);
+  for (let i = 1; i < xs.length; i += 1) {
+    assert.ok(xs[i] > xs[i - 1], '竖条 x 必须随 seq 递增: ' + xs.join(','));
+  }
+  assert.ok(xs[0] >= 0 && xs[xs.length - 1] <= 118, '竖条 x 超出 120px: ' + xs.join(','));
+  const hs = bars.map((k) => k.props.height);
+  assert.ok(hs.every((v) => v >= 2), '最小高度不得低于 2px: ' + hs.join(','));
+  assert.equal(hs[hs.length - 1], 16, 'tokens 最大的那次应顶满 16px，实际 ' + hs.join(','));
+  assert.ok(hs[0] < hs[hs.length - 1], 'tokens 递增时高度应递增: ' + hs.join(','));
+  // lastDiag 同步趋势（真实环境只能靠它确认底部那行为什么出现/不出现）
+  const diag = smokeResult.rhythmDiag;
+  assert.ok(diag, 'lastDiag 未写入');
+  assert.equal(diag.compactTrend, 'steady', 'lastDiag.compactTrend 实际 ' + (diag && diag.compactTrend));
+  // 向后兼容：老 Host 一个 tokens 都不带 → 趋势照算、火花线只剩等高细线（不编造高度）
+  const legacyNodes = [];
+  for (let i = 0; i < 6; i += 1) {
+    legacyNodes.push({ kind: 'compaction', seq: 10 + i * 10, time: 1000 + i * 100 });
+  }
+  const legacyTree = X.buildRelayTree(legacyNodes, [], [], null, [], 'zh');
+  assert.equal(legacyTree.compactionSeqs.length, 6, '没有 tokens 也要收 seq');
+  assert.equal(legacyTree.compactTokens, 0);
+  const legacyBars = X.rhythmBars(legacyTree.compactionMarks, 1, 60);
+  assert.equal(legacyBars.length, 6);
+  assert.ok(legacyBars.every((b) => b.h === 2), '无 tokens 时高度必须是 2px: '
+    + legacyBars.map((b) => b.h).join(','));
+  assert.equal(X.compactionRhythmText(X.compactionRhythm(legacyTree.compactionSeqs), 'zh'),
+    '压缩节奏稳定（平均每 10 条）', '只有 seq 也要能正常显示节奏');
+});
+
+/* 135. 渲染 smoke：只有 3 个 compaction → 不出现 compact-rhythm（样本不足不显示占位） */
+testExtra('渲染 smoke 样本不足不显示节奏', () => {
+  const cap = smokeResult && smokeResult.rhythmFewCapture;
+  assert.ok(cap, 'smoke 未渲染 3 个压缩的会话');
+  const n = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'compact-rhythm').length;
+  assert.equal(n, 0, '样本不足（3 次）时底部不许出现压缩节奏，实际 ' + n);
+  const spark = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'compact-spark').length;
+  assert.equal(spark, 0, '样本不足时火花线也不许出现，实际 ' + spark);
+  assert.equal(cap.text.join(' ').indexOf('未知'), -1, '不许显示「未知」占位');
 });
 
 if (extraFailures.length) {

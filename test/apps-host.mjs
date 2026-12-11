@@ -1091,6 +1091,101 @@ ok('区间规范化：sess-range 的 3 个 compaction 节点全部 rangeStart <=
   gNodes.filter(n => n.kind === 'compaction').every(n => !('rangeStart' in n) || n.rangeStart <= n.rangeEnd),
   JSON.stringify(gNodes.filter(n => n.kind === 'compaction').map(n => n.rangeStart + '-' + n.rangeEnd)))
 
+/* ===== /git-tree/stats 的压缩节奏：从整份磁盘历史算，不是面板窗口 =====
+ * 判据只看 compaction/start 的 seq：start 每条压缩必有，summary 可能缺；混进 summary/prune
+ * 会把同一次压缩重复计（sess-compact 就有 3 个 start + 1 个孤儿 summary + 1 个 prune）。
+ * 四个 fixture 的间隔是手算好的，ratio 与 trend 都是冻结值：
+ *   steady  间隔 80×6                    → 前 80 / 后 80 → ratio 1     → steady
+ *   accel   间隔 300,300,300,30,30,30    → 前 300 / 后 30 → ratio 3.3  → accelerating
+ *   slowing 间隔 10,10,10,100,100,100    → 前 10 / 后 100 → ratio 0.1  → slowing
+ *   round   间隔 100,100,100,70,70,70    → 前 100 / 后 70 → ratio 1.4  → steady（1 位小数）
+ * few 只有 3 次压缩 → 样本不足，必须 unknown 而不是硬判。 */
+const rhythmSeqs = (seqs) => seqs.map(seq => ({ type: 'compaction/start', seq, data: {} }))
+const RHYTHM_AT = new Date(NOW + 3000)
+const rhythmDir = (id) => join(SESS_PROJECT, id)
+const RHYTHM_FIXTURES = [
+  ['sess-rhythm-steady', [0, 80, 160, 240, 320, 400, 480]],
+  ['sess-rhythm-accel', [0, 100, 200, 300, 330, 360, 390]],
+  ['sess-rhythm-slowing', [0, 10, 20, 30, 130, 230, 330]],
+  ['sess-rhythm-round', [0, 100, 200, 300, 370, 440, 510]],
+  ['sess-rhythm-few', [1, 2, 3]],
+]
+for (const [id, seqs] of RHYTHM_FIXTURES) {
+  writePlainSession(rhythmDir(id), [{ type: 'session', version: 1 }, ...rhythmSeqs(seqs)], RHYTHM_AT)
+}
+mod.resetSessionsCache()
+
+const rhythmOf = async (id) => {
+  const r = await call('/git-tree/stats?sessionId=' + id)
+  return { status: r.status, rhythm: (r.body || {}).rhythm, body: r.body || {} }
+}
+
+// R1) /stats 必须带 rhythm 键（新契约是追加键，不改 session 原有字段）
+const steady = await rhythmOf('sess-rhythm-steady')
+ok('stats 响应含 rhythm 键且是对象',
+  steady.status === 200 && steady.body.ok === true
+  && Object.prototype.hasOwnProperty.call(steady.body, 'rhythm')
+  && steady.rhythm !== null && typeof steady.rhythm === 'object',
+  JSON.stringify({ status: steady.status, rhythm: steady.rhythm }))
+
+// R2) 等间隔 ≥6 次 → steady（ratio=1，不是 accelerating 也不是 slowing）
+ok('压缩节奏：等间隔 7 次 → steady / count=7 / ratio=1',
+  steady.rhythm && steady.rhythm.count === 7 && steady.rhythm.trend === 'steady'
+  && steady.rhythm.ratio === 1 && steady.rhythm.firstAvg === 80 && steady.rhythm.secondAvg === 80,
+  JSON.stringify(steady.rhythm))
+
+// R3) 间隔递减 → 后半程更密 → accelerating
+const accel = await rhythmOf('sess-rhythm-accel')
+ok('压缩节奏：间隔递减 → accelerating（ratio 3.3，前 100 / 后 30）',
+  accel.rhythm && accel.rhythm.trend === 'accelerating' && accel.rhythm.ratio === 3.3
+  && accel.rhythm.firstAvg === 100 && accel.rhythm.secondAvg === 30,
+  JSON.stringify(accel.rhythm))
+
+// R4) 间隔递增 → 后半程更疏 → slowing（健康）
+const slowing = await rhythmOf('sess-rhythm-slowing')
+ok('压缩节奏：间隔递增 → slowing（ratio 0.1，前 10 / 后 100）',
+  slowing.rhythm && slowing.rhythm.trend === 'slowing' && slowing.rhythm.ratio === 0.1
+  && slowing.rhythm.firstAvg === 10 && slowing.rhythm.secondAvg === 100,
+  JSON.stringify(slowing.rhythm))
+
+// R5) 样本不足（<6）不硬判
+const few = await rhythmOf('sess-rhythm-few')
+ok('压缩节奏：只有 3 次 → trend=unknown / ratio=null / 两个均值都为 null（样本不足不下判断）',
+  few.rhythm && few.rhythm.count === 3 && few.rhythm.trend === 'unknown'
+  && few.rhythm.ratio === null && few.rhythm.firstAvg === null && few.rhythm.secondAvg === null,
+  JSON.stringify(few.rhythm))
+
+// R6) 只数 compaction/start：sess-compact 有 3 个 start + 1 孤儿 summary + 1 prune，混用就会变成 5
+const compactRhythm = await rhythmOf('sess-compact')
+ok('压缩节奏只认 compaction/start：sess-compact 的 count=3（不把 summary/prune 混进来）',
+  compactRhythm.rhythm && compactRhythm.rhythm.count === 3
+  && compactRhythm.rhythm.count === (compactRhythm.body.session || {}).compactions,
+  JSON.stringify(compactRhythm.rhythm))
+
+// R7) 空目录 → 算不出来就是 null（绝不伪造成 steady 或 count=0）
+const emptyRhythm = await rhythmOf('sess-empty')
+ok('空目录会话 rhythm=null（不伪造）',
+  emptyRhythm.status === 200 && emptyRhythm.rhythm === null,
+  JSON.stringify({ status: emptyRhythm.status, rhythm: emptyRhythm.rhythm }))
+
+// R8) ratio 必须 1 位小数，不留长浮点尾巴
+const roundRhythm = (await rhythmOf('sess-rhythm-round')).rhythm
+ok('rhythm.ratio 是 1 位小数（1.4，无长浮点尾巴）',
+  roundRhythm && roundRhythm.ratio === 1.4 && Math.round(roundRhythm.ratio * 10) / 10 === roundRhythm.ratio,
+  JSON.stringify(roundRhythm))
+
+// R9) 响应里不许夹带原始 seq 数组（只发结论对象，5 个键）
+const rhythmKeys = Object.keys(roundRhythm || {}).sort().join(',')
+ok('rhythm 只带 5 个约定键（count/firstAvg/ratio/secondAvg/trend），不回传 seq 数组',
+  rhythmKeys === 'count,firstAvg,ratio,secondAvg,trend', rhythmKeys)
+
+// R10) 有文件但 0 次压缩 ≠ null：count=0 的 unknown 是「统计到了，确实没压缩」
+const plainRhythm = (await rhythmOf('sess-plain')).rhythm
+ok('0 次压缩的会话 rhythm.count=0 / trend=unknown（与「没统计到」的 null 分开）',
+  plainRhythm && plainRhythm.count === 0 && plainRhythm.trend === 'unknown'
+  && plainRhythm.ratio === null,
+  JSON.stringify(plainRhythm))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()
