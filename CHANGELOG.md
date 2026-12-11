@@ -2,6 +2,22 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.23.0] - 2026-12-11
+
+### Fixed
+
+- **main 分支的 CI 从 v1.17.0 起每次都红**，而 tag 触发的 CI 每次都绿。根因：`npm test` 里的 `check-changelog-completeness.mjs` 按 tag 切分版本区间，但 `actions/checkout@v4` 默认只取单个 commit、不带 tag。push 到 tag 时那个 tag 恰好在 checkout 里，push 到分支时没有 → 闸门报「仓库里没有任何 tag」并 `exit=2`。修法：两处 checkout 都加 `fetch-depth: 0` + `fetch-tags: true`。
+
+### Verified
+
+- 在临时仓库里用 `git fetch --depth=1 --no-tags origin main` 精确复现了 CI 行为：tag 数 0 → 闸门 `exit=2`；补 `fetch --tags` 后 tag 数 25 → `PASS`、`exit=0`。
+- `npm test` / `docs-check` / `pii-scan` 本地全绿。
+
+### 已知限制
+
+- **`gh run list --limit 1` 只反映最新一条 run，不是一次推送的全部 run。** 一次 push 会产生多个 run（分支 + tag），只看列表第一条等于只看了一半的 CI —— 这个 bug 因此藏了 6 个版本。以后核对 CI 要按 commit 查全部 run，或至少分别看 main 与 tag。
+- 本版只修了 CI 的 checkout 配置，`check-changelog-completeness.mjs` 在无 tag 环境下仍然 `exit=2`。这是刻意的：它**确实无法**在不知道版本边界时工作，静默跳过会让人以为核对过了。
+
 ## [1.22.0] - 2026-12-11
 
 这一版加一个字段：**每轮调用数**。不是拍脑袋想的题 —— 是拿本机 40 个真实会话做了普查，从 5 个候选维度里选出来的。

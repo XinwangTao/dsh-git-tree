@@ -24,7 +24,17 @@ jobs:
         os: [windows-latest, ubuntu-latest]
         node: [20, 22, 24]
     steps:
+      # fetch-depth: 0 + fetch-tags: true 是必须的，不是优化。
+      # npm test 里跑 check-changelog-completeness.mjs，它要按 tag 切分版本区间核对 CHANGELOG。
+      # actions/checkout 默认只取单个 commit、且不带 tag → 闸门会报「仓库里没有任何 tag」并 exit 2。
+      # 这个坑只在 push 到分支时触发（checkout 到的 ref 不是 tag）；
+      # push 到 tag 时那个 tag 恰好在 checkout 里，所以 tag 那趟一直是绿的 ——
+      # 结果「main 的 CI 每次红、tag 的 CI 每次绿」持续了 6 个版本没人发现，
+      # 因为看 CI 时习惯只看列表最上面那条（那正好是 tag 那趟）。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
