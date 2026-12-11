@@ -2,6 +2,35 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.53.0] - 2026-12-12
+
+这一版**只改文档**，不改一行代码：v1.52.0 已经给三个新指标（`eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio`）加了条件值格，但 `docs/APPS.md` 的第 235 行仍写着「只出现在排序键里，会话行上不显示数值」，三个指标的详细小节也各自写着「会话行上不显示这个数」。文档滞后于实现，属「文档存在 != 文档准确」的同类问题。
+
+### Added
+
+- **无新增功能、无新增代码**。本版新增的只有说明文字：`docs/APPS.md` 里对三个指标「值在会话行上什么时候可见」的描述，以及本节。
+
+### Changed
+
+- `docs/APPS.md` 第 235 行三处「只出现在排序键里，会话行上不显示数值」改为「按这个指标排序时，会话行上会显示它的值，其它时候不显示」，并写明机制：条件值格 `.gt-session-sortval`，出现时让趋势格让位（是**换格**，不是叠加），`420px` 以下整格隐藏。
+- `docs/APPS.md` 三个指标各自的详细小节把「会话行上不显示这个数」改为「这个值在会话行上的可见性」，口径同上：按它排序时显示、`420px` 以下整格隐藏、值为 `null` 时不渲染。
+- **除上述四处外，`docs/APPS.md` 一行未改**：第 235 行很长且含大量已验证口径，只做最小替换，不重写、不重排。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`（扫描 40 个文件，0 条命中），exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据全 PASS，`RESULT=passed`（失败 0 / 警告 0），exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0。
+- `docs/APPS.md` 里「不显示数值」残留 0 处、含 `420px`；`CHANGELOG.md` 的 `[1.53.0]` 段含 `### Added` / `### Changed` / `### Verified`（两条 `node -e`，各 exit 0）。
+- **只读核对实现，不改代码**：`.gt-session-sortval` 的渲染条件与 `@container (max-width: 420px)` 降级写在 `client.js`，本版只按它改文档。
+- **本版不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`。
+
+### 已知限制
+
+- **这是修正 v1.52.0 的文档滞后，不是新功能**：代码在 v1.52.0 已生效，本版只把文档改对。
+- **`null` 与「没按它排序」在界面上无法区分** —— 两者都不渲染值格。
+- **`420px` 以下值格隐藏**，窄侧栏只能靠排序本身来读这三个量。
+
 ## [1.52.0] - 2026-12-12
 
 这一版修**一个界面缺陷**：v1.49–v1.51 新增的三个排序指标（`eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio`）此前**能排序、看不见值**——它们在 `client.js` 里 0 处渲染（加字段与读字段之间少了一次接线，同类错误的第三次，见第 49 节 / 第 13 节）。会话行已有 7 个格子、400px 档已超出 143px，直接加三格必然撑破，所以采用**方案 C「按什么排就看什么」**：加一个条件值格，只在按这三个指标排序时出现，并让趋势格让位——是**换格**，不是叠加。
