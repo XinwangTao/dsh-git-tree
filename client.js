@@ -104,8 +104,10 @@
       appsNoticeExample: '当前用的是插件自带的示例配置（没有 apps.json）；复制 apps.example.json 为 apps.json 后改成你自己的',
       appsNoticeError: '工具条配置解析失败：{error}',
       appsNoticeDismiss: '知道了',
-      // 插件已更新但运行中的还是旧版本（/health 的 stale + repoVersion + version）
-      staleVersion: '插件已更新到 {repo}，重启 DSH 后生效（当前 {loaded}）',
+      // 插件已更新：Host 代码变了（stale）才需要重启 DSH；只有浏览器代码变了（clientStale）
+      // 刷新页面就够。两个动作成本差很远，文案必须分开 —— 叫人重启却什么都没变，等于 UI 骗人。
+      staleRestart: '插件已更新到 {repo}，需要重启 DSH 才能用上（当前 {loaded}）',
+      staleRefresh: '插件已更新到 {repo}，刷新页面即可用上（当前 {loaded}）',
       truncOlder: '⋯ 已折叠更早的 {count} 个事件',
       // 压缩可见性 / 大会话降档（historyHint 用）：只陈述事实，让人明白「历史没了」而不是「面板坏了」
       historyCompact: '这个会话已被压缩 {n} 次；压缩前的历史不在会话存储里（DSH 会修剪旧记录），这里只能从当前窗口开始画。',
@@ -377,8 +379,10 @@
       appsNoticeExample: 'Using the bundled example config (no apps.json); copy apps.example.json to apps.json and edit your own',
       appsNoticeError: 'Failed to parse toolbar config: {error}',
       appsNoticeDismiss: 'Dismiss',
-      // plugin updated on disk but the running instance is still the old version
-      staleVersion: 'Plugin updated to {repo}; restart DSH to apply (running {loaded})',
+      // plugin updated: host code changed (stale) → restart DSH; browser code only (clientStale)
+      // → a page refresh is enough. Two different costs, so two different sentences.
+      staleRestart: 'Plugin updated to {repo}; restart DSH to apply (running {loaded})',
+      staleRefresh: 'Plugin updated to {repo}; refresh the page to apply (running {loaded})',
       truncOlder: '⋯ {count} earlier events folded',
       // compaction visibility / heavy-session downgrade (used by historyHint)
       historyCompact: 'This session was compacted {n} times; history before compaction is not in the session store (DSH prunes old records), so the tree can only start from the current window.',
@@ -1962,42 +1966,99 @@
     return null;
   }
 
-  /* ===== 「插件已更新，但运行中还是旧版本」=====
-   * Host 的 GET /git-tree/health 同时报 version（模块加载时读的那一版）与 repoVersion（磁盘上
-   * package.json 现读的一版），stale 就是两者「都非 null 且不相等」。这是布尔诊断，不是指标。
-   * 面板只消费它：stale === true 且两个版本号都是非空字符串时才提示，其余一律空串
-   * （不知道版本就别喊 —— 老 Host 根本没有这两个字段，行为必须与以前完全一致）。 */
+  /* ===== 「插件已更新，但当前跑的还是旧代码」=====
+   * Host 的 GET /git-tree/health 报 version（模块加载时读的那一版）与 repoVersion（磁盘上
+   * package.json 现读的一版）。从 v1.32.0 起 stale 的语义精确到 **Host 代码**（比的是代码 hash，
+   * 不是版本号），clientStale（新增）表示 **浏览器 bundle** 变了。版本号相不相等不再说明任何事。
+   *
+   * 为什么必须分开说：client.js 由浏览器加载，刷新页面就重新取；index.js 由进程加载，只有重启
+   * DSH 才会重新 import。v1.30.0 / v1.31.0 两版只改了 client.js，旧文案却喊「重启」——用户重启完
+   * 什么都没变，而新功能其实刷新一下早就有（沿用 v1.19.0 的规矩：UI 不承诺做不到的动作）。
+   *
+   * 判定（纯函数，自测直接打）：
+   *   stale === true                        → restart（Host 代码变了，只有重启有用）
+   *   stale === false + clientStale === true → refresh（浏览器代码变了，刷新即可）
+   *   两者都 false                          → 空串（什么都不用做，绝不打扰）
+   *   老 Host（没有 clientStale 键）         → 只看 stale，文案/行为与升级前一致（向后兼容）
+   * 坏形状（stale: 'true' 字符串、clientStale: 1）一律不当真；版本号不成形就闭嘴
+   * （不知道版本就别喊，拼出「更新到 null」的提示比不提示更伤）。 */
   const STALE_DISMISS_PREFIX = 'dsh-git-tree:staleDismissed:';
+  const STALE_KINDS = ['restart', 'refresh'];
 
-  function staleVersionText(health, lang) {
-    const langKey = isLang(lang) ? lang : 'zh';
+  function staleStr(v) {
+    return typeof v === 'string' ? v.trim() : '';
+  }
+
+  /** 只说「该做什么」：'restart' | 'refresh' | ''（空串 = 不用提示）。与语言无关。 */
+  function staleNoticeKind(health) {
     if (!health || typeof health !== 'object' || Array.isArray(health)) return '';
-    if (health.stale !== true) return '';
-    const repo = typeof health.repoVersion === 'string' ? health.repoVersion.trim() : '';
-    const loaded = typeof health.version === 'string' ? health.version.trim() : '';
-    if (!repo || !loaded) return '';
-    return t(langKey, 'staleVersion', { repo: repo, loaded: loaded });
+    if (typeof health.clientStale !== 'boolean') {
+      // 老 Host 没这个键：退回升级前的语义，只看 stale。
+      // 注意「缺键」不等于 clientStale: false —— 把它当 false 会让老 Host 的提示静默掉。
+      return health.stale === true ? 'restart' : '';
+    }
+    // 新 Host：stale 已是「Host 代码 hash 不同」的精确结论，优先于 clientStale。
+    if (health.stale === true) return 'restart';
+    return health.clientStale === true ? 'refresh' : '';
   }
 
-  /** 关闭记忆键：键里带版本号。下次真的升级到新版会重新提示，绝不用一个永久键。 */
+  /** 返回 { kind, text }；text 为空串表示「什么都不显示」。 */
+  function staleNotice(health, lang) {
+    const langKey = isLang(lang) ? lang : 'zh';
+    const kind = staleNoticeKind(health);
+    if (!kind) return { kind: '', text: '' };
+    const repo = staleStr(health.repoVersion);
+    const loaded = staleStr(health.version);
+    if (!repo || !loaded) return { kind: '', text: '' };
+    return {
+      kind: kind,
+      text: t(langKey, kind === 'restart' ? 'staleRestart' : 'staleRefresh',
+        { repo: repo, loaded: loaded }),
+    };
+  }
+
+  /** 兼容旧出口（老调用方 / 老自测只想要文案）。语义与 staleNotice().text 完全一致。 */
+  function staleVersionText(health, lang) {
+    return staleNotice(health, lang).text;
+  }
+
+  /** 单一提示的键：前缀 + 版本号（升级前就有的格式，读的时候仍然认）。 */
   function staleDismissKey(repoVersion) {
-    const v = typeof repoVersion === 'string' ? repoVersion.trim() : '';
-    return v ? STALE_DISMISS_PREFIX + v : '';
+    return staleDismissKindKey('', repoVersion);
   }
 
-  function readStaleDismissed(repoVersion) {
-    const key = staleDismissKey(repoVersion);
-    if (!key) return false;
+  /* 关闭记忆键：前缀 + [动作类型 + ':'] + 版本号。
+   * 为什么把动作类型也放进键：同一版本号下两种提示说的是**两个成本不同的行动**（刷新 / 重启）。
+   * 只按版本号记，用户在「刷新页面即可」上点一次「知道了」，之后 Host 代码变了（同一版本号的
+   * 本地开发场景）→「需要重启」会被那把旧键一起吞掉，正好是本次要修的「该说的不说」。
+   * 版本号仍在键里：真升级到新版必须重新提示，绝不做永久静音键。
+   * 读的时候仍然认「前缀 + 版本号」旧键：升级前点掉过的用户不该被同一条提示重新烦一遍。 */
+  function staleDismissKindKey(kind, repoVersion) {
+    const v = staleStr(repoVersion);
+    if (!v) return '';
+    const k = STALE_KINDS.indexOf(kind) >= 0 ? kind + ':' : '';
+    return STALE_DISMISS_PREFIX + k + v;
+  }
+
+  function readStaleDismissed(repoVersion, kind) {
+    const keys = [];
+    const keyed = staleDismissKindKey(kind, repoVersion);
+    if (keyed) keys.push(keyed);
+    const legacy = staleDismissKey(repoVersion);
+    if (legacy && legacy !== keyed) keys.push(legacy);
+    if (!keys.length) return false;
     try {
       const storage = prefsStorage();
-      return !!(storage && typeof storage.getItem === 'function' && storage.getItem(key) === '1');
+      if (!storage || typeof storage.getItem !== 'function') return false;
+      return keys.some(function (k) { return storage.getItem(k) === '1'; });
     } catch (err) {
       return false;
     }
   }
 
-  function writeStaleDismissed(repoVersion) {
-    const key = staleDismissKey(repoVersion);
+  function writeStaleDismissed(repoVersion, kind) {
+    // 有动作类型就只写新键：旧键会跨动作静音（见 staleDismissKindKey 的注释）。
+    const key = staleDismissKindKey(kind, repoVersion);
     if (!key) return;
     try {
       const storage = prefsStorage();
@@ -4239,12 +4300,18 @@
             return props.health && typeof props.health === 'object' && !Array.isArray(props.health)
               ? props.health : null;
           });
-          /* 提示条被点掉后记住：键带 repoVersion（下次真升级会重新提示），只读，不写。
-           * 提前算好文案：lastDiag 的依赖数组在下面更早的位置求值，晚声明会踩 const 的 TDZ。 */
+          /* 提示条被点掉后记住：键带 repoVersion + 动作类型（下次真升级 / 换个动作会重新提示），
+           * 只读，不写。提前算好文案：lastDiag 的依赖数组在下面更早的位置求值，
+           * 晚声明会踩 const 的 TDZ。 */
+          const staleInfo = staleNotice(health, lang);
+          const staleText = staleInfo.text;
+          const staleKind = staleInfo.kind;
           const [staleDismissed, setStaleDismissed] = React.useState(function () {
-            return readStaleDismissed(health && typeof health.repoVersion === 'string' ? health.repoVersion : '');
+            return readStaleDismissed(
+              health && typeof health.repoVersion === 'string' ? health.repoVersion : '',
+              staleKind,
+            );
           });
-          const staleText = staleVersionText(health, lang);
           const staleRepo = staleText && health && typeof health.repoVersion === 'string'
             ? health.repoVersion.trim() : null;
           const showStale = !!staleText && !staleDismissed;
@@ -4258,15 +4325,22 @@
                 .then(function (r) { return r && r.ok ? r.json() : null; })
                 .then(function (data) {
                   if (cancelled || !data || typeof data !== 'object' || Array.isArray(data)) return;
-                  // 老 Host 没有 repoVersion / stale：存 null，面板静默（与升级前行为一致）
-                  setHealth({
+                  // 老 Host 没有 repoVersion / stale：存 null，面板静默（与升级前行为一致）。
+                  // clientStale 缺键时存 null（typeof null !== 'boolean'）——判定时按老语义只看
+                  // stale，绝不把「没这个键」当成 false，否则真该重启的提示会被静默掉。
+                  const nextHealth = {
                     version: typeof data.version === 'string' ? data.version : null,
                     repoVersion: typeof data.repoVersion === 'string' ? data.repoVersion : null,
                     stale: data.stale === true,
-                  });
-                  // 挂载时还不知道版本，拿不到记忆键；拿到 repoVersion 后补读一次，
+                    clientStale: typeof data.clientStale === 'boolean' ? data.clientStale : null,
+                  };
+                  setHealth(nextHealth);
+                  // 挂载时还不知道版本，拿不到记忆键；拿到 repoVersion 后补读一次（连动作类型一起），
                   // 否则「上次已经点掉过这个版本」会在每次刷新后重新冒出来。
-                  setStaleDismissed(readStaleDismissed(typeof data.repoVersion === 'string' ? data.repoVersion : ''));
+                  setStaleDismissed(readStaleDismissed(
+                    typeof nextHealth.repoVersion === 'string' ? nextHealth.repoVersion : '',
+                    staleNoticeKind(nextHealth),
+                  ));
                 })
                 .catch(function () { /* 没装 Host 路由就静默 */ });
             } catch (err) { /* 环境没有可用 fetch 就算了 */ }
@@ -4786,6 +4860,9 @@
                 /* 磁盘版本 vs 运行中版本不一致时报出的 repo 版本：真实环境里「提示条为什么没出现」
                  * 只能靠它确认（没数据 / 老 Host / 两边一致 → null，与「不提示」同义）。 */
                 staleVersion: staleRepo,
+                /* 提示条让人做哪个动作（restart / refresh）：真实环境里「为什么叫人重启而不是刷新」
+                 * 只能靠它确认（没提示 → null，与「没有这一半」同义）。 */
+                staleKind: staleText ? staleKind : null,
                 /* 只读预览：真实环境里「横幅/树到底是不是别人的」只能靠这两项确认
                  * （没在预览时是 null，与「预览没生效」可区分）。 */
                 preview: previewActive ? previewIdOf(preview) : null,
@@ -4797,7 +4874,7 @@
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
-          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs, staleRepo, previewKey]);
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs, staleRepo, staleKind, previewKey]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -6688,7 +6765,11 @@
                   title: tt('appsNoticeDismiss'),
                   onClick: function () {
                     setStaleDismissed(true);
-                    writeStaleDismissed(health && typeof health.repoVersion === 'string' ? health.repoVersion : '');
+                    // 键带动作类型：点掉「刷新即可」不该连「需要重启」一起静音
+                    writeStaleDismissed(
+                      health && typeof health.repoVersion === 'string' ? health.repoVersion : '',
+                      staleKind,
+                    );
                   },
                 }, tt('appsNoticeDismiss')))
               : null,
@@ -7290,8 +7371,11 @@
       createBeamLayer: createBeamLayer,
       FALLBACK_APPS: FALLBACK_APPS,
       appsNotice: appsNotice,
-      // 版本诊断（/health 的 stale + 两个版本号）：纯函数给自测直接打
+      // 版本诊断（/health 的 stale / clientStale + 两个版本号）：纯函数给自测直接打
       staleVersionText: staleVersionText,
+      staleNotice: staleNotice,
+      staleNoticeKind: staleNoticeKind,
+      staleDismissKindKey: staleDismissKindKey,
       staleDismissKey: staleDismissKey,
       readStaleDismissed: readStaleDismissed,
       writeStaleDismissed: writeStaleDismissed,

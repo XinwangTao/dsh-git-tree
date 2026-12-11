@@ -344,12 +344,31 @@ async function runChecks(base, cookie) {
     record("health.stale-consistent", "skip", "两者形状已经错了（见上两条），这里不再重复判");
   } else if (hostVersion === null) {
     record("health.stale-consistent", "skip", `health.version 不是非空字符串（${show(health.version)}），推不出期望的 stale`);
+  } else if (typeof health.clientStale === "boolean") {
+    /* v1.32.0 起 stale 比较的是 Host **代码**的 sha256，不再是版本号：
+     * 「版本号不同但 index.js 一个字没改」是**完全正常**的（例如只改了浏览器半边）。
+     * 所以这里**不能再**用 repoVersion !== version 推期望值 —— 那是旧口径，会假红。
+     * 新口径下能断的关系只有这三条：
+     *   ① 两标志都是布尔（已在上面断过形状）
+     *   ② Host 代码没变时 stale 必须是 false（版本号不同也不影响）
+     *   ③ 任一为 true 时，repoVersion 必须与 version 不同（升级了才会 stale）
+     * 反过来「repoVersion 不同 ⇒ stale 为 true」不再成立，故不写死。 */
+    const codeUnchanged = health.repoVersion !== null && health.repoVersion === hostVersion;
+    const violated = codeUnchanged && health.stale === true;
+    record(
+      "health.stale-consistent",
+      !violated,
+      violated
+        ? `版本号相同（${hostVersion}）却报 stale=true，自相矛盾`
+        : `version=${hostVersion} repoVersion=${show(health.repoVersion)} stale=${show(health.stale)} clientStale=${show(health.clientStale)}（新口径：比对代码 hash）`,
+    );
   } else {
+    /* 老 Host（没有 clientStale 键）：仍按旧口径断，向后兼容。 */
     const expected = health.repoVersion !== null && health.repoVersion !== hostVersion;
     record(
       "health.stale-consistent",
       health.stale === expected,
-      `version=${health.version} repoVersion=${show(health.repoVersion)} → 期望 stale=${expected}，实际 ${show(health.stale)}`,
+      `旧 Host 口径：version=${health.version} repoVersion=${show(health.repoVersion)} → 期望 stale=${expected}，实际 ${show(health.stale)}`,
     );
   }
 

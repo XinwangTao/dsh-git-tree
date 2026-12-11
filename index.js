@@ -1,7 +1,8 @@
 /**
  * GitTree「上方工具条」的 Host 半边：
  *  - GET  /git-tree/apps      → 当前允许的工具条条目（**不含可执行命令**，只含展示信息）
- *  - GET  /git-tree/health    → 当前配置来源/条数/错误/加载时版本 + 磁盘版本 + stale（排查空工具条与「更新后没重启」）
+ *  - GET  /git-tree/health    → 当前配置来源/条数/错误/加载时版本 + 磁盘版本 + stale（Host 代码变了→要重启）
+ *                               + clientStale（浏览器代码变了→刷新页面即可）
  *  - POST /git-tree/launch    → 按 id 启动一个已配置的软件/项目/链接
  *  - GET  /git-tree/icon/<id> → 该条目的自定义图标（apps.json 里 icon 指向的文件）
  *  - GET  /git-tree/sessions  → 本机会话清单（带轻量统计，只读）
@@ -13,6 +14,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -26,7 +28,10 @@ export const name = 'git-tree-apps'
 /** 需要路由与外层信任栅栏。 */
 export const inject = ['webServer', 'connection']
 
-const HERE = dirname(fileURLToPath(import.meta.url))
+/** 本模块在磁盘上的路径。ESM 的 import.meta.url 是 file URL，fileURLToPath 才是可读路径。
+ *  /health 用它算「进程里正在跑的这份代码」与「磁盘上那份代码」是不是同一个字节序列 —— 见 LOADED_HOST_HASH。 */
+const SELF_PATH = fileURLToPath(import.meta.url)
+const HERE = dirname(SELF_PATH)
 const CONFIG_PATH = join(HERE, 'apps.json')
 /** 新装的人还没有 apps.json；回退到脱敏示例，至少工具条上有能点的东西和配置说明。 */
 const EXAMPLE_PATH = join(HERE, 'apps.example.json')
@@ -63,6 +68,53 @@ function readRepoVersion() {
 /** 插件**加载时**的版本（/health 的 version 字段就是它）。语义一个字都不改：它回答「这个进程跑的是哪一版」，
  *  只在模块 import 时算一次，之后磁盘怎么更新它都不会变 —— 这正是需要 repoVersion/stale 兜住的那一半。 */
 const VERSION = readRepoVersion()
+
+/* ── 代码指纹：判断「需不需要重启」只能看代码，不能看版本号 ────────────────────
+ * 为什么不能比版本号：v1.30.0 → v1.31.0 两次升号只改了 client.js（浏览器半边）与文档，
+ * index.js 一个字节都没变。旧实现只比 package.json 的 version，于是 /health 喊出
+ * stale: true（「更新了，重启 DSH」），用户真去重启，重启完什么也不会变 ——
+ * 而新功能刷新页面其实就已经有了。UI 让人做一件没有用的事，这是这版要修的假警报。
+ *
+ * 做法：import 时把本文件内容算成 sha256 存成常量（进程真正在跑的那份）；
+ * /health 每次现读磁盘同一路径再算一次，两边不等 = 磁盘上的 Host 代码确实变了。
+ * 代价（本机实测）：index.js 约 87KB，readFileSync + sha256 约 0.2ms；
+ * client.js 约 388KB，约 0.4ms。合计每次 /health 约 0.5ms 量级 ——
+ * /health 是人工排查用的低频诊断路由，不是热路径，为它加一层缓存与失效逻辑不值当。
+ * （对比：/sessions 扫一次盘最坏 8 秒，那才是需要缓存的那个。） */
+const CLIENT_PATH = join(HERE, 'client.js')
+
+/** 文件内容的 sha256（十六进制）。读不到 / 不是普通文件 / 算不出来 → null。
+ *  null 的语义是「不知道」，调用方必须保守回退，**绝不能**把 null 当成「没变」。 */
+function fileHash(path) {
+  try {
+    return createHash('sha256').update(readFileSync(path)).digest('hex')
+  } catch {
+    return null
+  }
+}
+
+/** 进程加载时两半代码的指纹：Host 半边（本文件，改了要重启）与浏览器半边（client.js，刷新即可）。
+ *  只在 import 时算一次；磁盘之后怎么改，这两个常量都不会变 —— 这正是被比较的基准。 */
+const LOADED_HOST_HASH = fileHash(SELF_PATH)
+const LOADED_CLIENT_HASH = fileHash(CLIENT_PATH)
+
+/**
+ * 「磁盘上的代码」与「正在跑的代码」是否不同。
+ * @param {string|null} loadedHash import 时算的指纹
+ * @param {string|null} diskHash   请求时现读现算的指纹
+ * @param {boolean} versionStale   旧口径：两个版本号都拿得到且不相等
+ * @returns {boolean}
+ *
+ * 两侧都有指纹 → 只比指纹（版本号不同不算数：改 README、改 client.js 也会升版本）。
+ * 任一侧为 null（文件没了 / 读不到 / 算不出）→ **回退到旧版本号比较**，而不是报 false。
+ * 为什么必须回退：false 等于断言「不用重启」，在没有证据时那是另一种撒谎 ——
+ * 旧代码那句注释写的「不知道就别喊」在判断方向上是反的：宁可误报一次重启动，
+ * 也不要让用户以为「已经是最新代码」而白白错过真正的修复。版本号比较至少还有证据。
+ */
+export function staleFromHashes(loadedHash, diskHash, versionStale) {
+  if (typeof loadedHash !== 'string' || typeof diskHash !== 'string') return versionStale === true
+  return loadedHash !== diskHash
+}
 
 const KINDS = new Set(['url', 'exe', 'dir', 'shell', 'file'])
 
@@ -1589,15 +1641,24 @@ export function apply(ctx) {
       if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const { apps, source, error } = appsSnapshot()
-      /* version   = 本模块加载时的快照（这个进程真正在跑的版本）
-       * repoVersion = 磁盘上 package.json 的现值（**每次请求现读**）
-       * stale     = 两者都拿得到且不相等 → 磁盘已经更新、进程还是旧的，**需要重启**才看得到新版功能。
-       *             任一为 null 就报 false：不知道就别喊，宁可不提示也不误报。 */
+      /* 三个版本类字段各回答一个不同的问题，别混：
+       * version     = 本模块**加载时**的 package.json 版本（这个进程真正在跑的那一版）。
+       * repoVersion = 磁盘上 package.json 的现值（**每次请求现读**）。
+       * stale       = **Host 代码**（本文件）变了 → 只有重启 DSH 才看得到。
+       *               比的是内容 sha256，不是版本号：升号只改了 client.js / 文档时它是 false。
+       *               指纹算不出来（文件没了 / 读不到）→ 退回旧的版本号比较，不报 false。见 staleFromHashes。
+       * clientStale = **浏览器代码**（client.js）变了 → 刷新页面就能看到，不用重启。
+       *               同样算不出来时退回版本号比较：刷新比重启便宜，这一侧宁可多说一句。
+       * 两个都是布尔，且互相独立：只改 client.js 时 stale=false / clientStale=true，
+       * 这正是旧实现分不出来的两种「更新」。 */
       const repoVersion = readRepoVersion()
-      const stale = repoVersion !== null && VERSION !== null && repoVersion !== VERSION
+      const versionStale = repoVersion !== null && VERSION !== null && repoVersion !== VERSION
+      const stale = staleFromHashes(LOADED_HOST_HASH, fileHash(SELF_PATH), versionStale)
+      const clientStale = staleFromHashes(LOADED_CLIENT_HASH, fileHash(CLIENT_PATH), versionStale)
       // sessions 只读缓存：health 绝不为它去扫盘（会话根可能有上千个目录）
       sendJson(res, 200, {
-        ok: true, source, count: apps.length, error, version: VERSION, repoVersion, stale, sessions: sessionsCacheSummary(),
+        ok: true, source, count: apps.length, error, version: VERSION, repoVersion, stale, clientStale,
+        sessions: sessionsCacheSummary(),
       })
     },
   }), 'git-tree: GET /git-tree/health')

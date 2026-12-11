@@ -2238,11 +2238,23 @@ ok('兜底后的 argsRaw 仍是字符串（不把对象直发，客户端 parsed
 delete process.env.GITTREE_SESSIONS_ROOT
 mod.resetSessionsCache()
 
-// ── /health：repoVersion（磁盘现值）+ stale（更新了但没重启）──────────────────
-/* 要解决的真问题：VERSION 是模块加载时的快照，磁盘 package.json 升到 1.12.x 之后运行中的进程
- * 仍只报旧版本，而 /health 一个字都不提「你需要重启」。repoVersion 每次请求现读；stale 只在
- * 两者都拿得到且不一致时为 true（不知道就别喊，宁可不提示也不误报）。 */
+// ── /health：repoVersion（磁盘现值）+ stale / clientStale（哪半边代码变了）──────
+/* 要解决的真问题（v1.30.0 的假警报）：旧实现 stale = 「两个版本号不相等」。可是 v1.30.0 → v1.31.0
+ * 只改了 client.js（浏览器半边）与文档，index.js 一个字节没变。于是 /health 喊
+ * 「stale: true（更新了，重启 DSH）」，用户真去重启 —— 重启完什么也不会变，而新功能刷新页面
+ * 其实早就在了。UI 让人做一件没有用的事，和对着 bug 撒谎是同一类错误。
+ *
+ * 现在的语义（本段钉的就是它）：
+ *   stale       = Host 代码（index.js 内容 sha256）变了 → 只有重启 DSH 才看得到；
+ *   clientStale = 浏览器代码（client.js 内容 sha256）变了 → 刷新页面就能看到。
+ * 两个都算不出来时退回版本号比较，绝不静默报 false —— false 是在断言「不用重启」。
+ *
+ * 为什么这里敢写死 stale === false：测试进程在 import 时就锁定了两份指纹，磁盘上的
+ * index.js 此后只由下面的临时改写用例主动改变（还原后字节完全一致）。真要有别的进程在这
+ * 一瞬间改过 index.js，stale=true 也是**正确**的，那是环境问题不是断言写错。 */
 const PKG = join(ROOT, 'package.json')
+const HOST_JS = join(ROOT, 'index.js')
+const CLIENT_JS = join(ROOT, 'client.js')
 const diskVersion = () => JSON.parse(readFileSync(PKG, 'utf8')).version
 const healthStale = await call('/git-tree/health')
 const hs = healthStale.body || {}
@@ -2252,48 +2264,128 @@ ok('/health 带 repoVersion 键（磁盘现值，不是加载时快照）',
   JSON.stringify({ repoVersion: hs.repoVersion }))
 ok('/health 带 stale 键且是布尔',
   typeof hs.stale === 'boolean', 'typeof stale=' + typeof hs.stale)
+ok('/health 带 clientStale 键且是布尔（新增的浏览器半边诊断）',
+  Object.prototype.hasOwnProperty.call(hs, 'clientStale') && typeof hs.clientStale === 'boolean',
+  'typeof clientStale=' + typeof hs.clientStale)
+ok('/health 两个 stale 标志都是精确的布尔（不是 undefined / 字符串 / 数字）',
+  typeof hs.stale === 'boolean' && typeof hs.clientStale === 'boolean'
+  && hs.stale !== 'true' && hs.clientStale !== 1,
+  JSON.stringify({ stale: typeof hs.stale, clientStale: typeof hs.clientStale }))
 ok('repoVersion 等于磁盘 package.json 的 version（现读一次比对）',
   hs.repoVersion === diskVersion(), 'repoVersion=' + hs.repoVersion + ' 磁盘=' + diskVersion())
-/* 这里断的是 stale 与「两版本是否相等」的**关系**，不是 stale 的某个具体值。
- *
- * 为什么不断言 stale === false：这一版有个天然的时序窗口 —— 测试进程在 import 时把
- * 当时的 package.json 读成 VERSION，之后 /health 又现读一次磁盘。如果这中间有别的进程把
- * 版本号改了（发布脚本、另一个 worker 升号），stale 就会合理地变成 true，断言假红。
- * 那不是 bug，恰恰是这个功能在正常工作。断关系才既严格又不会误伤。 */
-ok('stale 与「加载时版本 vs 磁盘版本是否相等」严格自洽',
-  hs.stale === (hs.repoVersion !== null && hs.version !== null && hs.repoVersion !== hs.version),
-  JSON.stringify({ version: hs.version, repoVersion: hs.repoVersion, stale: hs.stale }))
-ok('只多出 repoVersion/stale 两个键（原有 6 个键一个不动）',
-  Object.keys(hs).sort().join(',') === 'count,error,ok,repoVersion,sessions,source,stale,version',
+/* 清盘状态（磁盘代码 = 加载时的代码）下 stale 必须是 false；而且这个 false 不能是
+ * 「因为两个版本号恰好相等」碰出来的 —— 传 versionStale=true 的同一组指纹也必须给 false。
+ * 这一条就是本 bug 的核心断言：版本号不同 ≠ 代码不同。 */
+const selfHashNow = sha256(readFileSync(HOST_JS))
+ok('磁盘 index.js 与加载时同内容 → stale === false，且与「版本号是否相等」无关',
+  hs.stale === false && mod.staleFromHashes(selfHashNow, selfHashNow, true) === false,
+  JSON.stringify({ stale: hs.stale, version: hs.version, repoVersion: hs.repoVersion }))
+ok('只多出 repoVersion/stale/clientStale 三个键（原有 6 个键一个不动）',
+  Object.keys(hs).sort().join(',') === 'clientStale,count,error,ok,repoVersion,sessions,source,stale,version',
   Object.keys(hs).sort().join(','))
 
-/* 反向用例：临时把磁盘 version 改成假值，再请求一次 —— 运行中进程必须喊 stale。
- * package.json 一律用 try/finally 按**原始字节**还原，绝不能把仓库版本号留在假值上。 */
+/* 反例一（本 bug 的原始现场）：只把磁盘 version 改成假值，代码一个字节不动。
+ * 旧实现会喊 stale=true，用户照做重启后什么也看不到。现在必须仍然是 false。 */
 const pkgBytes = readFileSync(PKG)
 let fakeRepo = null
 let fakeStale = null
+let fakeClientStale = null
 let afterRestore = null
 try {
   writeFileSync(PKG, JSON.stringify({ ...JSON.parse(pkgBytes.toString('utf8')), version: '9.9.9' }, null, 2) + '\n', 'utf8')
   const fake = await call('/git-tree/health')
   fakeRepo = fake.body.repoVersion
   fakeStale = fake.body.stale
+  fakeClientStale = fake.body.clientStale
   // 再改一次：证明 repoVersion 不是缓存来的，连续两次请求能读到不同新值
   writeFileSync(PKG, JSON.stringify({ ...JSON.parse(pkgBytes.toString('utf8')), version: '9.9.8' }, null, 2) + '\n', 'utf8')
   const again = await call('/git-tree/health')
   ok('repoVersion 不缓存：中间改文件后下一次请求读到新值（9.9.9 → 9.9.8）',
-    fakeRepo === '9.9.9' && again.body.repoVersion === '9.9.8' && again.body.stale === true,
-    JSON.stringify({ first: fakeRepo, second: again.body.repoVersion, stale: again.body.stale }))
+    fakeRepo === '9.9.9' && again.body.repoVersion === '9.9.8',
+    JSON.stringify({ first: fakeRepo, second: again.body.repoVersion }))
+  ok('只改版本号、代码没动 → stale 仍是 false（旧实现在这里误报 true = 让人白重启）',
+    fakeStale === false && again.body.stale === false,
+    JSON.stringify({ repoVersion: fakeRepo, version: again.body.version, stale: fakeStale }))
+  ok('只改版本号也不会把 clientStale 点亮（client.js 同样没动）',
+    fakeClientStale === false && again.body.clientStale === false,
+    JSON.stringify({ clientStale: fakeClientStale }))
 } finally {
   writeFileSync(PKG, pkgBytes)
   afterRestore = await call('/git-tree/health')
 }
-ok('磁盘版本被改大 → repoVersion 跟着变、stale === true（这就是「更新了没重启」）',
-  fakeRepo === '9.9.9' && fakeStale === true, JSON.stringify({ repoVersion: fakeRepo, stale: fakeStale }))
-ok('改回原值后 stale 立刻回到 false（package.json 已按原字节恢复）',
-  afterRestore.body.stale === false && afterRestore.body.repoVersion === hs.repoVersion
-  && readFileSync(PKG).equals(pkgBytes),
-  JSON.stringify({ stale: afterRestore.body.stale, repoVersion: afterRestore.body.repoVersion }))
+ok('改回原值后两个标志都回到 false（package.json 已按原字节恢复）',
+  afterRestore.body.stale === false && afterRestore.body.clientStale === false
+  && afterRestore.body.repoVersion === hs.repoVersion && readFileSync(PKG).equals(pkgBytes),
+  JSON.stringify({ stale: afterRestore.body.stale, clientStale: afterRestore.body.clientStale }))
+
+/* 反例二（真正该喊的那一半）：磁盘上的 index.js 多一行注释 → 进程里跑的仍是旧字节。
+ * 临时追加在文件末尾并立即按**原始字节**还原：只影响 /health 的指纹比较，已加载的模块
+ * 不会被重读（ESM 缓存），所以不会打扰后面的断言。本进程持有 apps.json 锁，同一时刻
+ * 不会有第二个测试进程读这份文件。 */
+const hostBytes = readFileSync(HOST_JS)
+let dirtyStale = null
+let dirtyClientStale = null
+let hostRestored = null
+try {
+  writeFileSync(HOST_JS, Buffer.concat([hostBytes, Buffer.from('\n// test-fixture: 模拟磁盘上的 Host 代码被改\n')]))
+  const dirty = await call('/git-tree/health')
+  dirtyStale = dirty.body.stale
+  dirtyClientStale = dirty.body.clientStale
+} finally {
+  writeFileSync(HOST_JS, hostBytes)
+  hostRestored = await call('/git-tree/health')
+}
+ok('磁盘 index.js 内容变了 → stale === true（这才是「要重启 DSH」的真凭据）',
+  dirtyStale === true, JSON.stringify({ stale: dirtyStale }))
+ok('只改 Host 代码不会同时点亮 clientStale（两半互相独立）',
+  dirtyClientStale === false, JSON.stringify({ stale: dirtyStale, clientStale: dirtyClientStale }))
+ok('index.js 按原字节恢复后 stale 回到 false 且字节完全一致',
+  hostRestored.body.stale === false && readFileSync(HOST_JS).equals(hostBytes),
+  JSON.stringify({ stale: hostRestored.body.stale, sameAfterRestore: readFileSync(HOST_JS).equals(hostBytes) }))
+
+/* 反例三（另一半）：只改 client.js → clientStale=true / stale=false。
+ * 这就是「刷新页面就有新东西、不用重启」的那类更新。 */
+const clientBytes = readFileSync(CLIENT_JS)
+let clientOnlyStale = null
+let clientOnlyClientStale = null
+let clientRestored = null
+try {
+  writeFileSync(CLIENT_JS, Buffer.concat([clientBytes, Buffer.from('\n// test-fixture: 模拟磁盘上的浏览器代码被改\n')]))
+  const onlyClient = await call('/git-tree/health')
+  clientOnlyStale = onlyClient.body.stale
+  clientOnlyClientStale = onlyClient.body.clientStale
+} finally {
+  writeFileSync(CLIENT_JS, clientBytes)
+  clientRestored = await call('/git-tree/health')
+}
+ok('磁盘 client.js 内容变了 → clientStale === true（刷新页面即可，不用重启）',
+  clientOnlyClientStale === true, JSON.stringify({ clientStale: clientOnlyClientStale }))
+ok('只改浏览器代码时 stale 必须保持 false（不让人去做无用的重启）',
+  clientOnlyStale === false, JSON.stringify({ stale: clientOnlyStale, clientStale: clientOnlyClientStale }))
+ok('client.js 按原字节恢复后 clientStale 回到 false 且字节完全一致',
+  clientRestored.body.clientStale === false && readFileSync(CLIENT_JS).equals(clientBytes),
+  JSON.stringify({ clientStale: clientRestored.body.clientStale }))
+
+/* 回退：指纹算不出来（文件没了 / 读不到）时**必须退回版本号比较**，不能报 false。
+ * false 是在断言「不用重启」—— 没有证据时那是另一种撒谎。
+ * 这里直接打 handler 实际调用的那个函数：在运行中把 index.js 改名来制造「读不到」太危险
+ * （进程被 Ctrl-C 就会把仓库文件留在错位置），而 handler 里没有第二条分支。 */
+ok('指纹缺失 → stale 回退到旧版本号比较（版本不同 → true，不是 false）',
+  mod.staleFromHashes(null, 'diskHash', true) === true
+  && mod.staleFromHashes('loadedHash', null, true) === true
+  && mod.staleFromHashes(null, null, true) === true,
+  JSON.stringify({
+    diskNull: mod.staleFromHashes('loadedHash', null, true),
+    loadedNull: mod.staleFromHashes(null, 'diskHash', true),
+  }))
+ok('指纹缺失且版本号也一致 → 回退结果仍是 false（没有证据时不加戏）',
+  mod.staleFromHashes(null, null, false) === false
+  && mod.staleFromHashes(undefined, 'x', false) === false,
+  'versionStale=false')
+ok('两侧指纹都有时只比指纹，版本号不参与（代码相同 + 版本不同 → false）',
+  mod.staleFromHashes('same', 'same', true) === false
+  && mod.staleFromHashes('same', 'other', false) === true,
+  'hash wins over version')
 
 // 收尾：还原真配置（幂等）
 restoreConfig()

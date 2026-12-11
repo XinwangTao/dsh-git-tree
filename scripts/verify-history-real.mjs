@@ -620,9 +620,16 @@ ok('[v1.13] /health 带 repoVersion（string 或 null）',
 ok('[v1.13] /health 带 stale（布尔）',
    Object.prototype.hasOwnProperty.call(h, 'stale') && typeof h.stale === 'boolean',
    'stale=' + h.stale)
-ok('[v1.13] stale === (repoVersion !== null && version !== null && repoVersion !== version)',
-   h.stale === (h.repoVersion !== null && h.version !== null && h.repoVersion !== h.version),
-   'version=' + h.version + ' repoVersion=' + h.repoVersion)
+/* v1.32.0 起 stale 比较 Host **代码**的 sha256，不是版本号：
+ * 「版本号不同但 index.js 没改」是正常的（只改了浏览器半边），旧断言会假红。
+ * 新口径下只断两条不会假的关系：① 同版本号时不许报 stale=true；② 有 clientStale 时它是布尔。 */
+const hasClientStale = Object.prototype.hasOwnProperty.call(h, 'clientStale')
+ok('[v1.13] 版本号相同时 stale 不得为 true（代码 hash 口径）',
+   !(h.repoVersion !== null && h.version !== null && h.repoVersion === h.version && h.stale === true),
+   'version=' + h.version + ' repoVersion=' + h.repoVersion + ' stale=' + h.stale)
+ok('[v1.13] 新 Host 的 clientStale 是布尔（缺键时按旧 Host 处理）',
+   !hasClientStale || typeof h.clientStale === 'boolean',
+   'clientStale=' + (hasClientStale ? h.clientStale : '（老 Host 无此键）'))
 /* 「每次请求现读」：repoVersion 必须等于此刻磁盘上 package.json 的 version。
  * 这里不写死版本号 —— 断的是「它跟着磁盘走」这条关系。 */
 const diskVersion = (() => {

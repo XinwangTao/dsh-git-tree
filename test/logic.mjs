@@ -867,6 +867,38 @@ function fakeRuntimeSmoke() {
   const staleDismissedCapture = { nodes: captured.nodes, text: captured.text };
   store.delete('dsh-git-tree:staleDismissed:1.12.1');
 
+  /* (k7) 只改了浏览器那一半（stale=false + clientStale=true）：提示条要说「刷新页面即可」，
+   *      **不许出现「重启」** —— 重启 Host 对这种情况毫无用处，正是本次要修的骗人提示。
+   *      同时验 lastDiag.staleKind：真实环境里只能靠它确认「为什么叫刷新不叫重启」。 */
+  store.delete('dsh-git-tree:staleDismissed:1.31.0');
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-client-stale',
+    health: { version: '1.30.0', repoVersion: '1.31.0', stale: false, clientStale: true },
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const clientStaleCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const clientStaleDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  /* (k8) 两半都没变（版本号不同不代表要动）：stale=false + clientStale=false
+   *      → 整条不渲染，用户什么都不用做。 */
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-fresh-both',
+    health: { version: '1.30.0', repoVersion: '1.31.0', stale: false, clientStale: false },
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const freshBothCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const freshBothDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
   /* (q) 折叠 + 截断同时发生：700 个只读工具（折成 1 行）+ 1200 条 edit（合计 1201 行 > MAX_ROWS）
    *     → 被切掉的窗口起点那一行其实是 700 条事件，提示文案必须报 700，而不是折叠后的行数 1。
    *     这是唯一覆盖「UI 取 tree.hiddenEvents」的渲染用例：把 client.js 那行改回 num(truncated)，
@@ -916,6 +948,8 @@ function fakeRuntimeSmoke() {
     staleCapture: staleCapture, staleDiag: staleDiag,
     noStaleCapture: noStaleCapture, noStaleDiag: noStaleDiag,
     staleDismissedCapture: staleDismissedCapture,
+    clientStaleCapture: clientStaleCapture, clientStaleDiag: clientStaleDiag,
+    freshBothCapture: freshBothCapture, freshBothDiag: freshBothDiag,
     truncCapture: truncCapture, truncExpect: truncExpect,
   };
 }
@@ -999,7 +1033,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 256;
+const EXTRA_TOTAL = 265;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4681,6 +4715,180 @@ testExtra('256 previewNextBefore：优先 nextBefore，退回最小 seq，都不
   assert.strictEqual(X.previewNextBefore({ id: id, nodes: [{ note: 'x' }] }, null), null,
     '没有 seq 时必须返回 null（不许猜数字）');
   assert.strictEqual(X.previewNextBefore(null, null), null);
+});
+
+/* ===== 257–265：提示条要说对「重启」还是「刷新」（v1.31.0 的 stale / clientStale 契约）=====
+ * 实测本机：/health 报 version 1.30.0 / repoVersion 1.31.0 / stale true，但
+ * git diff v1.30.0 v1.31.0 -- index.js 是 0 行 —— Host 代码一样，重启什么都没变，新功能刷新就有。
+ * v1.31.0 起 stale 精确到 Host 代码 hash，clientStale（新增）表示浏览器 bundle 变了：
+ *   stale:true → 只有重启有用；stale:false + clientStale:true → 刷新即可；两个都 false → 不提示。
+ * 老 Host 没有 clientStale 键 → 退回只看 stale（与升级前一致），绝不静默。
+ */
+
+/* 257 stale:true（Host 代码变了）→ 文案说「重启」，不是「刷新」 */
+testExtra('257 stale:true 只说重启（Host 代码变了）', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const h = { version: '1.30.0', repoVersion: '1.31.0', stale: true, clientStale: false };
+    const notice = X.staleNotice(h, lang);
+    assert.strictEqual(notice.kind, 'restart', lang + ' 动作类型应为 restart');
+    const text = notice.text;
+    assert.ok(text.length > 0, lang + ' 该说话却空串');
+    assert.ok(lang === 'zh' ? text.indexOf('重启') >= 0 : text.indexOf('restart') >= 0,
+      lang + ' 文案应说重启: ' + text);
+    assert.ok(lang === 'zh' ? text.indexOf('刷新') < 0 : text.indexOf('refresh') < 0,
+      lang + ' 重启文案不该混进「刷新」（两个动作成本不同）: ' + text);
+    assert.ok(text.indexOf('1.31.0') >= 0 && text.indexOf('1.30.0') >= 0, lang + ' 缺版本号: ' + text);
+  });
+  // 两半都变了：重启覆盖两端，仍然是 restart
+  assert.strictEqual(
+    X.staleNotice({ version: 'a', repoVersion: 'b', stale: true, clientStale: true }, 'zh').kind,
+    'restart', 'Host 也变了 → 只有重启够用');
+});
+
+/* 258 只改了浏览器那一半 → 文案说「刷新」，且**不许出现「重启」** */
+testExtra('258 只 clientStale 说刷新，不提重启', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const h = { version: '1.30.0', repoVersion: '1.31.0', stale: false, clientStale: true };
+    const notice = X.staleNotice(h, lang);
+    assert.strictEqual(notice.kind, 'refresh', lang + ' 动作类型应为 refresh');
+    const text = notice.text;
+    assert.ok(text.length > 0, lang + ' 该说刷新却空串');
+    assert.ok(lang === 'zh' ? text.indexOf('刷新') >= 0 : text.indexOf('refresh') >= 0,
+      lang + ' 文案应说刷新: ' + text);
+    assert.ok(lang === 'zh' ? text.indexOf('重启') < 0 : text.indexOf('restart') < 0,
+      lang + ' 刷新文案里出现「重启」= 让人做没用的动作: ' + text);
+    assert.ok(text.indexOf('1.31.0') >= 0 && text.indexOf('1.30.0') >= 0, lang + ' 缺版本号: ' + text);
+  });
+});
+
+/* 259 两个都 false → 空串（版本号不同也不代表要动） */
+testExtra('259 两半都没变就不提示', () => {
+  const h = { version: '1.30.0', repoVersion: '1.31.0', stale: false, clientStale: false };
+  ['zh', 'en'].forEach((lang) => {
+    assert.strictEqual(X.staleVersionText(h, lang), '', lang + ' 不该有任何提示');
+    assert.strictEqual(X.staleNotice(h, lang).kind, '', lang + ' 动作类型应为空');
+  });
+  // 真实响应体还有 ok / source / count 等字段：多余字段不该改变判定
+  assert.strictEqual(
+    X.staleVersionText(Object.assign({ ok: true, source: 'file', count: 5 }, h), 'zh'), '',
+    '多余字段不该改变判定');
+});
+
+/* 260 老 Host（没有 clientStale 键）+ stale:true → 仍显示重启提示（向后兼容） */
+testExtra('260 老 Host 缺 clientStale 仍按 stale 提示重启', () => {
+  const legacy = { version: '1.9.0', repoVersion: '1.12.1', stale: true };
+  assert.strictEqual(X.staleNoticeKind(legacy), 'restart', '缺键必须退回老语义（缺键 ≠ false）');
+  ['zh', 'en'].forEach((lang) => {
+    const text = X.staleVersionText(legacy, lang);
+    assert.ok(text.indexOf('1.12.1') >= 0 && text.indexOf('1.9.0') >= 0,
+      lang + ' 老 Host 文案缺版本号: ' + text);
+    assert.ok(lang === 'zh' ? text.indexOf('重启') >= 0 : text.indexOf('restart') >= 0,
+      lang + ' 老 Host 的提示必须还是重启（行为与升级前一致）: ' + text);
+  });
+  // 老 Host + stale:false → 静默（本来就分不清两半，别瞎喊）
+  assert.strictEqual(X.staleVersionText({ version: '1.9.0', repoVersion: '1.12.1', stale: false }, 'zh'), '');
+});
+
+/* 261 坏形状不当真：字符串 'true' / 数字 1 都不等于布尔 true */
+testExtra('261 坏形状的 stale / clientStale 不当真', () => {
+  // stale 不是布尔 true：连「重启」都不许出现
+  ['true', '1', 1, 0, null, undefined].forEach((bad) => {
+    assert.strictEqual(
+      X.staleVersionText({ version: '1.30.0', repoVersion: '1.31.0', stale: bad }, 'zh'), '',
+      'stale=' + String(bad) + ' 不是布尔 true，却出了提示');
+  });
+  // clientStale 不是布尔：当成老 Host（只看 stale），不许当成 refresh
+  [1, 'true', 'yes', null, undefined].forEach((bad) => {
+    assert.strictEqual(
+      X.staleNoticeKind({ version: '1.30.0', repoVersion: '1.31.0', stale: false, clientStale: bad }), '',
+      'clientStale=' + String(bad) + ' 不该被当成 true');
+    assert.strictEqual(
+      X.staleNoticeKind({ version: '1.30.0', repoVersion: '1.31.0', stale: true, clientStale: bad }), 'restart',
+      'clientStale 坏形状不该影响 stale 这件真事');
+  });
+});
+
+/* 262 中英两套新键齐备，且两种动作的文案必须不同 */
+testExtra('262 重启/刷新两套文案中英齐备且互不混用', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    ['staleRestart', 'staleRefresh'].forEach((key) => {
+      assert.ok(typeof table[key] === 'string' && table[key].trim().length > 0,
+        lang + ' 缺少文案键 ' + key);
+      assert.ok(table[key].indexOf('{repo}') >= 0 && table[key].indexOf('{loaded}') >= 0,
+        lang + ' 的 ' + key + ' 缺插值占位');
+    });
+    assert.notStrictEqual(table.staleRestart, table.staleRefresh, lang + ' 两种动作不许共用一句话');
+    // 旧键 staleVersion 原本只说「重启」：语义已变，改用新键，绝不把新含义塞回旧键
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(table, 'staleVersion'), false,
+      lang + ' 仍留着旧键 staleVersion（语义已变，会害下一个人）');
+    if (lang === 'zh') {
+      assert.ok(table.staleRefresh.indexOf('重启') < 0, 'zh 刷新文案不许提重启: ' + table.staleRefresh);
+      assert.ok(table.staleRestart.indexOf('刷新') < 0, 'zh 重启文案不许提刷新: ' + table.staleRestart);
+    } else {
+      assert.ok(table.staleRefresh.indexOf('restart') < 0, 'en 刷新文案不许提 restart: ' + table.staleRefresh);
+      assert.ok(table.staleRestart.indexOf('refresh') < 0, 'en 重启文案不许提 refresh: ' + table.staleRestart);
+    }
+  });
+});
+
+/* 263 「知道了」的键带动作类型：点掉刷新不该连重启一起静音；旧键仍然认 */
+testExtra('263 dismiss 键分动作，旧版键仍兼容', () => {
+  const v = '1.31.0';
+  const kRestart = X.staleDismissKindKey('restart', v);
+  const kRefresh = X.staleDismissKindKey('refresh', v);
+  assert.ok(kRestart && kRefresh && kRestart !== kRefresh, '两种动作必须是不同的键');
+  assert.ok(kRestart.indexOf(X.STALE_DISMISS_PREFIX) === 0, '新键仍以前缀开头: ' + kRestart);
+  assert.ok(kRestart.endsWith(v) && kRefresh.endsWith(v), '新键必须以完整版本号结尾（升级边界）');
+  const prefix = X.STALE_DISMISS_PREFIX;
+  try {
+    storage.delete(kRestart);
+    storage.delete(kRefresh);
+    storage.delete(prefix + v);
+    X.writeStaleDismissed(v, 'refresh');
+    assert.strictEqual(X.readStaleDismissed(v, 'refresh'), true, '点掉过的刷新提示要记住');
+    assert.strictEqual(X.readStaleDismissed(v, 'restart'), false,
+      '点掉「刷新即可」不能把「需要重启」一起静音（正是本次要修的该说的不说）');
+    // 升级前点掉的旧键（前缀 + 版本号）仍然有效，不该重新烦人
+    X.writeStaleDismissed(v);
+    assert.strictEqual(storage.has(prefix + v), true, '不带动作类型时写的还是旧格式键');
+    assert.strictEqual(X.readStaleDismissed(v, 'restart'), true, '旧键必须仍然认（向后兼容）');
+  } finally {
+    storage.delete(kRestart);
+    storage.delete(kRefresh);
+    storage.delete(prefix + v);
+  }
+});
+
+/* 264 渲染 smoke：只改浏览器代码 → 上屏「刷新」，且绝不出现「重启」 */
+testExtra('264 渲染 smoke 刷新提示条不叫人重启', () => {
+  const cap = smokeResult && smokeResult.clientStaleCapture;
+  assert.ok(cap, 'smoke 未渲染 clientStale 会话');
+  const els = cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'stale-version');
+  assert.strictEqual(els.length, 1, '只改浏览器代码时必须出现一条提示');
+  assert.strictEqual(els[0].props['data-level'], 'info', 'data-level 应为 info');
+  assert.strictEqual(els[0].props.role, 'status', '提示条应有 role="status"');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('刷新') >= 0, '文案应说「刷新」: ' + text.slice(0, 240));
+  assert.ok(text.indexOf('重启') < 0, '文案里出现「重启」= 让人做没用的动作: ' + text.slice(0, 240));
+  assert.ok(text.indexOf('1.31.0') >= 0 && text.indexOf('1.30.0') >= 0, '文案应含两个版本号');
+  const d = smokeResult.clientStaleDiag;
+  assert.ok(d, 'clientStale 会话的 lastDiag 没被写入');
+  assert.strictEqual(d.staleKind, 'refresh', 'lastDiag.staleKind 实际 ' + (d && d.staleKind));
+  assert.strictEqual(d.staleVersion, '1.31.0', 'lastDiag.staleVersion 实际 ' + (d && d.staleVersion));
+});
+
+/* 265 渲染 smoke：两半都没变 → 不出提示条，lastDiag 两项都是 null */
+testExtra('265 渲染 smoke 两半都没变不打扰', () => {
+  const cap = smokeResult && smokeResult.freshBothCapture;
+  assert.ok(cap, 'smoke 未渲染「两半都没变」会话');
+  assert.strictEqual(cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'stale-version').length, 0,
+    '没有要做的动作就不许出提示条');
+  assert.ok(cap.text.join(' ').indexOf('1.31.0') < 0, '不提示时不该把版本号撒在面板上');
+  const d = smokeResult.freshBothDiag;
+  assert.ok(d, '「两半都没变」会话的 lastDiag 没被写入');
+  assert.strictEqual(d.staleKind, null, '不提示时 lastDiag.staleKind 应为 null');
+  assert.strictEqual(d.staleVersion, null, '不提示时 lastDiag.staleVersion 应为 null');
 });
 
 if (extraFailures.length) {
