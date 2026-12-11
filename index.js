@@ -347,6 +347,9 @@ const SESSIONS_DEFAULT_LIMIT = 200                  // /sessions 默认返回条
 /* /sessions 返回上限：与 SESSIONS_LIMIT 一致 —— 只有前 SESSIONS_LIMIT 个会话会被统计（解压预算有限），
  * 再往后返回的行统计字段全是 null，既渲染不动也没有信息量。limit 超过它按它处理，不报错。 */
 const SESSIONS_MAX_LIMIT = 200
+/* offset 上限：只是防 Math.floor(1e15) 这种荒谬值把 slice 参数撑爆，
+ * 不是「最多能翻到这里」。真实边界是 picked.length，超出就返回空数组（不报错）。 */
+const SESSIONS_MAX_OFFSET = 100000
 /** /sessions 认的排序键。burn 是默认：它就是「哪个会话烧得最凶」的直接答案。
  *  pressure 补的是 burn 的盲区：burn 的 0.5·records 权重偏向「最长」，
  *  而 pressure 是「单位工作量里谁最吃力」（每千条记录的压缩次数）。 */
@@ -1516,7 +1519,8 @@ function compareSessions(key, order, scores) {
   }
 }
 
-/** 解析 /sessions 的查询参数：未知 sort 回落 burn（不报错），order 只认 asc，limit 夹在 1..SESSIONS_MAX_LIMIT。 */
+/** 解析 /sessions 的查询参数：未知 sort 回落 burn（不报错），order 只认 asc，
+ *  limit 夹在 1..SESSIONS_MAX_LIMIT，offset 夹在 0..SESSIONS_MAX_OFFSET（非法值一律当 0，与 limit 的宽容策略一致）。 */
 function sessionsQuery(url) {
   const sortRaw = url.searchParams.get('sort') || ''
   const sort = SESSION_SORT_KEYS.includes(sortRaw) ? sortRaw : 'burn'
@@ -1525,9 +1529,15 @@ function sessionsQuery(url) {
   const limit = Number.isFinite(limitRaw) && limitRaw > 0
     ? Math.min(Math.floor(limitRaw), SESSIONS_MAX_LIMIT)
     : SESSIONS_DEFAULT_LIMIT
+  /* offset：翻页起点。缺省 / 空串 / 负数 / 非数字（NaN、abc）都当 0 —— 翻页参数不值得 400，
+   * 和 limit 一样宽容处理。超出 picked.length 由 slice 自然给出空数组，不在这里报错。 */
+  const offsetRaw = Number(url.searchParams.get('offset'))
+  const offset = Number.isFinite(offsetRaw) && offsetRaw > 0
+    ? Math.min(Math.floor(offsetRaw), SESSIONS_MAX_OFFSET)
+    : 0
   // q：标题与 id 的不区分大小写子串匹配；空串/全空白 = 不过滤
   const q = (url.searchParams.get('q') || '').trim().toLowerCase()
-  return { sort, order, limit, q }
+  return { sort, order, limit, offset, q }
 }
 
 /** 标题或 id 命中 q 就算匹配（q 已经小写化；两者都没有就只剩 id）。 */
@@ -1651,14 +1661,19 @@ export function apply(ctx) {
       if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const root = sessionsRoot()
-      // sort/order/limit/q 都在**整份清单**（缓存里的 all）上做，最后才切片：
+      // sort/order/limit/offset/q 都在**整份清单**（缓存里的 all）上做，最后才切片：
       // burn 的分母必须按全部扫描到的会话算，否则同一会话会随 limit 变化抖出不同的分。
-      const { sort, order, limit, q } = sessionsQuery(new URL(String(req.url), 'http://localhost'))
+      // offset 也是切片参数：它只决定「从第几条开始发」，绝不参与 total/truncated 的计算。
+      const { sort, order, limit, offset, q } = sessionsQuery(new URL(String(req.url), 'http://localhost'))
       try {
         const value = await sessionsSnapshot()
         const scores = burnMap(value.all)
         const picked = value.all.filter(session => matchesQuery(session, q))
         picked.sort(compareSessions(sort, order, scores))
+        /* 分页：offset 超出 picked.length 时 slice 给出空数组（200，不报错）。
+         * hasMore 由「发出去之后还剩多少」算，用实发条数而不是 limit ——
+         * 最后一页不足 limit 时 limit 会把 hasMore 算成 true，等于骗客户端还有下一页。 */
+        const page = picked.slice(offset, offset + limit)
         sendJson(res, 200, {
           ok: true,
           root: value.root,
@@ -1669,7 +1684,12 @@ export function apply(ctx) {
           scanned: countScanned(value.all), // 本次真统计出数字的会话数
           truncated: value.truncated,
           partial: value.partial,
-          sessions: picked.slice(0, limit).map(session => publicSession(session, scores.get(session))),
+          sessions: page.map(session => publicSession(session, scores.get(session))),
+          /* 还能不能翻：offset + 本页实发条数 < 过滤排序后的总数。客户端不用自己算。
+           * 注意 truncated 与 hasMore 讲的是两件事：truncated=「不是所有会话都有统计」，
+           * hasMore=「还有没发出去的会话行」。翻页不会让 truncated 变假：
+           * 741 个翻到的会话 records/compactions/burn 仍然是 null（量不到就是 null）。 */
+          hasMore: offset + page.length < picked.length,
         })
       } catch (error) {
         // 扫盘失败不该让侧栏 500：给一个诚实但可用的空清单
@@ -1683,6 +1703,7 @@ export function apply(ctx) {
           partial: true,
           error: error instanceof Error ? error.message : String(error),
           sessions: [],
+          hasMore: false, // 没有清单 = 翻不动，别让客户端以为还能再拉
         })
       }
     },

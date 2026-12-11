@@ -839,6 +839,68 @@ ok('清缓存后重扫结果与缓存内一致（缓存不改语义）',
   && rescanned.body.total === 5,
   JSON.stringify({ n: (rescanned.body.sessions || []).length, total: rescanned.body.total }))
 
+// ===== /sessions 分页：offset + hasMore =====
+/* 为什么要有：本机 941 个会话，limit 被夹在 200，剩下 741 个（79%）界面上翻不到，
+ * 客户端文案却写着「显示 200 / 共 941 个」—— 暗示能翻到，实际翻不动。
+ * 分页只解决「翻得到」，不解决「翻到的那批有没有统计」：
+ * truncated 的语义（total > SESSIONS_LIMIT = 不是所有会话都有统计）一个字都不改，
+ * 翻到 741 个之后它们的 records/compactions/burn 仍然是 null（量不到就是 null）。 */
+const fullIds = (bd.sessions || []).map(s => s.id)
+const idsOf = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// 70) offset 真的是「从第几条开始」，且两批不重叠
+const offFirst = await call('/git-tree/sessions?limit=2&offset=0')
+const offSecond = await call('/git-tree/sessions?limit=2&offset=2')
+ok('offset=0 与 offset=2 各 2 条、互不重叠，按同一排序拼起来等于整份清单的前 4 条',
+  idsOf(offFirst.body).length === 2 && idsOf(offSecond.body).length === 2
+  && idsOf(offFirst.body).every(id => !idsOf(offSecond.body).includes(id))
+  && idsOf(offFirst.body).concat(idsOf(offSecond.body)).join(',') === fullIds.slice(0, 4).join(','),
+  JSON.stringify({ first: idsOf(offFirst.body), second: idsOf(offSecond.body), full: fullIds }))
+
+// 71) offset 超出总数 = 空数组，不是报错，也不是把 total 打成 0
+const offBeyond = await call('/git-tree/sessions?limit=2&offset=99')
+ok('offset 超出总数 → sessions=[] 且 200（不报错），total 仍是 5（总数不是当页数）',
+  offBeyond.status === 200 && idsOf(offBeyond.body).length === 0 && offBeyond.body.total === 5,
+  JSON.stringify({ status: offBeyond.status, n: idsOf(offBeyond.body).length, total: offBeyond.body.total }))
+
+// 72) 非法 offset 一律当 0（与 limit 的宽容策略一致），不能 500
+const offNeg = await call('/git-tree/sessions?limit=2&offset=-5')
+const offNaN = await call('/git-tree/sessions?limit=2&offset=abc')
+ok('offset=-5 / offset=abc 都当 0 处理（200，返回批次与 offset=0 完全相同）',
+  offNeg.status === 200 && offNaN.status === 200
+  && idsOf(offNeg.body).join(',') === idsOf(offFirst.body).join(',')
+  && idsOf(offNaN.body).join(',') === idsOf(offFirst.body).join(','),
+  JSON.stringify({ neg: idsOf(offNeg.body), nan: idsOf(offNaN.body), base: idsOf(offFirst.body) }))
+
+// 73) hasMore 说得准：有剩余 true，正好翻到底 false
+const offTail = await call('/git-tree/sessions?limit=2&offset=3')
+ok('hasMore：offset=0&limit=2 有剩余 → true；offset=3&limit=2 正好到底 → false',
+  offFirst.body.hasMore === true && offTail.body.hasMore === false && idsOf(offTail.body).length === 2,
+  JSON.stringify({ first: offFirst.body.hasMore, tail: offTail.body.hasMore, n: idsOf(offTail.body).length }))
+
+// 74) 最后一页不足 limit：hasMore 必须用实发条数算，不能拿 limit 凑
+const offLast = await call('/git-tree/sessions?limit=2&offset=4')
+ok('最后一页不足 limit（offset=4&limit=2 只回 1 条）时 hasMore 仍是 false',
+  idsOf(offLast.body).length === 1 && offLast.body.hasMore === false,
+  JSON.stringify({ n: idsOf(offLast.body).length, hasMore: offLast.body.hasMore }))
+
+// 75) total 不随 offset/limit 变化；truncated/scanned/partial 也不因翻页而变形
+ok('total 恒为 5（offset/limit 怎么变都不动），truncated/scanned/partial 与整份清单一致',
+  [offFirst, offSecond, offBeyond, offTail, offLast].every(r => r.body.total === 5)
+  && offLast.body.truncated === bd.truncated && offLast.body.scanned === bd.scanned
+  && offLast.body.partial === bd.partial,
+  JSON.stringify({
+    totals: [offFirst, offSecond, offBeyond, offTail, offLast].map(r => r.body.total),
+    truncated: offLast.body.truncated, scanned: offLast.body.scanned,
+  }))
+
+// 76) offset 作用在「过滤+排序之后」：q=name 只剩 1 条，offset=1 就该空
+const offFiltered = await call('/git-tree/sessions?q=name&offset=1')
+ok('offset 作用在筛选后的清单上：q=name 只剩 1 条，offset=1 → 空清单，total 仍是 5',
+  idsOf(offFiltered.body).length === 0 && offFiltered.body.total === 5
+  && offFiltered.body.hasMore === false,
+  JSON.stringify({ n: idsOf(offFiltered.body).length, total: offFiltered.body.total }))
+
 // ===== burn 的「不伪造 0」：三项统计全 null 必须返回 null =====
 // 65) 空目录会话三项统计全 null → burn 必须是 null。给 0 等于谎报「这个会话最轻」。
 const emptyRow = (bd.sessions || []).find(s => s.id === 'burn-empty') || {}

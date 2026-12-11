@@ -244,7 +244,9 @@
       sessionsEnv: '这个环境不能请求本机会话列表（没有 fetch）',
       sessionsFailed: '读不到会话列表（{error}）',
       sessionsPartial: '部分会话统计未完成',
-      sessionsMissing: '{n} 个会话的统计没解出来（不是 0）',
+      /* missing 是 Host「列目录时读不到」的项数（读不到根 = 1），不是解码失败：
+       * 解码失败/超预算的会话是 partial + 统计字段 null，两者别混成一句话。 */
+      sessionsMissing: '{n} 个会话目录读不到（不是 0 个会话）',
       sessionsShown: '显示 {shown} / 共 {total} 个',
       sessionsMeta: '记录 {records} · 压缩 {compactions} · 工具 {toolCalls}',
       // 上下文压力（每千条记录的压缩次数）：null / 0 都不上屏，所以格式串只在有压力时被用到
@@ -262,6 +264,16 @@
       // burn=null = Host 三项统计都没算出来（不是 0 分），必须显式说「未统计」
       sessionsUncounted: '未统计',
       sessionsUncountedNote: '其中 {n} 个未统计',
+      /* 翻页（Host 契约：请求参数 offset + 响应字段 hasMore）。老 Host 没有这两个键 →
+       * 按钮不出现，行为与改动前完全一致（判据见 sessionsHasMore）。 */
+      sessionsLoadMore: '加载更早的会话',
+      sessionsLoadMoreFailed: '翻页失败（{error}）',
+      /* Host 说还有、下一页却没带来任何新行：按钮要收起来并把话说清楚，
+       * 绝不变成一个「点了也不涨行」的死按钮。 */
+      sessionsLoadMoreStuck: '这一页没有新会话（Host 说还有，但没给新的）',
+      /* 为什么这些会话是「未统计」：Host 只给最近 200 个会话算统计（解压预算有限），
+       * 更早的行字段是 null。不解释的话，用户会把 null 误读成 0，或者以为功能坏了。 */
+      sessionsBudgetNote: '统计只覆盖最近 {n} 个会话（解压预算有限）；更早的会话统计是 null，不是 0',
       // 派发结构（/git-tree/stats 的 dispatch）：只在样本够（comparable）时上屏，不猜
       sessionsDispatch: '派发 {count} 次 · {batches} 批 · 并行 {parallelism}% · 最大并发 {maxConcurrency}',
       /* 每轮调用数（/stats 顶层 callsPerTurn）：null = 没测出来 → 整条不渲染。
@@ -478,7 +490,7 @@
       sessionsEnv: 'This environment cannot query the local session list (no fetch)',
       sessionsFailed: 'Could not read the session list ({error})',
       sessionsPartial: 'Some sessions are not fully counted yet',
-      sessionsMissing: '{n} sessions could not be measured (not zero)',
+      sessionsMissing: '{n} session folders could not be read (not zero)',
       sessionsShown: 'showing {shown} of {total}',
       sessionsMeta: '{records} records · {compactions} compactions · {toolCalls} tool calls',
       sessionsPressure: '{value} /1k',
@@ -488,6 +500,10 @@
       sessionsNoTitle: '(untitled)',
       sessionsUncounted: 'not measured',
       sessionsUncountedNote: '{n} not measured',
+      sessionsLoadMore: 'Load earlier sessions',
+      sessionsLoadMoreFailed: 'Could not load earlier sessions ({error})',
+      sessionsLoadMoreStuck: 'That page added no new sessions (the host said there were more)',
+      sessionsBudgetNote: 'Stats cover only the {n} most recent sessions (decoding budget is limited); older sessions are null, not zero',
       sessionsDispatch: '{count} dispatches · {batches} batches · {parallelism}% parallel · max {maxConcurrency}',
       sessionsCallsPerTurn: '{callsPerTurn} calls/turn',
       sessionsRetriesCount: '{total} retries',
@@ -709,6 +725,95 @@
       const id = typeof s.id === 'string' ? s.id.toLowerCase() : '';
       return title.indexOf(needle) >= 0 || id.indexOf(needle) >= 0;
     });
+  }
+
+  /* ===== 会话列表翻页（Host 契约：请求参数 offset / 响应字段 hasMore）=====
+   * 为什么要它：活实例 total=941，一次请求只拿得到 200 条（limit 上限），另外 741 个
+   * （79%）在改动前根本翻不到 —— 而界面写着「共 941 个」。本仓库 v1.19.0 立过规矩：
+   * UI 不承诺做不到的动作。所以这里一律**Host 说了才算**：
+   *  · 只有 hasMore 严格等于 true 才给按钮；老 Host 没这个键 → 按钮根本不存在；
+   *  · 坏形状（字符串 "true"、1、"yes"）不当真 —— 那等于替 Host 承诺一个没验证的动作；
+   *  · offset 为 0 时不写进 URL：老 Host 不认识它，也不该看见它。 */
+  const SESSIONS_PAGE_LIMIT = 200;
+
+  /** 还能不能继续翻：只有 Host 明确回 hasMore === true 才算（缺失 / false / 坏形状一律 false）。 */
+  function sessionsHasMore(payload) {
+    return !!(payload && typeof payload === 'object' && payload.hasMore === true);
+  }
+
+  /** 追加一页会话：按 id 去重（分页边界可能把同一行返回两次，重复 key 会让高亮错位），
+   * 跳过坏行，返回**新数组**（不改入参）。没有 id 的行照收 —— 宁可多一行可看的，
+   * 也不静默吞掉 Host 真的返回了的东西；去重只对「能判等的 id」生效。 */
+  function mergeSessionPages(existing, more) {
+    const base = Array.isArray(existing) ? existing.slice() : [];
+    const incoming = Array.isArray(more) ? more : EMPTY;
+    const seen = Object.create(null);
+    const idOf = function (row) {
+      return row && typeof row === 'object' && typeof row.id === 'string' && row.id ? row.id : '';
+    };
+    for (let i = 0; i < base.length; i += 1) {
+      const id = idOf(base[i]);
+      if (id) seen[id] = true;
+    }
+    for (let j = 0; j < incoming.length; j += 1) {
+      const row = incoming[j];
+      if (!row || typeof row !== 'object') continue;
+      const id = idOf(row);
+      if (id) {
+        if (seen[id] === true) continue;
+        seen[id] = true;
+      }
+      base.push(row);
+    }
+    return base;
+  }
+
+  /** /git-tree/sessions 的 URL（唯一构建入口）：sort 兜底 burn、order 只认 asc、
+   *  limit 非正数兜底 200；offset 只在 > 0 时出现（首页与改动前的 URL 逐字相同）。 */
+  function sessionsListUrl(sort, order, limit, offset, q) {
+    const sortKey = isSessionSortKey(sort) ? sort : 'burn';
+    const dir = order === 'asc' ? 'asc' : 'desc';
+    const lim = typeof limit === 'number' && isFinite(limit) && limit > 0 ? Math.floor(limit) : SESSIONS_PAGE_LIMIT;
+    const off = typeof offset === 'number' && isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+    let url = '/git-tree/sessions?sort=' + encodeURIComponent(sortKey)
+      + '&order=' + dir
+      + '&limit=' + lim;
+    if (off > 0) url += '&offset=' + off;
+    const query = typeof q === 'string' ? q.trim() : '';
+    if (query) url += '&q=' + encodeURIComponent(query);
+    return url;
+  }
+
+  /** 「统计只覆盖最近 n 个会话」这句的判据 + 文案：scanned = Host 真算出数字的会话数。
+   * 没有未统计行（nullCount 0）或预算数不可用（缺失 / 0 / 坏形状）时返回空串 → 整条不渲染：
+   * 不知道预算就不解释，绝不编一个「最近 200 个」出来。 */
+  function sessionBudgetNote(info, nullCount, lang) {
+    if (!info || typeof info !== 'object') return '';
+    const n = info.scanned;
+    if (typeof n !== 'number' || !isFinite(n) || n <= 0) return '';
+    if (typeof nullCount !== 'number' || !isFinite(nullCount) || nullCount <= 0) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsBudgetNote', { n: Math.floor(n) });
+  }
+
+  /** 「加载更早的会话」这一行的唯一构建入口（纯函数：只吃 h + 已经算好的文案）。
+   * hasMore !== true / 没给 h → null（老 Host、坏形状都走这条路）。
+   * loading 时按钮禁用并显示加载文案：一次点击只翻一页，防连点。 */
+  function sessionsMoreRow(h, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    if (typeof h !== 'function' || o.hasMore !== true) return null;
+    const loading = o.loading === true;
+    const label = String(o.label == null ? '' : o.label);
+    const loadingLabel = String(o.loadingLabel == null ? label : o.loadingLabel);
+    return h('div', { className: 'gt-sessions-more', 'data-gt': 'sessions-more' },
+      h('button', {
+        className: 'gt-btn',
+        type: 'button',
+        'data-gt': 'sessions-more-btn',
+        title: label,
+        'aria-label': label,
+        disabled: loading || o.disabled === true,
+        onClick: typeof o.onLoad === 'function' ? o.onLoad : null,
+      }, loading ? loadingLabel : label));
   }
 
   /** 燃烧分档：<34 低 / <67 中 / 其余高（决定色条颜色）。
@@ -3379,6 +3484,8 @@
     '.gt-sessions-sort:disabled { opacity:.55; }',
     '.gt-sessions-count { margin-left:auto; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
     '.gt-sessions-list { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; padding:2px 0; }',
+    /* 「加载更早的会话」：列表之后、说明条之前的一条页脚，flex:0 0 auto 不抢列表高度 */
+    '.gt-sessions-more { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:6px 10px; border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-session { display:flex; align-items:center; gap:8px; padding:4px 10px; border-radius:6px; min-width:0; cursor:pointer; }',
     '.gt-session:hover { background: var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06)); }',
     '.gt-session.sel { background: var(--dsw-alias-interactive-bg-active,rgba(59,130,246,.16)); }',
@@ -3755,6 +3862,16 @@
           const sessNonceState = React.useState(0);
           const sessNonce = sessNonceState[0];
           const setSessNonce = sessNonceState[1];
+          /* 「加载更早的会话」：一次点击只翻一页。
+           * sessMoreGen 是「这一页还属于当前查询吗」的代号 —— 主请求换 sort/q/刷新、
+           * 或关掉视图时 +1，过期的一页回来就整片丢弃（否则会追加到新排序的尾巴上）。 */
+          const sessMoreLoadingState = React.useState(false);
+          const sessMoreLoading = sessMoreLoadingState[0];
+          const setSessMoreLoading = sessMoreLoadingState[1];
+          const sessMoreErrorState = React.useState('');
+          const sessMoreError = sessMoreErrorState[0];
+          const setSessMoreError = sessMoreErrorState[1];
+          const sessMoreGenRef = React.useRef(0);
           // 导出菜单：顶栏按钮下方的小菜单 + “已复制”1.5s 瞬时反馈
           const exportMenuState = React.useState(false);
           const exportMenu = exportMenuState[0];
@@ -3967,6 +4084,14 @@
           React.useEffect(function () {
             if (!sessionsOpen) return undefined;
             let cancelled = false;
+            /* 新一代查询：作废在飞的翻页页（代号 +1），并先把上一轮的「还有更多」清掉 ——
+             * 换排序 / 换搜索词时，旧按钮指向的 offset 属于旧的列表，点下去会追加错行。 */
+            sessMoreGenRef.current += 1;
+            setSessMoreLoading(false);
+            setSessMoreError('');
+            setSessInfo(function (prev) {
+              return prev && prev.hasMore === true ? Object.assign({}, prev, { hasMore: false }) : prev;
+            });
             setSessLoading(true);
             setSessError('');
             const fail = function (why) {
@@ -3975,9 +4100,8 @@
               setSessError(why || 'failed');
             };
             if (typeof fetch !== 'function') { fail('unsupported'); return undefined; }
-            const url = '/git-tree/sessions?sort=' + encodeURIComponent(sessSort)
-              + '&order=desc&limit=200'
-              + (sessQuery ? '&q=' + encodeURIComponent(sessQuery) : '');
+            // 首页：offset 0（sessionsListUrl 不会把 0 写进 URL，与改动前的 URL 逐字相同）
+            const url = sessionsListUrl(sessSort, 'desc', SESSIONS_PAGE_LIMIT, 0, sessQuery);
             try {
               fetch(url, { credentials: 'same-origin' })
                 .then(function (res) {
@@ -3997,6 +4121,9 @@
                     scanned: num(data.scanned, 0),
                     truncated: data.truncated === true,
                     partial: data.partial === true,
+                    /* 还有下一页吗：只认 Host 明确的 true。老 Host 没有这个键 →
+                     * undefined → false → 按钮不出现（降级行为与改动前完全一致）。 */
+                    hasMore: sessionsHasMore(data),
                   });
                   writeSessionsCache(prefsStorage(), data.sessions);
                 })
@@ -5400,6 +5527,77 @@
           const sessNullCount = sessVisible.filter(function (s) {
             return !(s && typeof s.burn === 'number' && isFinite(s.burn));
           }).length;
+
+          /* 「加载更早的会话」：带 offset = 当前已加载条数再请求一页，**追加**到列表末尾。
+           * 三条硬约束：① 只有 Host 说 hasMore === true 时这行才存在（见 sessionsMoreRow）；
+           * ② 请求期间禁用（一次点击只发一次，也不和刷新/换排序抢）；
+           * ③ 失败只写一行提示，不清列表、不假装翻到了 —— 翻不到就说翻不到。 */
+          const onLoadMoreSessions = function () {
+            const offset = Array.isArray(sessList) ? sessList.length : 0;
+            if (sessMoreLoading === true || offset < 1) return;
+            if (typeof fetch !== 'function') { setSessMoreError('unsupported'); return; }
+            const gen = sessMoreGenRef.current;
+            setSessMoreLoading(true);
+            setSessMoreError('');
+            try {
+              fetch(sessionsListUrl(sessSort, 'desc', SESSIONS_PAGE_LIMIT, offset, sessQuery), { credentials: 'same-origin' })
+                .then(function (r) {
+                  if (!r || r.ok !== true) throw new Error(r && r.status ? 'HTTP ' + r.status : 'bad-response');
+                  return r.json();
+                })
+                .then(function (data) {
+                  // 过期的一页（这中间换了排序 / 搜索词 / 关了视图）：整片丢弃，不追加
+                  if (gen !== sessMoreGenRef.current) return;
+                  setSessMoreLoading(false);
+                  if (!data || typeof data !== 'object' || !Array.isArray(data.sessions)) {
+                    setSessMoreError('bad-json');
+                    return;
+                  }
+                  /* 一页真的涨行才算翻到了：空页 / 全是重复行（Host 忽略了 offset、
+                   * 或 hasMore 与实际的列表不符）都当「没涨行」—— 收起按钮并写明，
+                   * 绝不留一个点了不动、也不解释的死按钮（同 events 视图的 olderDead）。 */
+                  const before = Array.isArray(sessList) ? sessList.length : 0;
+                  const merged = mergeSessionPages(sessList, data.sessions);
+                  setSessList(merged);
+                  const grew = merged.length > before;
+                  if (!grew) setSessMoreError('no-growth');
+                  // 这一页的 hasMore 覆盖旧值：最后一页到了按钮自己消失
+                  setSessInfo(function (prev) {
+                    return prev
+                      ? Object.assign({}, prev, { hasMore: grew && sessionsHasMore(data) })
+                      : prev;
+                  });
+                })
+                .catch(function (err) {
+                  if (gen !== sessMoreGenRef.current) return;
+                  setSessMoreLoading(false);
+                  setSessMoreError(err && err.message ? err.message : 'failed');
+                });
+            } catch (err) {
+              setSessMoreLoading(false);
+              setSessMoreError(err && err.message ? err.message : 'failed');
+            }
+          };
+          const sessHasMore = sessionsHasMore(sessInfo);
+          /* 「这些没有统计」的解释条：只有真的存在未统计行、且 Host 报了预算数才出现 */
+          const sessBudgetText = sessionBudgetNote(sessInfo, sessNullCount, lang);
+          const sessMoreEl = sessionsMoreRow(h, {
+            hasMore: sessHasMore,
+            loading: sessMoreLoading === true,
+            disabled: sessLoading === true,
+            label: tt('sessionsLoadMore'),
+            loadingLabel: tt('sessionsLoading'),
+            onLoad: onLoadMoreSessions,
+          });
+          /* 翻页失败 / 翻不出新行：单独一条说明，**不挂在按钮行里** ——
+           * 「没涨行」时按钮要被收起，挂在里面的提示会跟着一起消失。 */
+          const sessMoreErrorText = sessMoreError
+            ? (sessMoreError === 'unsupported'
+              ? tt('sessionsEnv')
+              : (sessMoreError === 'no-growth'
+                ? tt('sessionsLoadMoreStuck')
+                : tt('sessionsLoadMoreFailed', { error: sessMoreError })))
+            : '';
           const sessCurrentId = typeof props.sessionId === 'string' ? props.sessionId : '';
 
           /* 点一行 = 选中 + 高亮，不给「已切换会话」的假承诺。
@@ -5586,6 +5784,13 @@
                 className: 'gt-sessions-list', role: 'listbox', 'aria-label': tt('sessionsTitle'),
               }, sessRowEls)
               : null,
+            /* 加载更早的会话：列表之后一条页脚，Host 没说 hasMore 时这行整个是 null */
+            sessMoreEl,
+            sessMoreErrorText
+              ? h('div', {
+                className: 'gt-sessions-note', 'data-gt': 'sessions-more-error', 'data-level': 'warn', role: 'status',
+              }, sessMoreErrorText)
+              : null,
             // 停止条件如实写出来：统计没算完 / 总数比拿到的多，都不许假装完整
             sessInfo && sessInfo.partial
               ? h('div', {
@@ -5596,6 +5801,13 @@
               ? h('div', {
                 className: 'gt-sessions-note', 'data-gt': 'sessions-missing',
               }, tt('sessionsMissing', { n: sessInfo.missing }))
+              : null,
+            /* 翻出来的更早会话没有统计：说明**为什么**（Host 只给最近 n 个会话算统计，
+             * 解压预算有限），别让 null 被读成 0。没有未统计行时整条不出现。 */
+            sessBudgetText
+              ? h('div', {
+                className: 'gt-sessions-note', 'data-gt': 'sessions-budget',
+              }, sessBudgetText)
               : null,
             // 每轮调用数：只描述事实，不判好坏；没测出来就整条不出现
             sessCallsText
@@ -6501,6 +6713,13 @@
       // 会话总览（GET /git-tree/sessions）的纯函数与本地记忆
       sortSessions: sortSessions,
       filterSessions: filterSessions,
+      // 会话列表翻页（Host：offset / hasMore）：纯函数给自测直接打
+      sessionsHasMore: sessionsHasMore,
+      mergeSessionPages: mergeSessionPages,
+      sessionsListUrl: sessionsListUrl,
+      sessionBudgetNote: sessionBudgetNote,
+      sessionsMoreRow: sessionsMoreRow,
+      SESSIONS_PAGE_LIMIT: SESSIONS_PAGE_LIMIT,
       burnLevel: burnLevel,
       formatPressure: formatPressure,
       relativeTime: relativeTime,

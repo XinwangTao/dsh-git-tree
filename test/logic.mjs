@@ -999,7 +999,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 239;
+const EXTRA_TOTAL = 246;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4332,6 +4332,120 @@ testExtra('239 树视图 .gt-canvas 仍保留内联 minWidth: canvasW', () => {
   const bodies = cssRuleBodies('.gt-canvas');
   bodies.forEach((b) => assert.ok(!/min-width\s*:\s*0/.test(b),
     '.gt-canvas 的 CSS 里出现了 min-width:0，会压窄画布: ' + b.trim()));
+});
+
+/* ===== 会话列表翻页（Host：offset / hasMore）=====
+ * 240–246 守的是「UI 不承诺做不到的动作」：老 Host（活实例还是旧代码）没有 hasMore 键时，
+ * 按钮必须根本不存在；只有严格 true 才长出来。 */
+
+/* 240 老 Host 的响应里根本没有 hasMore 这个键 → 不许给按钮。 */
+testExtra('240 老 Host 响应没有 hasMore 键 → 不显示加载更多', () => {
+  const stub = (type, props, ...kids) => ({ type, props: Object.assign({}, props, { children: kids.length === 1 ? kids[0] : kids }) });
+  assert.strictEqual(X.sessionsHasMore({ sessions: [], total: 941 }), false);
+  assert.strictEqual(X.sessionsHasMore({ sessions: [], total: 941, missing: 0, scanned: 200, truncated: true }), false);
+  assert.strictEqual(X.sessionsMoreRow(stub, { hasMore: false, label: 'x' }), null);
+  assert.strictEqual(X.sessionsMoreRow(stub, { label: 'x' }), null, '没有 hasMore 键时必须整行不渲染');
+});
+
+/* 241 只有严格 true 才算；false 与坏形状（字符串 "true" 等）一律不当真。 */
+testExtra('241 hasMore 严格 true 才算，坏形状不当真', () => {
+  assert.strictEqual(X.sessionsHasMore({ hasMore: true }), true);
+  assert.strictEqual(X.sessionsHasMore({ hasMore: false }), false);
+  ['true', 'yes', 1, '1', {}, [], NaN, null].forEach((v) => {
+    assert.strictEqual(X.sessionsHasMore({ hasMore: v }), false,
+      '坏形状不该当成「还有更多」: ' + String(v));
+  });
+  assert.strictEqual(X.sessionsHasMore(null), false);
+  assert.strictEqual(X.sessionsHasMore('hasMore'), false);
+});
+
+/* 242 追加而不是替换：新页接在末尾、按 id 去重、不改入参。 */
+testExtra('242 mergeSessionPages 追加去重且不改入参', () => {
+  const page1 = [{ id: 'a' }, { id: 'b' }];
+  // 跨 realm：函数在 vm 里跑，返回的数组原型属于沙箱，先 Array.from 成宿主数组再比
+  const ids = (list) => Array.from(list).map((s) => s.id);
+  const merged = X.mergeSessionPages(page1, [{ id: 'b' }, { id: 'c' }, null, 'bad']);
+  assert.deepStrictEqual(ids(merged), ['a', 'b', 'c'], '应追加去重: ' + JSON.stringify(ids(merged)));
+  assert.strictEqual(page1.length, 2, '入参数组被改了');
+  assert.notStrictEqual(merged, page1, '必须返回新数组');
+  assert.deepStrictEqual(ids(X.mergeSessionPages(page1, null)), ['a', 'b']);
+  assert.deepStrictEqual(ids(X.mergeSessionPages(null, [{ id: 'z' }])), ['z']);
+  // 没有 id 的行照收：Host 真返回了就不静默吞掉
+  assert.strictEqual(X.mergeSessionPages([], [{ title: 't' }]).length, 1);
+});
+
+/* 243 首页 URL 与改动前逐字一致；翻页才加 offset（老 Host 不认识它，也不该看见它）。 */
+testExtra('243 sessionsListUrl：首页不带 offset，翻页按已加载条数带 offset', () => {
+  assert.strictEqual(X.sessionsListUrl('burn', 'desc', 200, 0, ''),
+    '/git-tree/sessions?sort=burn&order=desc&limit=200');
+  assert.strictEqual(X.sessionsListUrl('mtime', 'desc', 200, 200, ''),
+    '/git-tree/sessions?sort=mtime&order=desc&limit=200&offset=200');
+  assert.strictEqual(X.sessionsListUrl('nope', 'desc', 0, -5, ''),
+    '/git-tree/sessions?sort=burn&order=desc&limit=200', '坏参数必须兜底，不许拼出 NaN');
+  assert.strictEqual(X.sessionsListUrl('burn', 'asc', 50, 900, ' 页面 1 '),
+    '/git-tree/sessions?sort=burn&order=asc&limit=50&offset=900&q=' + encodeURIComponent('页面 1'));
+});
+
+/* 244 「这些没统计」要说原因（预算），而且不知道预算时不编数字。 */
+testExtra('244 未统计的原因说是预算：没有未统计行 / 不知道预算就不编', () => {
+  assert.strictEqual(X.sessionBudgetNote(null, 3, 'zh'), '');
+  assert.strictEqual(X.sessionBudgetNote({ scanned: 200 }, 0, 'zh'), '', '没有未统计行不该出解释');
+  assert.strictEqual(X.sessionBudgetNote({ scanned: 0 }, 741, 'zh'), '', '不知道预算就不编数字');
+  assert.strictEqual(X.sessionBudgetNote({ scanned: '200' }, 741, 'zh'), '', '坏形状不当真');
+  assert.strictEqual(X.sessionBudgetNote({ scanned: -1 }, 741, 'zh'), '');
+  const zh = X.sessionBudgetNote({ scanned: 200 }, 741, 'zh');
+  assert.ok(zh.indexOf('200') >= 0, '中文没带预算数: ' + zh);
+  assert.ok(zh.indexOf('不是 0') >= 0, '中文要说清 null 不是 0: ' + zh);
+  const en = X.sessionBudgetNote({ scanned: 200 }, 741, 'en');
+  assert.ok(en.indexOf('200') >= 0, 'en 没带预算数: ' + en);
+  assert.ok(en.toLowerCase().indexOf('null') >= 0, 'en 要说清 null: ' + en);
+});
+
+/* 245 中英都有新文案；顺手把「统计没解出来」这个错说法钉住（missing 是目录读不到）。 */
+testExtra('245 STRINGS 中英都有翻页与预算文案', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    assert.ok(table && typeof table === 'object', lang + ' 文案表缺失');
+    ['sessionsLoadMore', 'sessionsLoadMoreFailed', 'sessionsLoadMoreStuck', 'sessionsBudgetNote'].forEach((key) => {
+      assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+      assert.strictEqual(typeof table[key], 'string', lang + ' 的 ' + key + ' 不是字符串');
+      assert.ok(table[key].trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+    });
+    assert.ok(table.sessionsLoadMoreFailed.indexOf('{error}') >= 0,
+      lang + ' 的失败文案没有 {error}: ' + table.sessionsLoadMoreFailed);
+    assert.ok(table.sessionsBudgetNote.indexOf('{n}') >= 0,
+      lang + ' 的预算文案没有 {n}: ' + table.sessionsBudgetNote);
+    assert.ok(table.sessionsMissing.indexOf('{n}') >= 0, lang + ' 的 missing 文案没有 {n}');
+  });
+  assert.strictEqual(X.STRINGS.zh.sessionsMissing.indexOf('没解出来'), -1,
+    'missing 是「目录读不到」，不是「统计没解出来」: ' + X.STRINGS.zh.sessionsMissing);
+  assert.strictEqual(X.STRINGS.en.sessionsMissing.indexOf('could not be measured'), -1,
+    'en 的 missing 文案仍是「测不出来」: ' + X.STRINGS.en.sessionsMissing);
+});
+
+/* 246 渲染：Host 没说 hasMore 时这一行根本不存在；说了才由同一个入口长出来。 */
+testExtra('246 渲染：没 hasMore 不出按钮，hasMore:true 才出', () => {
+  const cap = smokeResult && smokeResult.sessionsCapture;
+  assert.ok(cap, '缺少会话视图渲染捕获');
+  const more = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'sessions-more').length;
+  assert.strictEqual(more, 0, '老 Host / 还没拿到响应时不许出现加载更多，实际 ' + more);
+  const list = cap.nodes.filter((x) => x.props && x.props.className === 'gt-sessions-list').length;
+  assert.ok(list >= 1, '会话列表没渲染，这条断言会空转');
+  const budget = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'sessions-budget').length;
+  assert.strictEqual(budget, 0, '不知道预算时不许编一条「只统计了最近 N 个」, 实际 ' + budget);
+  // 同一个构建入口：hasMore:true → 真的产出按钮与文案
+  const stub = (type, props, ...kids) => ({ type, props: Object.assign({}, props, { children: kids.length === 1 ? kids[0] : kids }) });
+  const row = X.sessionsMoreRow(stub, { hasMore: true, label: '加载更早的会话', loadingLabel: '加载中…', onLoad: () => {} });
+  assert.ok(row, 'hasMore:true 时没产出加载更多这一行');
+  assert.strictEqual(row.props['data-gt'], 'sessions-more');
+  const first = (el) => (Array.isArray(el.props.children) ? el.props.children[0] : el.props.children);
+  const btn = first(row);
+  assert.strictEqual(btn.props['data-gt'], 'sessions-more-btn');
+  assert.strictEqual(btn.props.children, '加载更早的会话');
+  assert.strictEqual(btn.props.disabled, false);
+  const loading = X.sessionsMoreRow(stub, { hasMore: true, loading: true, label: '加载更早的会话', loadingLabel: '加载中…' });
+  assert.strictEqual(first(loading).props.disabled, true, '加载中必须禁用按钮（防连点）');
+  assert.strictEqual(first(loading).props.children, '加载中…');
 });
 
 if (extraFailures.length) {
