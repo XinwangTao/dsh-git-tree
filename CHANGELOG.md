@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.34.0] - 2026-12-11
+
+上一轮把「全新安装」手工验了一遍：没有会话根、没有 `apps.json` 时五条路由都给出诚实答案；另一个干净 clone 上 `npm test` exit 0（271 条断言全过）、`PII clean`（37 文件 0 命中）、`test/install.mjs` 通过、没有 `apps.json` 被提交。**这一轮普查没有发现缺陷 —— 本版没有修 bug。** 问题不在代码，在证据的寿命：那次全绿只活在一次会话里，`ENOENT` 分支哪天被并回 `missing`，全新用户又会看到「1 个会话目录读不到」，而不会有任何东西变红。这一版把这份契约固化成 `test/fresh.mjs`（31 条断言，已接进 `npm test`），推理记进架构第 43 节。
+
+### Added
+
+- **`test/fresh.mjs`（31 条断言，零依赖）**：把 Host 半边（`index.js` / `client.js` / `package.json` / `apps.example.json`）复制进 `mkdtempSync` 沙箱、**故意不拷 `apps.json`**，假 `ctx` 抓出 handler 直接喂请求，`finally` 里整棵删掉。它不读本机真实会话目录，所以 CI 上也能跑。
+- **覆盖四种目录状态**：会话根不存在 → `total=0` / `missing=0` / `rootAbsent=true`；会话根是普通文件（`ENOTDIR`）→ `missing=1` / `rootAbsent=false`（真的读不到）；会话根存在但为空 → 两条都不点亮；`apps.json` 缺失 → `source=example` 且 `apps.length>0`（工具条不是空的）。
+- **覆盖「本机细节不出 Host」**：示例配置的响应里没有盘符 / 用户目录路径，也没有 `target` / `cwd` / `args`。
+- **覆盖路由底线**：`/health` 的 `ok` / `source` / `stale` / `clientStale` 形状正确；五条路由逐个调用，状态只许 200 或 404，**不许 500、不许抛**；`stats` / `history` 对不存在的 id 是 404，不是空 200。
+- **`package.json` 新增 `test:fresh` 脚本**，并把 `node test/fresh.mjs` 接进 `npm test` 链（排在 `test/install.mjs` 之后、`docs-check` 之前）。
+- **`docs/ARCHITECTURE.md` 新增第 43 节「一次性的验证不是验证」**：那次手工全绿的证据、为什么它不算数、固化的成本与覆盖面边界，以及可复用判断「手工验证过一遍，等于没验证过」。
+
+### Changed
+
+- **`npm test` 的测试文件从四个变成五个**：多出 `test/fresh.mjs`。README 的测试清单、「四套测试」的数量描述、可单跑的 `npm run test:*` 与目录树同步更新（`docs-check` 第 3 类会逐条核对这类数量，v1.28.0 被抓过一次）。
+- **README「已知限制」改口径**：`apps.json` 缺失的回退分支原来写「只在 `test/apps-host.mjs` 里用假 ctx 验证」，现在如实写「由假 ctx 与临时目录沙箱共同覆盖，仍**不是**真机端到端回归」。
+- **不动运行代码**：本版 `index.js` 与 `client.js` 逐字未改，只加测试与文档；路由仍是七条，隐私清单无需改动。
+- **本版没有修复任何缺陷**：没有找到 bug 就写「没有找到」，不编一个「修复」来填小节。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS、失败 0 条 / 警告 0 条。
+- 文档自检：`[1.34.0]` 段含 `### Added` / `### Changed` / `### Verified` 三个小节；`docs/ARCHITECTURE.md` 含「一次性的验证不是验证」；`README.md` 含 `test/fresh.mjs`。
+- **本节只写不测**：`test/fresh.mjs` 的 31 条断言与「改坏 `ENOENT` 分支会红」由实现方与 Lead 实测，本节如实转述；按并发纪律，本节**没有跑 `npm test` 与 `test/` 下任何脚本**。
+
+### 已知限制
+
+- **`EACCES` / `EPERM`（无权限）仍没有自动化覆盖**：Windows 上造无权限目录要改 ACL，风险大于收益；只覆盖 `ENOENT` / `ENOTDIR` / 空目录三档。
+- **`test/fresh.mjs` 测的是磁盘上的代码**：它把 Host 文件复制进临时目录再 `import`，所以验的是「仓库里的这一份」，不是「当前 DSH 进程加载的那一份」—— 改了 `index.js` 不重启，这个测试照样会绿。
+- **不覆盖浏览器端**：只测 Host 路由；面板渲染、空列表文案、刷新提示都没有自动化覆盖。
+
 ## [1.33.0] - 2026-12-11
 
 全新用户（会话根目录**根本不存在**）第一次打开会话面板，看到的是「1 个会话目录读不到（不是 0 个会话）」。这句在暗示「你有会话但读不到」，实际是「目录还没建」—— 刚装插件、还没跑过对话的人被引去查一个不存在的权限问题。这是 v1.21.0「空白需要被解释」的反面：**错误的解释比不解释更糟**，推理记进架构第 42 节。

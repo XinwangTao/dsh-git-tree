@@ -248,13 +248,13 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 ## 已知限制 / Known limits
 
-> English: Honest list — tail window of 1200 rows, static SVG export, two languages, no end-to-end regression for the `apps.json` fallback branch, restart-required Host edits, no per-package URL for plugin files, and an `inject`-gated registration risk on future DSH versions.
+> English: Honest list — tail window of 1200 rows, static SVG export, two languages, the `apps.json` fallback covered only in a temp sandbox (`test/fresh.mjs`), never against a real install, restart-required Host edits, no per-package URL for plugin files, and an `inject`-gated registration risk on future DSH versions.
 
 - **单会话最多 1200 行**：超出只保留尾部窗口，页首提示「已折叠更早的 N 个事件」；窗口边界不会把一次派发（fork → 任务 → 结果 → merge）切成两半。
 - **早先的子 Agent 需要手动往回翻**：长会话只加载尾部一页时，更早的子 Agent 不在窗口里，页脚的「加载更早的子代理」按钮才把它们带回来。
 - **SVG 导出是静态快照**：不含流动光线、悬停 tooltip 与滚动跟随，只是这张树的定格图。
 - **界面语言只有中英**：`STRINGS` 表目前 zh/en 两套，键集由测试保证相等；加第三种语言要同时改实现与测试。
-- **Host 回退分支只在单测里覆盖**：七条路由在真实安装态已有探测（见「验证」一节的 `npm run verify:live`），但「`apps.json` 缺失 → 回退 `apps.example.json`」这条分支仍只在 `test/apps-host.mjs` 里用假 ctx 验证——真机上要制造它只能删/建文件再重启 DSH，没有端到端回归。
+- **Host 回退分支只在沙箱里覆盖**：七条路由在真实安装态已有探测（见「验证」一节的 `npm run verify:live`），但「`apps.json` 缺失 → 回退 `apps.example.json`」这条分支由 `test/apps-host.mjs`（假 ctx）与 `test/fresh.mjs`（临时目录，故意不拷 `apps.json`）覆盖——两者都不用真机缺配置，也就都**不是**「真装一份、真删配置」的端到端回归。
 - **改 Host 半边必须重启 DSH**：`index.js` 在 DSH 主进程启动时被 import，改完刷新页面不会生效；浏览器半边 `client.js` 刷新页面即可。
 - **插件文件没有「按包名单独取」的 URL**：客户端插件被拼进一条聚合请求（`/plugins/??...`）发给页面，所以 `GET /plugins/??@local/dsh-git-tree/client.js` 这种单取写法会 404，属正常现象；要确认装没装成，看聚合响应里有没有该包，或直接看右侧栏有没有 GitTree 标签。
 - **`inject` 是服务门控，降级兜不到「服务不存在」**：`client.js` 的 `inject` 里有 `sidebarRightTabs` 等五个服务。若某个 DSH 版本缺 `sidebarRightTabs`，Cordis 根本不会执行 `apply`，于是 `shell.overlay` 降级抽屉也永远跑不到——它只覆盖「register 抛错」，不覆盖「服务缺失」。当前版本五个服务都在，属未来升级风险。
@@ -271,10 +271,10 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 ## 开发 / Development
 
-> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` over seven entry files (the last one, `scripts/lint-css-geometry.mjs`, is a static CSS check — see below) plus four test files and two gates (CHANGELOG completeness, docs consistency), `npm run pii` runs the PII scan, and `npm run verify:live` probes the Host routes on a running DSH. The `examples/` directory ships three ready-to-copy `apps.json` presets (desktop apps, web links, mixed).
+> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` over seven entry files (the last one, `scripts/lint-css-geometry.mjs`, is a static CSS check — see below) plus five test files and two gates (CHANGELOG completeness, docs consistency), `npm run pii` runs the PII scan, and `npm run verify:live` probes the Host routes on a running DSH. The `examples/` directory ships three ready-to-copy `apps.json` presets (desktop apps, web links, mixed).
 
 - **零构建**：`client.js` 是被 DSH 原样拼接进浏览器的经典脚本，改完**刷新页面**即可；`index.js` 是 Host 模块，改完要**重启 DSH**。
-- **跑测试**（Node ≥ 20）：`npm test` = 语法检查（`node --check`，覆盖 7 个入口：`client.js`、`index.js`、两个验证脚本、changelog 脚本、`test/examples.mjs`、`scripts/lint-css-geometry.mjs`）+ 一个**静态 CSS 几何检查**（`scripts/lint-css-geometry.mjs`：找出「`flex-grow>0` 却没有 `min-width:0` 也没有 `overflow`」的规则，只报警告不阻断）+ 四套测试（`test/logic.mjs` 纯逻辑、`test/apps-host.mjs` Host 路由、`test/examples.mjs` 预设、`test/install.mjs` 安装器）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG、`scripts/docs-check.mjs` 校验文档与实现是否一致）；也可以分开跑 `npm run test:logic` / `npm run test:host` / `npm run test:examples`。
+- **跑测试**（Node ≥ 20）：`npm test` = 语法检查（`node --check`，覆盖 7 个入口：`client.js`、`index.js`、两个验证脚本、changelog 脚本、`test/examples.mjs`、`scripts/lint-css-geometry.mjs`）+ 一个**静态 CSS 几何检查**（`scripts/lint-css-geometry.mjs`：找出「`flex-grow>0` 却没有 `min-width:0` 也没有 `overflow`」的规则，只报警告不阻断）+ 五套测试（`test/logic.mjs` 纯逻辑、`test/apps-host.mjs` Host 路由、`test/examples.mjs` 预设、`test/install.mjs` 安装器、`test/fresh.mjs` 全新安装）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG、`scripts/docs-check.mjs` 校验文档与实现是否一致）；也可以分开跑 `npm run test:logic` / `npm run test:host` / `npm run test:examples` / `npm run test:fresh`。
 - **PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
 - **活体验证**：`npm run verify:live`（= `node scripts/verify-live.mjs`）对运行中的 DSH 打一遍 Host 路由，需要 `--url` 指到端口、401 时再补 Cookie；完整用法见下方「验证」一节。
 - **安装器**：`node scripts/install.mjs --profile desktop --dry-run` 先看计划，去掉 `--dry-run` 真装。
@@ -307,18 +307,21 @@ dsh-git-tree/
 │  └─ verify-live.mjs    对运行中的 DSH 验 Host 路由（--url / --cookie / --json）
 └─ test/
    ├─ logic.mjs          纯函数测试（node:vm 里跑 client.js）
-   └─ apps-host.mjs      Host 路由测试（假 ctx，不用重启 DSH）
+   ├─ apps-host.mjs      Host 路由测试（假 ctx，不用重启 DSH）
+   ├─ examples.mjs       工具条预设门禁（三份 examples 真喂给 Host）
+   ├─ install.mjs        安装器单测（临时 dshHome，坏 index.js 必须装不上）
+   └─ fresh.mjs          全新安装：沙箱里没有 apps.json、没有会话根
 ```
 
 架构细节（两个半边怎么切、数据怎么流、折叠/分类/并行收口算法、为什么单 SVG + 绝对定位）见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
 ## 验证 / Verification
 
-> English: Four layers, fastest first — `npm test` (syntax over seven entry files, plus a static CSS geometry check, four test files and two gates), `npm run pii` (pre-publish scan), `npm run verify:live` (probes the Host routes on a running DSH), and `npm run verify:history` (replays a real on-disk session file; deliberately not part of `npm test`).
+> English: Four layers, fastest first — `npm test` (syntax over seven entry files, plus a static CSS geometry check, five test files and two gates), `npm run pii` (pre-publish scan), `npm run verify:live` (probes the Host routes on a running DSH), and `npm run verify:history` (replays a real on-disk session file; deliberately not part of `npm test`).
 
 由快到慢四层，前两层进 CI，后两层都要真环境（一台开着 DSH 的机器 / 一份真实会话文件）：
 
-1. **语法 + 单测**：`npm test` = 语法检查（`node --check`，7 个入口）+ 静态 CSS 几何检查（`scripts/lint-css-geometry.mjs`）+ 四套测试（`test/logic.mjs` / `test/apps-host.mjs` / `test/examples.mjs` / `test/install.mjs`）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG，`scripts/docs-check.mjs` 校验文档与实现一致，细节见第 2 条）。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把七条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
+1. **语法 + 单测**：`npm test` = 语法检查（`node --check`，7 个入口）+ 静态 CSS 几何检查（`scripts/lint-css-geometry.mjs`）+ 五套测试（`test/logic.mjs` / `test/apps-host.mjs` / `test/examples.mjs` / `test/install.mjs` / `test/fresh.mjs` 全新安装）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG，`scripts/docs-check.mjs` 校验文档与实现一致，细节见第 2 条）。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把七条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
 2. **发布前 PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
    **CHANGELOG 完整性**（`npm run changelog`，也已接进 `npm test`）：核对每个 release 区间的提交在 CHANGELOG 里有没有交代。判据分两层——**FAIL 层只放机器能确定判断的事**（每个 tag 有 `## [x.y.z]` 条目 / 条目有必需小节且非空壳 / 顶部版本 == `package.json` == 最新 tag / 版本降序），**WARN 层**才做逐提交关键词匹配。第一版把逐提交匹配写成硬判据，在本仓库产生 17 条假红（提交信息是中文、CHANGELOG 是散文，抽不出英文标识符）——假红会教人忽略闸门，所以降到 WARN，并明说「不等于漏记，也不等于已记载」。`--strict` 才把 WARN 当失败。
 3. **对运行中的 DSH 验真实路由**：`npm run verify:live`（= `node scripts/verify-live.mjs`），用 `--url http://127.0.0.1:<端口>` 指向正在运行的实例，验三组判据——`/git-tree/health` 返回 200 且 `{ok, source, count, error, version}` 形状对；`/git-tree/apps` 返回 200、条数与 health 的 `count` 一致、响应里没有 `target` / `args` / `cwd` 与盘符路径、用户目录；对 `health` / `apps` 发 POST 要 405 且 `allow` 含 GET。DSH 的 Web 载体要签名 cookie，裸打是 401，脚本会按提示让你从 DevTools 复制一条 `dsh-auth-*`，用 `--cookie` 或环境变量 `GITTREE_COOKIE` 传进去（脚本不自造签名）；拿不到 cookie 时 exit 2 = 「测不了」，与「检查失败」的 exit 1 分开。`node scripts/verify-live.mjs --help` 有完整用法。

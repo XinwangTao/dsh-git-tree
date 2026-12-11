@@ -872,3 +872,18 @@ HEAD v1.30.0（已发布版）：preview-load-earlier 在代码里命中 0 次 �
 > **错误处理的第一件事是分清「正常的不存在」与「异常的读不到」。**
 > 把两者混成一个 `catch`，就会把新用户的第一印象变成一句故障提示。
 
+## 43. 一次性的验证不是验证 / A one-off verification is not a verification
+
+**现象**：v1.33.0 的「全新安装」是这样验的 —— 用 Node 直接调 handler，假装没有会话根、没有 `apps.json`，五条路由都给出诚实答案（`/health` 200 且 `ok=true source=example stale=false clientStale=false`、`/apps` 200 `source=example count=3`、`/sessions` 200 `total=0 missing=0 rootAbsent=true`、`stats` 与 `history` 给 404）；再从 GitHub `--depth=1` 深拷一份跑开源用户路径：`npm test` exit 0、271 条断言全过、`PII clean`（37 文件 0 命中）、`test/install.mjs` 通过、没有 `apps.json` 被提交。**全绿，没找到 bug。**
+
+**这批证据证明不了任何未来**：它只证明「那一次、那台机器、那个 HEAD」。说完就散 —— 没有一条命令会在下次有人改坏它时变红。风险小且具体：把 `listSessionDirs` 的 `ENOENT` 分支并回 `missing: true, rootAbsent: false`，全新用户又会看到「1 个会话目录读不到」，而 CI 仍然全绿。**这不是假设** —— v1.33.0 修掉的那个 bug（全新用户看到「1 个会话目录读不到」）在它被修之前一直存在，期间所有测试都是绿的，因为没有任何一条问过「目录不存在时该报什么」。
+
+**为什么值得单独说**：手工验一遍的成本已经付了，把它钉成回归测试只多一个文件（`test/fresh.mjs`，31 条断言，零依赖，已接进 `npm test`）；不做的代价是**同一个 bug 会以「新发现」的身份回来第二次**，而且更像意外 —— 「上次明明是好的」。证据的可复述性比证据本身重要：**一次性的绿是私有的，能重跑的红才是公共的。**
+
+**边界（诚实的覆盖面）**：只覆盖 `ENOENT` / `ENOTDIR` / 存在但为空三档，不覆盖 `EACCES` / `EPERM`（Windows 造无权限目录要改 ACL，风险大于收益）；它把 Host 半边复制进 `mkdtempSync` 沙箱，测的是**磁盘上的代码**，不是当前进程加载的那一份；只覆盖 Host 路由，不覆盖浏览器端面板渲染。
+
+**可复用的判断**：
+
+> **手工验证过一遍，等于没验证过。**
+> 只有当「下次有人改坏它时会有东西变红」，那次验证才算数。
+
