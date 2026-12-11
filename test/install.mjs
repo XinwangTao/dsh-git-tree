@@ -86,6 +86,14 @@ function makeSandbox() {
   return { root, repo, home }
 }
 
+/** 把仓库副本里的某个文件写坏：追加一段永远过不了语法解析的代码。
+ *  只动副本，本仓库的文件不受影响。 */
+function corrupt(repo, name) {
+  const file = join(repo, name)
+  writeFileSync(file, readFileSync(file, 'utf8') + '\n// 故意写坏：未闭合的块 + 非法 token\nif ({\n', 'utf8')
+  return file
+}
+
 /** 在假 home 里造一个 profile（安装器要求 profile 目录与 package.json 已存在）。 */
 function makeProfile(home, name, pkgText) {
   const profileDir = join(home, 'profiles', name)
@@ -358,6 +366,67 @@ sandboxCase(({ repo, home }) => {
     bakFiles(p.profileDir).length === 0
       && readFileSync(join(p.linkPath, 'keep.txt'), 'utf8') === 'do not delete\n',
     JSON.stringify(bakFiles(p.profileDir)))
+})
+
+// ── 12-14. index.js 写坏：装完能加载校验必须拦下来，并回滚干净 ────────────────
+/* v1.14.0 修好了「装不上」，没修「装上了却用不了」：REQUIRED_LINK_FILES 只做 existsSync，
+ * 存在 ≠ 能加载。把副本的 index.js 末尾写坏，安装器必须在回读校验之后用 node --check
+ * 发现它，RESULT=failed 并复用既有回滚（备份还原 + 移除本次链接）。
+ * 否则用户看到的是 RESULT=ok，重启 DSH 后插件整个不加载，面板一片空白。 */
+sandboxCase(({ repo, home }) => {
+  const p = makeProfile(home, 'p-broken-host', fixtureText())
+  const beforeRaw = readFileSync(p.pkgPath, 'utf8')
+  const broken = corrupt(repo, 'index.js')
+  // 先证明副本真的坏了（否则这条用例可能因为「没真写坏」而假绿）
+  const chk = spawnSync(process.execPath, ['--check', broken], { encoding: 'utf8', windowsHide: true })
+  ok('前置：副本里的 index.js 确实有语法错误（node --check 失败）',
+    chk.status !== 0, 'check exit=' + chk.status)
+
+  const r = runInstaller({ repo }, ['--dsh-home', home, '--profile', 'p-broken-host'])
+  const failLine = r.stdout.split(/\r?\n/).filter((l) => l.includes('安装失败')).join(' | ')
+  ok('index.js 语法错误时安装 RESULT=failed（不再报假成功）',
+    r.status !== 0 && r.stdout.includes('RESULT=failed') && !r.stdout.includes('RESULT=ok'),
+    'exit=' + r.status + ' out=' + tail(r.stdout))
+  ok('失败信息提到 index.js 与语法错误（可直接定位到 Host 半边）',
+    /index\.js/.test(r.stdout) && /语法错误|SyntaxError/.test(r.stdout),
+    failLine.slice(0, 200))
+  const afterRaw = readFileSync(p.pkgPath, 'utf8')
+  ok('回滚干净：package.json 与安装前语义一致、目录链接已被移除',
+    JSON.stringify(JSON.parse(beforeRaw)) === JSON.stringify(JSON.parse(afterRaw))
+      && !existsSync(p.linkPath),
+    'pkg同=' + (JSON.stringify(JSON.parse(beforeRaw)) === JSON.stringify(JSON.parse(afterRaw)))
+      + ' link存在=' + existsSync(p.linkPath))
+})
+
+// ── 15-16. index.js 正常：不能被新校验误拦，且成功输出要能自查 ────────────────
+sandboxCase(({ repo, home }) => {
+  const p = makeProfile(home, 'p-check-ok', fixtureText())
+  const r = runInstaller({ repo }, ['--dsh-home', home, '--profile', 'p-check-ok'])
+  ok('index.js 正常时安装仍然 RESULT=ok（新校验不误拦）',
+    r.status === 0 && r.stdout.includes('RESULT=ok') && !r.stdout.includes('RESULT=failed'),
+    'exit=' + r.status + ' out=' + tail(r.stdout))
+  ok('成功输出带可自查的验证提示（/git-tree/health，且不写死端口）',
+    r.stdout.includes('/git-tree/health') && /验证/.test(r.stdout)
+      && !/localhost|127\.0\.0\.1/i.test(r.stdout),
+    r.stdout.split(/\r?\n/).filter((l) => l.includes('/git-tree/health')).join(' | '))
+})
+
+// ── 17. client.js 写坏：故意不拦（边界：只检查 Host 半边）────────────────────
+/* client.js 是浏览器半边，DSH 重启时不会被 Host 加载，坏了由页面加载时才报错；
+ * 它没有「--check 之外」的意义（浏览器边界的语法它自己也未必守得住），
+ * 所以这条断言钉住「只查 index.js」这个契约边界 —— 哪天有人顺手把 client.js 也加进校验，
+ * 这里会红，需要先改契约再改测试。 */
+sandboxCase(({ repo, home }) => {
+  const p = makeProfile(home, 'p-broken-client', fixtureText())
+  corrupt(repo, 'client.js')
+  const r = runInstaller({ repo }, ['--dsh-home', home, '--profile', 'p-broken-client'])
+  ok('client.js 写坏时安装仍 RESULT=ok（只检查 Host 半边，故意不拦浏览器半边）',
+    r.status === 0 && r.stdout.includes('RESULT=ok'),
+    'exit=' + r.status + ' out=' + tail(r.stdout))
+  ok('client.js 写坏也不影响安装结果（链接与依赖照常写好）',
+    existsSync(join(p.linkPath, 'client.js'))
+      && String(JSON.parse(readFileSync(p.pkgPath, 'utf8')).dependencies[PLUGIN_NAME]).startsWith('link:'),
+    p.linkPath)
 })
 
 // ── 收尾哨兵：整轮没碰真 profile ─────────────────────────────────────────────

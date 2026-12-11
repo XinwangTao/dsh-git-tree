@@ -6,6 +6,7 @@
 //
 // 安全策略：改写 profile/package.json 前先备份；写完回读校验；任一步失败就用备份还原。
 
+import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -223,8 +224,51 @@ function printNextSteps() {
   console.log("下一步：");
   console.log("  - 改 client.js 或 apps.json：刷新 DSH 页面即生效（Host 按 mtime 重读）");
   console.log("  - 改 index.js：必须重启 DSH 桌面版");
+  console.log("  - 验证：重启后打开 GitTree 面板；或访问 GET /git-tree/health 看 version（地址随当前 DSH 实例，不写死端口）");
   console.log("  - 回滚安装：node scripts/install.mjs --uninstall");
   console.log("  - 本脚本不执行 pnpm install；DSH 插件服务会自行解析 link 依赖");
+}
+
+// 装完再验一次「装出来的 Host 半边真能加载」：existsSync 只能证明文件在，证明不了能加载
+// （v1.14.0 就是拿「存在」当「可用」栽过一次，这里是同一个错误换了个位置）。
+// 用 `node --check` 而不是 import()，两个理由：
+//   1. --check 只做语法解析、不执行任何代码。安装器去跑插件模块的顶层逻辑是越界的
+//      （那些代码可能读写文件、往 Host 注册东西，副作用不可预期）；
+//   2. import() 会因为缺 DSH 运行时依赖（cordis 等）失败，产生假阴性，把正常安装拦掉。
+// --check 刚好只抓「改坏了 / 复制不完整 / 编码坏了」这一类真实故障，且零副作用。
+// 只查 index.js（Host 半边）：DSH 重启时 Host 会加载它；client.js 是浏览器半边，
+// 由页面加载时才报错，不在「装完用不了」这个失败面上（故意不查，边界由 test/install.mjs 钉住）。
+const CHECK_TIMEOUT_MS = 15000;
+
+function assertHostHalfParses(linkPath) {
+  const entry = join(linkPath, "index.js");
+  const res = spawnSync(process.execPath, ["--check", entry], {
+    encoding: "utf8",
+    timeout: CHECK_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  if (res.error) {
+    throw new Error(
+      `无法完成 index.js 语法校验（node --check 未正常结束）：${res.error.message}\n  ${entry}`,
+    );
+  }
+  if (res.status !== 0) {
+    // stderr 前几行足够定位：文件名:行号 + 出错代码行 + SyntaxError 那一行；堆栈（at ...）一律丢掉
+    const detail = (res.stderr || res.stdout || "")
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd())
+      .filter((line) => line.trim().length > 0 && !/^\s+at\s/.test(line))
+      .slice(0, 4)
+      .map((line) => `  ${line}`)
+      .join("\n");
+    throw new Error(
+      [
+        `Host 半边有语法错误，DSH 重启后会加载失败，请先修好 index.js：${entry}`,
+        detail || "  （node --check 没给出任何输出）",
+      ].join("\n"),
+    );
+  }
+  ok("Host 半边可加载：index.js 通过 node --check（只做语法解析，不执行插件代码）");
 }
 
 function install(opts, paths) {
@@ -334,6 +378,9 @@ function install(opts, paths) {
       throw new Error(`回读校验失败：${linkPath} 里缺少 ${missing.join("、")}，链接没有指向 GitTree 仓库`);
     }
     ok("回读校验通过：依赖、bundles、目录链接均可解析");
+    // 「文件在」之后还要验「能加载」：装一个重启后必然 SyntaxError 的插件没有意义，
+    // 早点失败（RESULT=failed + 回滚）比让用户重启后对着空白面板强。回滚复用下面的 catch。
+    assertHostHalfParses(linkPath);
   } catch (err) {
     fail(`安装失败：${err.message}`);
     if (backup) {
