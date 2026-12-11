@@ -2,6 +2,33 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.24.0] - 2026-12-11
+
+这一版加一个字段：**重试结构**（`retries`）。选它的过程比字段本身重要 —— 7 个「通过」的候选两两比对后只剩 3 个独立信号，所以这一版是**先查冗余、再上屏**。
+
+### Added
+
+- **`GET /git-tree/stats` 新增顶层字段 `retries`**：`{ total, kinds, byCode }` —— `total` 是 `llm/retry` 记录条数，`kinds` 是这个会话出现过几种不同的 `failure.code`，`byCode` 是按 code 的计数（形如 `{ "TRANSPORT": 30, "SERVER": 5 }`）。量到 0 次重试是 `{ total: 0, kinds: 0, byCode: {} }`（量到 0 是 0）；整个字段解不出来（空目录 / 解不动 zstd / 超预算）才是 `null`。
+- **`docs/ARCHITECTURE.md` 新增第 33 节「指标之间也会冗余」**：7 个候选两两比对后只剩 3 个独立信号、三个高危关系（r = 1.000 / 0.992 / 0.958）、v1.22.0 的门槛漏查「vs 已发布指标」，以及修法（`|r| > 0.8` 视为重复）。
+
+### Changed
+
+- **`docs/APPS.md` 的 `/git-tree/stats` 一节补 `retries`**：响应形状、三个键的类型、`byCode` 的口径（不写死枚举、缺 code 只进 `total`）、以及「空对象」与 `null` 的分界。
+- **这一版的维度从「主导失败原因」换成 `retries.kinds`**：前者在 43 个会话里 32 个都是 `TRANSPORT`、只有 2 种取值，做出来永远显示同一个答案，砍掉。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类无硬失败。
+- 文档自检：`CHANGELOG.md` 的 `[1.24.0]` 段含 `### Added` / `### Changed` / `### Verified` 三个小节；`docs/APPS.md` 含 `retries`；`docs/ARCHITECTURE.md` 含「指标之间也会冗余」。
+- **本节不声明「测试通过」**：本版是文档切片，只验证文档自检；并发改动期间没有运行全套测试。
+
+### 已知限制
+
+- **`retries` 统计的是 `llm/retry` 事件**：不含其它类型的失败（如工具失败、传输层重连）。它回答的是「模型调用返工几次」，不是「这个会话总共出了多少错」。
+- **活 Host 仍是 1.18.0，这些新字段在当前运行的实例里还看不到**：插件是软链安装、Host 侧改动不重启不加载，要重启 DSH 才生效（`/git-tree/health` 的 `stale` 会亮）。
+- **普查样本是本机 43 个会话**：4 种 code 的分布换一台机器、换一种网络环境未必成立；它证明的是「本机有区分度」，不是「对所有人都有效」。
+
 ## [1.23.0] - 2026-12-11
 
 ### Added
