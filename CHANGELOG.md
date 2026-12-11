@@ -2,6 +2,34 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.43.0] - 2026-12-12
+
+这一版**不新增指标、不加字段**：修的是一个键盘缺口 —— 会话总览里按 Enter **进不了预览树**。
+
+### Added
+
+- **当前会话按 Enter 的一次性解释条**（`.gt-sessions-selfhint`，`role="status"`）：说明「当前会话本来就在看实时树」，文案中英齐备。只在这一种情况下出现，**下一次按键 / 点行 / 换视图即清**，不写 localStorage。
+- **`docs/ARCHITECTURE.md` 新增第 51 节「静默成功与静默失败长得一样」**：命名超越行为的实例、静默与 bug 同形、可复用判断。
+
+### Changed
+
+- **会话总览的 Enter 改调 `startPreview(id)`**：此前它调 `openSessionRow`，而后者只做 `setSessSel(id)`（把这一行再选中一次）。**键盘用户能选中、能看统计，按 Enter 却进不了预览树 —— 只有鼠标点「看树」按钮能进。** 现在判定抽成纯函数 `sessionsKeyPlan` / `sessionsEnterPlan`：`preview` → `startPreview`、`current` → 给解释条、`none` → 不做事也不 `preventDefault`。
+- **回归**：ArrowDown/ArrowUp/j/k 的语义逐字未变；点一行仍是 `openSessionRow`（只选中 + 清解释条）。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → 三类检查全绿、悬空 0，exit 0（新增第 51 节后重跑仍全绿）。
+- `[1.43.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含第 51 节标题（两条 `node -e`，各 exit 0）。
+- **本节只写文档，不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`。断言数（client 318，+7）与浏览器 21/21 由实现方实测，本节只如实转述，**没有重新跑**。
+
+### 已知限制
+
+- **解释条是一次性的**：下一次按键 / 点行 / 换视图即清，不写 localStorage，刷新后不会保留。
+- **只改了会话总览的 Enter**：事件树的 Enter（`onTreeKeyDown`，等同该行点击、滚到对话）**没有改动**。
+- **Enter 会切到树视图**：`startPreview` 内部 `setViewMode('tree')` 并写偏好，**这是既有行为** —— 键盘按 Enter 会改变你下次打开面板时的默认视图。
+
 ## [1.42.0] - 2026-12-12
 
 这一版**没有新增用户可见功能，也不改任何代码行为** —— 它是一道开发期闸门：把「文档引用了不存在的东西」变成能跑的检查。起因是我在同一周里两次凭记忆编造引用（一份指标名清单、一个根本不存在的先例短语），两次都靠**别人逐项核对源码**才兜住。
