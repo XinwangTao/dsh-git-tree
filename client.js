@@ -305,6 +305,14 @@
       sessionsTrendDown: '减速 -{pct}%',
       sessionsTrendEven: '前后均匀',
       sessionsTrendNote: '后半程每事件的工具调用数 ÷ 前半程（>1 越跑越密，<1 越跑越疏；1 = 前后一样。只描述会话内部变化，不作评价）',
+      /* 值格（v1.52.0）：用户按这三个指标排序时，行上显示的就是这个指标的值。
+       * 只描述比值，不判好坏 —— 三个数没有方向（空隙大可能就是大量思考）。 */
+      sessionsValueEventsPerCall: '事件/调用 {value}',
+      sessionsValueTokenInputPerEvent: '输入/事件 {value}',
+      sessionsValueOutputInputRatio: '输出/输入 {value}',
+      sessionsValueEventsPerCallNote: '事件总数 ÷ 工具调用数（越大 = 调用之间的空隙越大；只描述比值，不作评价）',
+      sessionsValueTokenInputPerEventNote: '输入 token 总数 ÷ 事件数（每件事吃掉多少上下文；token 多不代表坏）',
+      sessionsValueOutputInputRatioNote: '输出 token ÷ 输入 token（这个会话在读还是在写；比值低可能正是对的）',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
       /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释）。
@@ -599,6 +607,13 @@
       sessionsTrendDown: 'slower -{pct}%',
       sessionsTrendEven: 'even throughout',
       sessionsTrendNote: 'tool-call density of the second half ÷ the first half (>1 = denser later, <1 = sparser later, 1 = unchanged; describes change inside the session, not quality)',
+      // Value cell (v1.52.0): while sorting by one of the three new metrics, the row shows that metric's value.
+      sessionsValueEventsPerCall: 'events/call {value}',
+      sessionsValueTokenInputPerEvent: 'in tok/event {value}',
+      sessionsValueOutputInputRatio: 'out/in {value}',
+      sessionsValueEventsPerCallNote: 'total events ÷ tool calls (larger = wider gaps between calls; describes the ratio only, no verdict)',
+      sessionsValueTokenInputPerEventNote: 'input tokens ÷ events (how much context each event consumed; more tokens is not worse)',
+      sessionsValueOutputInputRatioNote: 'output tokens ÷ input tokens (whether the session read or wrote; a low ratio can be exactly right)',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsSelfHint: 'The current session already shows its live tree, so there is nothing to preview here — select another row and press Enter to see that read-only tree',
@@ -1396,6 +1411,102 @@
     if (!(pct > 0)) return t(l, 'sessionsTrendEven');
     return trend > 1 ? t(l, 'sessionsTrendUp', { pct: pct }) : t(l, 'sessionsTrendDown', { pct: pct });
   }
+
+  /* ===== v1.52.0：三个「能排序但看不见值」的新指标上屏（方案 C） =====
+   *
+   * 缺陷：v1.49–v1.51 把 eventsPerCall / tokenInputPerEvent / outputInputRatio 塞进了
+   * SESSION_SORT_KEYS（Host 侧有 sortValue 分支、下拉框有入口），但会话行上**一个像素都没有**
+   * 这三个量 —— 用户按「事件/调用」排序，屏幕上 7 个格子没有一个是这个指标。
+   * 这与 v1.41.0 的 bytes 是同一类缺陷（能排、看不见），本仓库已经记过两次，不许来第三次。
+   *
+   * 为什么不是「直接加三格」（实测，不是估）：
+   *   headless Chromium / 1680 视口 / 本文件真实行 CSS / 最坏文案（meta「记录 999999 · 压缩 9999
+   *   · 工具 99999」= 182px、压力「99.9 /千条」、趋势「加速 +500%」）在 756 档：
+   *     固定格之和 479.1 + 8 个间隙 64 + 左右内边距 20 = 563.1 → 标题格只剩 192.8px
+   *   一个等价宽度的值格实测 90.9px（「事件/调用 999.99」），加一格 = 标题 −98.9px；
+   *   三格 = 标题 −296px → 756 档直接变成一列省略号，400/300 档更不可能（那里标题只剩 237/137）。
+   *   同一次测量里 620 档标题 158.4、560 档 157.0、700 档 136.8 —— 加一格还能站住，三格站不住。
+   *
+   * 所以走「按什么排，就看什么」：一次最多只出一个值格，且**换掉趋势格**而不是叠加：
+   *   · 值格插在趋势格原来的位置（evenness 之后、pressure 之前），同时由
+   *     【.gt-session[data-sortval] .gt-session-trend { display:none; }】把趋势格撤掉
+   *     → 右侧 time/bar/score 的 x 一像素不动；
+   *   · 净增宽 = 90.9 − 56.6 = 34.3px（756 最坏档：标题 192.8 → 158.5，仍 >= 100px）；
+   *   · 为什么挑趋势格让：它是本仓库自己判定「最先可让」的那一格（620 档就已经被 @container
+   *     撤掉），而且它问的是「会话内部越跑越密还是越疏」，与用户此刻问的「每调用多少事件 /
+   *     每事件多少 token / 读写比」不同轴；用户既然换了排序键，就让那一位显示他问的那个数。
+   *
+   * 三档布局纪律（都写死在 CSS 里，test/logic.mjs 有断言）：
+   *   · 值格只在「排序键属于这三个指标」且「值不是 null」时存在 —— 其它 9 个排序键下
+   *     行的 DOM 与 v1.51.0 逐字节一致（没有空占位、没有「—」）；
+   *   · 值格自己一条 @container (max-width: 420px) 降级：400/300 档整格不出现，
+   *     所以那两档的几何与加这一格之前完全相同（实测标题 237.6 / 137.6，一格不动）；
+   *   · 现有 470/500/560/620/680 五档一律不动（620/560/500 是 v1.38.0 的回归断言）。 */
+
+  /** 保留至多 digits 位小数、**不补零**（同 toolEvennessText 的口径：不凭空多报精度）。 */
+  function shortDecimals(value, digits) {
+    let s = value.toFixed(digits);
+    if (s.indexOf('.') >= 0) s = s.replace(/0+$/, '').replace(/\.$/, '');
+    return s;
+  }
+
+  /* 每次工具调用的事件数（Host：eventsPerCall = records ÷ toolCalls，已舍到 2 位小数）。
+   *
+   * 判空一律 typeof + isFinite + **> 0**：Host 侧 toolCalls<=0 / events<=0 时给的就是 null
+   * （eventsPerCallOf 的三个出口），所以「算出来的 0」在数据层不存在 —— 显示 0 只能是把
+   * 「没算出来」画成「零空隙」，与本项目「不伪造 0」的第一原则冲突（同 formatPressure）。
+   * 精度 2 位、不补零：3.456 → 3.46、3.4 → 3.4、3 → 3（3.00 是凭空多报一层精度）。
+   * 文案只描述比值：调用之间的空隙大不大，不判好坏（空隙大可能是大量思考，也可能是重试）。 */
+  function eventsPerCallText(v, lang) {
+    if (typeof v !== 'number' || !isFinite(v) || v <= 0) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsValueEventsPerCall', { value: shortDecimals(v, 2) });
+  }
+
+  /* 每个事件的输入 token（Host：tokenInputPerEvent = 输入 token ÷ 事件数，2 位小数）。
+   *
+   * 判空同 eventsPerCallText（Host 侧 events<=0 或 totalInputTokens<=0 一律 null）：
+   * 「每个事件零 token」是没量到，不是不花上下文，所以 0 不上屏。
+   * 实测这个量跨三个数量级（300 ~ 30000），所以只做 2 位小数、不做「万/k」压缩 ——
+   * 压缩会把 12345.67 与 12345.9 变成同一个「1.2 万」，而这个指标的全部信息就在后几位。
+   * 12345.67 → 「输入/事件 12345.67」（实测这一格最宽 90.9px，见上面 756 档的预算）。 */
+  function tokenInputPerEventText(v, lang) {
+    if (typeof v !== 'number' || !isFinite(v) || v <= 0) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsValueTokenInputPerEvent', { value: shortDecimals(v, 2) });
+  }
+
+  /* 输出/输入 token 比（Host：outputInputRatio = 输出 token ÷ 输入 token，**3 位**小数）。
+   *
+   * 为什么是 3 位而不是 2 位：实测最小值 0.0056（in=52022 / out=373），2 位会压成 0.01，
+   * 近 200 倍的跨度被削掉一截（Host 侧 outputInputRatioOf 的注释里是同一句理由）。
+   * 判空同上：totalInputTokens<=0 或 totalOutputTokens<=0 → null（「没写」不等于「写了 0」）。
+   * 文案只描述「在读还是在写」：比值低可能正是读完长文档只写一句结论，不判好坏。 */
+  function outputInputRatioText(v, lang) {
+    if (typeof v !== 'number' || !isFinite(v) || v <= 0) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsValueOutputInputRatio', { value: shortDecimals(v, 3) });
+  }
+
+  /* 排序键 → 行上那一格的值：**这是方案 C 的核心机制**（纯函数，可直接断言）。
+   *
+   * 只有三个「没有自己格子」的排序键会返回非空串。其余 9 个键（burn / mtime / records /
+   * compactions / toolCalls / bytes / pressure / toolEvenness / callDensityTrend）在行上
+   * 都有各自的固定格，返回空串 = 不额外渲染，行 DOM 与 v1.51.0 完全一致。
+   * 值不是有限正数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，
+   * 不画「—」也不画 0（同 toolEvennessText / formatPressure 的口径）。 */
+  function sessionSortKeyValueText(session, key, lang) {
+    if (!session || typeof session !== 'object') return '';
+    if (key === 'eventsPerCall') return eventsPerCallText(session.eventsPerCall, lang);
+    if (key === 'tokenInputPerEvent') return tokenInputPerEventText(session.tokenInputPerEvent, lang);
+    if (key === 'outputInputRatio') return outputInputRatioText(session.outputInputRatio, lang);
+    return '';
+  }
+
+  /* 值格的悬停说明：三个指标各一句「这个数是怎么算的 + 不判好坏」。
+   * 与 SESSION_SORT_LABELS 一样按排序键索引，渲染处只查一次。 */
+  const SESSION_SORT_VALUE_NOTES = {
+    eventsPerCall: 'sessionsValueEventsPerCallNote',
+    tokenInputPerEvent: 'sessionsValueTokenInputPerEventNote',
+    outputInputRatio: 'sessionsValueOutputInputRatioNote',
+  };
 
   /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
   function relativeTime(ms, nowMs, lang) {
@@ -4151,6 +4262,14 @@
        **低于 480px 只会挤掉标题/溢出，不会自己收窄** —— 见下面 480px 那条媒体查询。
        （v1.38.0 起窄侧栏由 @container 620/560/500 三档接手：侧栏宽 ≠ 视口宽时 @media 不生效。） */
     '.gt-session-trend { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
+    /* 当前排序键的值格（v1.52.0）：只在按 eventsPerCall / tokenInputPerEvent / outputInputRatio
+       排序且该值不是 null 时渲染。它与趋势格同一个位置，但**不同时出现** —— 下面那条
+       [data-sortval] 规则把趋势格撤掉，所以这一格是「换」而不是「加」：
+       756 最坏档实测净增宽 34.3px（值格 90.9 − 趋势 56.6），右侧 time/bar/score 的 x 不动。
+       nowrap 是硬要求（换行会把整行撑高、与相邻行错位，同 bytes/evenness 的口径）。 */
+    '.gt-session-sortval { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
+    /* 换格而不是叠加：有值格的行，趋势格让位（它是 620 档就已经被 @container 撤掉的那一格）。 */
+    '.gt-session[data-sortval] .gt-session-trend { display:none; }',
     /* 未统计（burn=null）：灰色虚线占位，不画彩色分色条，也不写 0 分 */
     '.gt-session-bar[data-level="none"] { box-sizing:border-box; background:transparent; border:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.22)); }',
     '.gt-session-score[data-level="none"] { flex:0 0 auto; font-size:10px; color: var(--dsw-alias-label-tertiary,#8b919c); }',
@@ -4229,6 +4348,11 @@
        470px = 换行门槛（内容 450 + 左右内边距 20）：只在会换行的档位生效，所以默认宽 756 时
        计数格的 overflow 仍是 visible —— 末字右边那 1px 反锯齿不会被裁（实测 756 截图与改前逐像素相同）。 */
     '@container (max-width: 470px) { .gt-sessions-count { min-width:0; overflow:hidden; text-overflow:ellipsis; } }',
+    /* 值格自己的降级点（v1.52.0）：420px 以下是「标题 + 压力 + 色条 + 分」的极窄档
+       （实测 400 档标题 237.6、300 档 137.6），值格实测 90.9px 会把标题压掉 98.9px；
+       那两档用户此刻更需要看清「这是哪个会话」。整格不渲染 → 400/300 档几何与加这一格之前
+       逐像素相同。阈值取 420：400 档必撤，471 档实测标题 308.6（减 98.9 还有 209.7）仍留。 */
+    '@container (max-width: 420px) { .gt-session-sortval { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
     '.gt-tab-title { font-weight:600; }',
   ].join('\n');
@@ -6810,6 +6934,10 @@
              * 空串 → 这一格整段不渲染（不画「—」占位：95.8% 的会话有值，给剩下的画占位
              * 会让零星的空白看起来像坏了）。见 callDensityTrendText 的「1 不写成加速 1.00」。 */
             const trendText = callDensityTrendText(s ? s.callDensityTrend : null, lang);
+            /* 当前排序键的值（v1.52.0，方案 C「按什么排就看什么」）：只有排序键是三个新指标
+             * （eventsPerCall / tokenInputPerEvent / outputInputRatio）且这一行有值时才出格。
+             * 空串 → 整格不渲染：其它 9 个排序键下行的 DOM 与 v1.51.0 逐字节相同。 */
+            const sortValText = sessionSortKeyValueText(s, sessSort, lang);
             const title = s && typeof s.title === 'string' && s.title.trim()
               ? s.title
               : (id ? id.slice(0, 20) : tt('sessionsNoTitle'));
@@ -6821,6 +6949,9 @@
               // 稳定 id：listbox 容器靠 aria-activedescendant 指向它（无选中时容器不渲染该属性）
               id: sessionOptionId(id),
               'data-session': id,
+              /* 有值格的行才带这个属性：CSS 靠它把趋势格撤掉（换格而不是叠加，见 .gt-session-sortval
+               * 上方的注释）。没有值格时属性不渲染 → 行的 DOM/几何与 v1.51.0 完全一致。 */
+              'data-sortval': sortValText ? sessSort : undefined,
               role: 'option',
               'aria-selected': isSel ? 'true' : 'false',
               title: (s && typeof s.project === 'string' && s.project ? s.project + ' · ' : '') + id,
@@ -6857,6 +6988,18 @@
                   'data-gt': 'session-trend',
                   title: tt('sessionsTrendNote'),
                 }, trendText)
+                : null,
+              /* 当前排序键的值格：与趋势格同一个位置，且 CSS 保证两者不同时出现
+               * （.gt-session[data-sortval] .gt-session-trend { display:none; }）。
+               * 所以用户按「事件/调用」排序时，行上那一格就是他正在排的那个数，
+               * 而不是再加一格把标题挤没（756 最坏档净增宽只有 34.3px）。 */
+              sortValText
+                ? h('span', {
+                  className: 'gt-session-sortval',
+                  'data-gt': 'session-sortval',
+                  'data-metric': sessSort,
+                  title: tt(SESSION_SORT_VALUE_NOTES[sessSort]),
+                }, sortValText)
                 : null,
               // 压力 = 每千条记录的压缩次数；pressureHeavy 是唯一一档（>=20），用现有警示色
               pressText
@@ -8001,6 +8144,12 @@
       formatBytesText: formatBytesText,
       toolEvennessText: toolEvennessText,
       callDensityTrendText: callDensityTrendText,
+      // v1.52.0：三个新指标的格式化函数 + 「排序键 → 值格」的机制（方案 C）
+      eventsPerCallText: eventsPerCallText,
+      tokenInputPerEventText: tokenInputPerEventText,
+      outputInputRatioText: outputInputRatioText,
+      sessionSortKeyValueText: sessionSortKeyValueText,
+      SESSION_SORT_VALUE_NOTES: SESSION_SORT_VALUE_NOTES,
       relativeTime: relativeTime,
       SESSION_SORT_KEYS: SESSION_SORT_KEYS,
       SESSION_SORT_LABELS: SESSION_SORT_LABELS,

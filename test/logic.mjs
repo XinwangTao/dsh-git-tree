@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 337;
+const EXTRA_TOTAL = 345;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6168,6 +6168,120 @@ testExtra('337 回归：v1.38.0 的 @container 与 container-type 仍在', () =>
   const list = cssRuleBodies('.gt-sessions-list');
   assert.ok(list.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
     '.gt-sessions-list 丢了 container-type:inline-size');
+});
+
+/* ===== 值格（v1.52.0，方案 C）=============================================
+ * 缺陷回顾：v1.49–v1.51 三个新指标（eventsPerCall / tokenInputPerEvent / outputInputRatio）
+ * 进了 SESSION_SORT_KEYS（能排序、下拉框有入口），但会话行上一个像素都没有它们的值 ——
+ * 与 v1.41.0 的 bytes 是同一类缺陷（能排、看不见）。
+ * 方案 C 的机制：**按什么排，就看什么** —— 排序键属于这三个指标时，行上出一个值格，
+ * 同时把趋势格撤掉（换格，不是叠加），所以一旦排序键变回其它 9 个键，值格整格消失。
+ * 下面守五件事：格式化精度与 null 口径、键→值的映射、值格自己的降级档、换格规则、
+ * 以及「现有 7 个格子一格都没动」的回归。
+ */
+
+/* 338 三个新指标的格式化：null / 0 / 负数 / 非数字 / 坏形状一律空串（绝不画成 0） */
+testExtra('338 值格格式化：null/0/负数/非数字一律空串，绝不画成 0', () => {
+  const bad = [null, undefined, 0, -0.5, -1, NaN, Infinity, -Infinity, '3.42', '', {}, []];
+  bad.forEach((v) => {
+    const label = '值=' + String(v);
+    assert.strictEqual(X.eventsPerCallText(v, 'zh'), '', 'eventsPerCallText 应为空串：' + label);
+    assert.strictEqual(X.tokenInputPerEventText(v, 'zh'), '', 'tokenInputPerEventText 应为空串：' + label);
+    assert.strictEqual(X.outputInputRatioText(v, 'zh'), '', 'outputInputRatioText 应为空串：' + label);
+  });
+  // 空串 = 调用方整格不渲染：不画「—」也不画 0（Host 侧这三个值算不出来时给的就是 null）
+  assert.strictEqual(X.eventsPerCallText(0, 'zh'), '', '0 不是「零空隙」，是没算出来');
+});
+
+/* 339 eventsPerCall：2 位小数、不补零、中英双语 + 缺省 zh */
+testExtra('339 值格 eventsPerCall：2 位小数不补零，中英一致', () => {
+  assert.strictEqual(X.eventsPerCallText(3.456, 'zh'), '事件/调用 3.46');
+  assert.strictEqual(X.eventsPerCallText(33.33, 'zh'), '事件/调用 33.33');
+  // 不补零：3.40 / 3.00 等于凭空多报一层精度（同 toolEvennessText 的口径）
+  assert.strictEqual(X.eventsPerCallText(3.4, 'zh'), '事件/调用 3.4');
+  assert.strictEqual(X.eventsPerCallText(3, 'zh'), '事件/调用 3');
+  assert.strictEqual(X.eventsPerCallText(3.456, 'en'), 'events/call 3.46');
+  assert.strictEqual(X.eventsPerCallText(3.456), '事件/调用 3.46', 'lang 缺省应回落 zh');
+});
+
+/* 340 tokenInputPerEvent：2 位小数，且不做「万/k」压缩（后几位就是这个指标的信息） */
+testExtra('340 值格 tokenInputPerEvent：2 位小数且不压缩成大单位', () => {
+  assert.strictEqual(X.tokenInputPerEventText(336.14, 'zh'), '输入/事件 336.14');
+  assert.strictEqual(X.tokenInputPerEventText(300, 'zh'), '输入/事件 300');
+  assert.strictEqual(X.tokenInputPerEventText(12345.67, 'zh'), '输入/事件 12345.67',
+    '压成「1.2 万」会把 12345.67 与 12345.9 变成同一个数');
+  assert.strictEqual(X.tokenInputPerEventText(336.14, 'en'), 'in tok/event 336.14');
+});
+
+/* 341 outputInputRatio：3 位小数（实测最小 0.0056，2 位会压成 0.01） */
+testExtra('341 值格 outputInputRatio：3 位小数不补零，中英一致', () => {
+  assert.strictEqual(X.outputInputRatioText(0.0056, 'zh'), '输出/输入 0.006', '3 位才留得住低端那一段');
+  assert.strictEqual(X.outputInputRatioText(0.123, 'zh'), '输出/输入 0.123');
+  assert.strictEqual(X.outputInputRatioText(1.14, 'zh'), '输出/输入 1.14');
+  assert.strictEqual(X.outputInputRatioText(0.5, 'zh'), '输出/输入 0.5');
+  assert.strictEqual(X.outputInputRatioText(1.14, 'en'), 'out/in 1.14');
+});
+
+/* 342 机制：排序键 → 值格的那一格（只有三个键会出格，其余 9 个键整格不渲染） */
+testExtra('342 机制：值格只在三个新指标排序键下出现，其余 9 个键不出格', () => {
+  const row = {
+    id: 's1', burn: 90, mtime: 1, records: 10, compactions: 1, toolCalls: 3,
+    bytes: 1024, pressure: 2.5, toolEvenness: 0.5, callDensityTrend: 1.2,
+    eventsPerCall: 3.42, tokenInputPerEvent: 336.14, outputInputRatio: 0.123,
+  };
+  assert.strictEqual(X.sessionSortKeyValueText(row, 'eventsPerCall', 'zh'), '事件/调用 3.42');
+  assert.strictEqual(X.sessionSortKeyValueText(row, 'tokenInputPerEvent', 'zh'), '输入/事件 336.14');
+  assert.strictEqual(X.sessionSortKeyValueText(row, 'outputInputRatio', 'zh'), '输出/输入 0.123');
+  // 其余 9 个键在行上本来就有固定的格子，绝不能再出一个值格（否则同一数字出现两次）
+  X.SESSION_SORT_KEYS.filter((k) => ['eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio'].indexOf(k) < 0)
+    .forEach((k) => assert.strictEqual(X.sessionSortKeyValueText(row, k, 'zh'), '',
+      '排序键 ' + k + ' 已经有自己的格子，不应再出值格'));
+  // 值缺失 / 坏形状 / 未知键 / 空行：一律空串（整格不渲染，不画占位符）
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x' }, 'eventsPerCall', 'zh'), '');
+  assert.strictEqual(X.sessionSortKeyValueText({ eventsPerCall: null }, 'eventsPerCall', 'zh'), '');
+  assert.strictEqual(X.sessionSortKeyValueText(row, 'bogus', 'zh'), '');
+  assert.strictEqual(X.sessionSortKeyValueText(null, 'eventsPerCall', 'zh'), '');
+  assert.strictEqual(typeof X.sessionSortKeyValueText, 'function', '机制函数必须导出给自测');
+});
+
+/* 343 值格自己的降级档：420px 以下整格不出现（400/300 档几何与加这一格之前一致） */
+testExtra('343 值格纳入 @container 降级：420px 以下整格隐藏', () => {
+  const bodies = cssRuleBodies('.gt-session-sortval');
+  assert.ok(bodies.length >= 2, '值格应有基础规则 + @container 降级两条，实际 ' + bodies.length);
+  assert.ok(bodies.some((b) => /flex\s*:\s*0\s+0\s+auto/.test(b)), '值格必须 flex:0 0 auto（不参与伸缩）');
+  assert.ok(bodies.some((b) => /white-space\s*:\s*nowrap/.test(b)), '值格必须 nowrap（换行会撑高整行）');
+  assert.ok(src.includes('@container (max-width: 420px) { .gt-session-sortval { display:none; } }'),
+    '缺 420px 档：400/300 档会被一格 90.9px 的值格吃掉标题');
+});
+
+/* 344 换格而不是叠加：有值格时趋势格让位，且接线写死在渲染处 */
+testExtra('344 换格机制：值格出现时趋势格让位（不叠加）', () => {
+  assert.ok(src.includes('.gt-session[data-sortval] .gt-session-trend { display:none; }'),
+    '缺「有值格则趋势格让位」的规则：那就变成加一格，756 档标题会被挤掉 98.9px');
+  assert.ok(src.includes("'data-sortval': sortValText ? sessSort : undefined"),
+    '行上没有 data-sortval 接线，上面的规则永远不会命中');
+  assert.ok(src.includes("className: 'gt-session-sortval'"), '渲染处没有值格');
+  assert.ok(src.includes("'data-metric': sessSort"), '值格缺少 data-metric（看不出这一格是哪个指标）');
+});
+
+/* 345 回归：现有 7 个格子一格没动 + 五档 @container 逐字仍在 */
+testExtra('345 回归：现有 7 个格子与五档 @container 逐字仍在', () => {
+  [
+    "className: 'gt-session-meta'",
+    "className: 'gt-session-bytes'",
+    "className: 'gt-session-evenness'",
+    "className: 'gt-session-trend'",
+    "className: 'gt-session-pressure' + (pressHeavy ? ' warn' : '')",
+    "className: 'gt-session-time'",
+    "className: 'gt-session-score'",
+  ].forEach((s) => assert.ok(src.includes(s), '现有格子被删/被改写：' + s));
+  [
+    '@container (max-width: 680px) { .gt-session-bytes { display:none; } }',
+    '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
+    '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
+    '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
+    '@container (max-width: 470px) { .gt-sessions-count { min-width:0; overflow:hidden; text-overflow:ellipsis; } }',
+  ].forEach((s) => assert.ok(src.includes(s), '既有 @container 档被删/被改写：' + s));
 });
 
 if (extraFailures.length) {
