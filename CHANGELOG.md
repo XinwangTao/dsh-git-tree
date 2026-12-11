@@ -2,6 +2,38 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.47.0] - 2026-12-12
+
+这一版**只改文档、不改一行代码**：把一条覆盖率事实补进 `docs/APPS.md` —— `rhythm` / `effectiveness` 对 **96.5% 的会话不产出结论**。此前文档只写了「`count < 6` 时 `trend` 是 `unknown`」，**没写这占多大比例**：读的人会把它当成边角情况，实际它几乎就是常态。
+
+### Added
+
+- **`docs/APPS.md` 的 `rhythm` 一节补「覆盖率」段**：实测本机 200 个会话逐个调 `/git-tree/stats`，**193 个（96.5%）`count < 6`** —— `trend` 一律 `unknown`，`ratio` / `firstAvg` / `secondAvg` 全是 `null`；有真实趋势的只有 7 个（`steady` 3 / `accelerating` 3 / `slowing` 1）。同时写明定性：**这不是「指标坏了」，是「这个会话的压缩次数不够判趋势」**，以及「绝大多数会话根本不会看到这个结论」——这句话是必要信息，否则读者会以为功能没生效。
+- **`docs/APPS.md` 的 `effectiveness` 一节补同一条断口**：同一批会话里 193 个 `verdict` 为 `unknown`、`comparable` 为 `false`；有真实结论的 7 个把四个枚举都覆盖到了（`healthy` 3 / `failing` 2 / `steady` 1 / `churning` 1）。
+- **点名 `successRate` 不受影响**（n=200，每个会话都有值，6 个不同取值 0.5~1，p10 / p50 / p90 都是 `1`）：它不需要 6 次样本，拦成 `unknown` 的是 `startCount < 6` 那条判据 —— 避免把「有成功率」误读成「有结论」。
+- **两节都补上客户端行为**：样本不足时**整条不渲染**、不显示「未知」占位 —— `client.js` 的 `compactionRhythmText`（`count >= 6` 才出文案）与 `compactionEffectText`（`comparable !== true` 返回空串），以及服务端 `index.js` 的 `compactionRhythm` 用的同一阈值。
+
+### Changed
+
+- **只改两个文件**：`docs/APPS.md`、`CHANGELOG.md`；`client.js` / `index.js` / `test/` / `scripts/` / `README.md` / `docs/ARCHITECTURE.md` / `package.json` 一行未动。
+- **不动既有的表格与口径说明**：`rhythm` / `effectiveness` 两张字段表、阈值判据、「`tokenRatio` 与 `rhythm.ratio` 方向相反」那条说明全部原样保留，只在两节末尾**追加**覆盖率段落。
+- **不给建议、不改阈值**：没有写「建议下调到 3 次」或「指标不可用」。阈值 6 是经验值，本版不动代码。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0。
+- `[1.47.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/APPS.md` 含 `96.5%` 与 `193`（两条 `node -e`，各 exit 0）。
+- **只读复核覆盖率**（`node -e` 扫本机会话记录并按 zstd 魔数逐帧解压，不联网、不写盘）：1042 个会话里 **1020 个（97.9%）`compaction/start` 少于 6 条**，与 200 个会话样本的 96.5% 同向；全盘只有 22 个达到 6 次以上。
+- **本节只写文档，不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`。`/git-tree/stats` 的 193/200 与枚举、数值分布由实现方逐个调用实测，本节如实转述，**没有重新逐个调接口**。
+
+### 已知限制
+
+- **覆盖率 3.5%（7/200）是本机快照**：200 个会话来自一台机器的一段用法，换机器、换用法都会浮动；本机全盘 1042 个会话是 **2.1%（22/1042）**有真实值。两个数都不该被当成「产品常数」，只能读成「这个指标对多数会话没有输出」。
+- **`count < 6` 是经验阈值，没有统计检验支撑**：为什么不是 4 或 10，仓库里没有依据可引 —— 它只是「3 次太少、10 次又几乎没有会话够得着」之间的一个取舍，本版没有动它。
+- **`successRate`（有值）与 `verdict`（96.5% 无值）容易被混为一谈**：前者分母是 `compaction/start`、只问「压缩成功没」，每会话都有；后者还要 `tokenRatio`、问的是「压缩有没有用」，需要 ≥6 次可用 token 样本。一个几乎总有、一个几乎总没有，混读会把「没有结论」看成「结论健康」。
+
 ## [1.46.0] - 2026-12-12
 
 这一版**不加功能、不改行为**：把 v1.43.0–v1.45.0 三轮无障碍工作**补进文档**。此前这三轮的用户可感知变化在 `README.md` 里**一个字都没有** —— `Enter` 全文 0 命中，读文档的人会以为只能用鼠标。

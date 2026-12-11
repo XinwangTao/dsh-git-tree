@@ -289,6 +289,12 @@
 - 整个节奏算不出来（会话读不到、解压失败）时 `rhythm` 本身为 `null`，同样不伪造零值。
 - 实测一例：某会话前半程平均 215 条、后半程 299 条，`ratio` 为 0.7 —— 间隔涨了约 39%，但**没到** `slowing` 的阈值，返回的是 `steady`。这也说明它不是「永远报警」的指标。
 
+> **覆盖率：96.5% 的会话不会给出结论。** 实测本机 200 个会话逐个调 `/git-tree/stats`：**193 个（96.5%）`count < 6`** —— `trend` 一律 `unknown`、`ratio` / `firstAvg` / `secondAvg` 全是 `null`；有真实趋势的只有 **7 个**（`steady` 3 / `accelerating` 3 / `slowing` 1，这 7 个的 `ratio` 落在 0.5~9.6）。全盘复核（本机 1042 个会话，只读扫盘）方向一致：**1020 个（97.9%）压缩次数不足 6 次**。
+>
+> **这不是「指标坏了」，是「这个会话的压缩次数不够判趋势」。** 但**绝大多数会话根本不会看到这个结论** —— 这对读文档的人是必要信息，否则会以为功能没生效。
+>
+> 界面在这一点上是**整条不渲染**，不显示「未知」占位：`client.js` 的 `compactionRhythmText` 里 `if (!rhythm || !(num(rhythm.count, 0) >= 6)) return ''`，返回空串即整条不出现。服务端同一条阈值也写死一次：`index.js` 的 `compactionRhythm` 在 `count < 6` 时直接返回 `unknown` + 三个 `null` —— 两边同一口径，改一边等于两边打架。
+
 ### `/git-tree/stats` 的 `effectiveness`
 
 `rhythm` 只回答「压缩得多频繁」，`effectiveness` 回答「压缩有没有用」。两者必须一起看：节奏加速既可能是**上下文真的在涨**（未必是坏事），也可能只是**压缩在空转**（明确是坏事），节奏本身分不出这两种诊断。与 `rhythm` 同一次扫描产出，同样从整份磁盘历史算；会话读不到、解压失败时为 `null`（不伪造零值）。
@@ -319,6 +325,12 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 - `failing` 与 `churning` 的处置不同：前者是压缩开始了却没产出摘要，要看**压缩本身为什么失败**；后者是压缩都成功了、但每次切得越来越少，要看**上下文增长是不是快过了压缩能力**。
 - `comparable: false` 时界面**整行不显示**（不显示「未知」占位）—— 与 `rhythm` 的「样本不足就不猜」同一条原则。
 - 实测一例：约 22 MB 的会话 `successRate` 为 `1`、`rhythm.trend` 为 `accelerating`，单看都正常，但 `tokenRatio` 只有 `0.2`，判 `churning`。同一个指标在约 23.4 MB 的会话上给的是 `healthy`（`tokenRatio` `1.3`，压缩变少、每次切得更多），所以它不是「永远报警」。
+
+> **覆盖率与 `rhythm` 同一条断口：96.5% 的会话判不出结论。** 同一批 200 个会话里 **193 个 `verdict` 为 `unknown`、`comparable` 为 `false`**；有真实结论的只有 7 个，但四个枚举全部出现过（`healthy` 3 / `failing` 2 / `steady` 1 / `churning` 1）。`tokenRatio` / `firstTokens` / `secondTokens` 也只有这 7 个有值（`tokenRatio` 0.3~1.5）。全盘复核（本机 1042 个会话）一致：1020 个（97.9%）`startCount < 6`。
+>
+> **但 `successRate` 不受影响：n=200，每个会话都有值**（6 个不同取值，范围 0.5~1，p10 / p50 / p90 都是 `1`）。它不需要 6 次样本 —— 一次压缩都没开始时按 `1` 算（「没发生」不是「失败」），拦成 `unknown` 的是 `startCount < 6` 这条判据，不是它。所以**「有 `successRate`」不等于「有结论」**：前者只问「压缩成功没」，后者问「压缩有没有用」，后者要更多样本，别把两者混着读。
+>
+> 同样地，`comparable: false` 时界面**整行不渲染**（`client.js` 的 `compactionEffectText` 里 `if (!effect || effect.comparable !== true) return ''`），不显示「未知」占位。这不是缺陷，是与 `rhythm` 同一条「样本不足就不下判断」的原则。
 
 ### `/git-tree/stats` 的 `dispatch`
 
