@@ -1053,3 +1053,27 @@ HEAD v1.30.0（已发布版）：preview-load-earlier 在代码里命中 0 次 �
 > **按下键什么也没变，用户只能猜。**
 > 允许「不做」，但不允许「不说」。
 
+## 52. `all:unset` 会连无障碍一起抹掉 / `all:unset` erases accessibility along with the styling
+
+**现象**：7 个可聚焦元素的焦点**完全不可见** —— 4 个工具条图标按钮（`.gt-app`）、2 处「知道了」（`.gt-apps-notice-close`）、泳道（`.gt-lane`）。键盘用户按 Tab 走一圈，屏幕上没有任何变化，**不知道自己在哪**。实测焦点态 `outline:none 0px` + `box-shadow:none`、`:focus-visible` 已为真、页面背景纯白 —— **不是对比度不够，是根本没有指示**。**根因**：这些类都写着 `all:unset`，却**没有配套的 `:focus` / `:focus-visible`**；修前全仓库只有 1 条 `:focus`、2 条 `:focus-visible`。
+
+**核心论点**：
+
+> `all:unset` 的本意是「我不想继承任何默认样式」。
+> 但浏览器的默认样式里**混着无障碍必需品** —— 焦点轮廓就是其中之一。
+> **你抹掉的是「我觉得丑的那些」，一并抹掉的还有「用户离不开的那些」。**
+
+**为什么长期没被发现**：
+
+> 焦点环**只在用键盘时出现**。鼠标用户永远看不到它，开发者也就不容易想起它。
+> **这个缺陷对「最常测它的人」是不可见的。**
+
+**为什么这批元素特别多**：4 个 `.gt-app` + 2 个「知道了」+ 泳道 + 菜单项（`.gt-app-menu-item`，修复过程中才发现的第 8 个）—— **全是自绘控件**（`div` / `button` + `all:unset` 做成图标按钮），而不是语义化原生控件。
+
+**修法**：给 4 个类补 `:focus-visible { outline:2px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-1px; }`。用 `:focus-visible` 而非 `:focus` —— **鼠标点击不该出环，键盘才该**；`-1px` 让环画在盒内、**不改布局**。
+
+**可复用的判断**：
+
+> **每写一个 `all:unset`，都要问：我刚抹掉了什么？**
+> 至少补一条 `:focus-visible`，并且用真实 `Tab` 走一遍确认它看得见。
+

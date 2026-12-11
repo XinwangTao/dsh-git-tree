@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.44.0] - 2026-12-12
+
+这一版**不新增指标、不加字段**：修的是一个键盘缺口 —— 7 个可聚焦元素**焦点完全不可见**。键盘用户按 Tab 走一圈，屏幕上没有任何变化，也不知道自己在哪。
+
+### Added
+
+- **4 个 `all:unset` 类的 `:focus-visible` 规则**：`.gt-lane` / `.gt-app` / `.gt-apps-notice-close` / `.gt-app-menu-item`，统一 `outline:2px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-1px`。用 `:focus-visible` 而不是 `:focus` —— **鼠标点击不该出环，键盘才该**；`-1px` 让环画在盒内、**不改布局**。
+- **`.gt-app-menu-item` 是修复过程中才发现的第 8 个**：原清单是 7 个元素，它同样 `all:unset`、同样没有焦点规则。
+- **6 条静态 CSS 契约断言**（client **324**，+6）：每个 `all:unset` 的可聚焦类都有 `:focus-visible` / `outline` 不是 `none` / 没有 `:focus { outline:none }` 一刀切 / 用 `var(--dsw-` 变量 / 回归：v1.38.0 的三条 `@container` 仍在。
+- **`docs/ARCHITECTURE.md` 新增第 52 节「`all:unset` 会连无障碍一起抹掉」**：现象、三个论点、修法与可复用判断。
+
+### Changed
+
+- **焦点不可见元素 7 → 0**。四类元素的焦点环由 `none 0px` 变成 `solid 2px`；亮/暗主题对比度 **18.90:1 / 17.45:1**（WCAG 要求 3:1）。
+- **根因不是对比度**：这些类都写着 `all:unset` —— 它连带清除了浏览器默认的焦点轮廓，而这些类**没有配套的 `:focus` / `:focus-visible`**。修前源码里只有 1 条 `:focus`、2 条 `:focus-visible`；**修后 `client.js` 里 `outline:none` 为 0**。
+- **鼠标点击不出环**：点 `.gt-lane` 时 `:focus-visible=False`、`outline none`，与改前一致。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 52 节后重跑仍全绿）。
+- `[1.44.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含第 52 节标题（两条 `node -e`，各 exit 0）。
+- 只读核对（本机 grep 实测）：`client.js` 里 `all:unset` 7 处、`:focus-visible` 规则 6 条、`outline:none` 0 处。
+- **回退验证**（实现方实测）：删掉 4 条规则 → 319/320/322/323 变红。
+- **本节只写文档，不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`。断言数（client 324，+6）与浏览器实测（焦点元素 7 → 0、四类焦点环 `solid 2px`、对比度、鼠标点击不出环、阳性对照未退化）由实现方实测，本节只如实转述，**没有重新跑**。
+
+### 已知限制
+
+- **`@media (forced-colors: active)`（Windows 高对比度）只做到「不显式关掉 outline」**，没在真机上实测像素。
+- **没跑真实读屏器（NVDA / VoiceOver）** —— 只测了 DOM / ARIA 属性与焦点可见性。
+- **`.gt-sessions-list` 有 `role="listbox"` 且行有 `aria-selected`，但没有 `aria-activedescendant`** —— 按方向键时焦点仍在容器上，部分读屏器可能不会播报选中变化（**这是已记录、未修的**）。
+
 ## [1.43.0] - 2026-12-12
 
 这一版**不新增指标、不加字段**：修的是一个键盘缺口 —— 会话总览里按 Enter **进不了预览树**。
