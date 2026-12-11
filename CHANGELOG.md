@@ -4,6 +4,14 @@
 
 ## [1.23.0] - 2026-12-11
 
+### Added
+
+- CI 里两处 `actions/checkout` 显式声明 `fetch-depth: 0` + `fetch-tags: true`，并写明理由（不是优化、是闸门依赖）。
+
+### Changed
+
+- 核对 CI 的方式：不再用 `gh run list --limit 1` 只看最新一条（那通常只是 tag 那趟），改为分别看 `main` 与 `vX.Y.Z` 两条 run。
+
 ### Fixed
 
 - **main 分支的 CI 从 v1.17.0 起每次都红**，而 tag 触发的 CI 每次都绿。根因：`npm test` 里的 `check-changelog-completeness.mjs` 按 tag 切分版本区间，但 `actions/checkout@v4` 默认只取单个 commit、不带 tag。push 到 tag 时那个 tag 恰好在 checkout 里，push 到分支时没有 → 闸门报「仓库里没有任何 tag」并 `exit=2`。修法：两处 checkout 都加 `fetch-depth: 0` + `fetch-tags: true`。
