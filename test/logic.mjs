@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 311;
+const EXTRA_TOTAL = 318;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -5767,6 +5767,135 @@ testExtra('311 体积文案中英齐备、不判好坏，该格 nowrap 且不参
     '体积格必须 flex:0 0 auto（宽度由标题让出，不参与伸缩）。现有规则: ' + bodies.join(' | '));
 });
 
+/* ===== v1.43.0：会话列表 Enter = 只读预览树（当前会话给解释，不再静默无反应） ===== */
+
+/* 计划对象是在 vm 里造的，和本文件不是同一个 realm：assert.deepStrictEqual 会因原型不同而报
+ * 「same structure but not reference-equal」。所以按字段断言（kind / id 都是字符串或 null，跨 realm 安全）。 */
+function planEq(actual, kind, id) {
+  assert.ok(actual && typeof actual === 'object', '计划不是对象: ' + String(actual));
+  assert.strictEqual(actual.kind, kind, 'kind 应为 ' + kind + '，实际 ' + String(actual.kind));
+  const gotId = actual.id === undefined ? null : actual.id;
+  assert.strictEqual(gotId, id, 'id 应为 ' + String(id) + '，实际 ' + String(gotId));
+}
+
+/* 312 Enter 对**非当前会话** → 预览。之前的实现 Enter = openSessionRow = 只 setSessSel，
+ *     键盘用户能选中、能看统计，但永远进不了预览树（那棵树只有鼠标点「看树」能进）。 */
+testExtra('312 非当前会话按 Enter 的计划是 preview（Enter 不再只是「再选一次」）', () => {
+  planEq(X.sessionsEnterPlan({ id: 'sess-other' }, 'sess-current'), 'preview', 'sess-other');
+  // Host 没给当前 sessionId（空串）= 「不存在当前会话」，任何有 id 的行都该能预览
+  planEq(X.sessionsEnterPlan({ id: 'sess-other' }, ''), 'preview', 'sess-other');
+  // 键盘层同一判据（不是两条互不相干的路径）
+  const rows = [{ id: 'sess-current' }, { id: 'sess-other' }];
+  planEq(X.sessionsKeyPlan(rows, 'sess-other', 'Enter', 'sess-current'), 'preview', 'sess-other');
+});
+
+/* 313 当前会话按 Enter → current：不预览自己。这是 startPreview 的既有设计（内部就 return），
+ *     本次**不修改**该设计，只负责把「为什么没反应」说出来。 */
+testExtra('313 当前会话按 Enter 的计划是 current（不预览自己，保留既有设计）', () => {
+  planEq(X.sessionsEnterPlan({ id: 'sess-current' }, 'sess-current'), 'current', 'sess-current');
+  const rows = [{ id: 'a' }, { id: 'sess-current' }];
+  planEq(X.sessionsKeyPlan(rows, 'sess-current', 'Enter', 'sess-current'), 'current', 'sess-current');
+  // 空 id 的行不是「当前会话」（'' === 当前 id 会让每行都变成 current）
+  planEq(X.sessionsEnterPlan({ id: '' }, ''), 'none', null);
+});
+
+/* 314 「有可见反馈」不能靠嘴说：解释条必须是真节点、有 role=status、文本非空；
+ *     文案为空时要返回 null（不画空条占位、不空转断言）。 */
+testExtra('314 当前会话按 Enter 的反馈是真节点：status 条 + 非空文案', () => {
+  const fakeH = (type, props, child) => ({ type, props: Object.assign({}, props, { children: child }) });
+  const text = X.STRINGS.zh.sessionsSelfHint;
+  const el = X.sessionsSelfHint(fakeH, text);
+  assert.ok(el && el.type === 'div', '应渲染一个 div 解释条，实际 ' + JSON.stringify(el));
+  assert.strictEqual(el.props['data-gt'], 'sessions-self-hint', '缺少稳定的 DOM 锚点（验收/自测都要能取到）');
+  assert.strictEqual(el.props.role, 'status', '解释条应是 role=status（读屏会念）');
+  assert.ok(el.props.className.indexOf('gt-sessions-selfhint') >= 0, '缺少样式类，实际 ' + el.props.className);
+  assert.strictEqual(el.props.children, text);
+  assert.ok(/\S/.test(el.props.children), '反馈文案不能是空白');
+  // 没有文案 / 没有 h 就不画（宁可不说，也不留一条空条）
+  assert.strictEqual(X.sessionsSelfHint(fakeH, '   '), null);
+  assert.strictEqual(X.sessionsSelfHint(null, text), null);
+});
+
+/* 315 文案中英齐备 —— 面板跟随 lang 切换，缺一种语言就等于对一半用户静默。 */
+testExtra('315 反馈文案中英齐备、都说清「当前会话已经在看实时树」', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    assert.ok(Object.prototype.hasOwnProperty.call(table, 'sessionsSelfHint'), lang + ' 缺少 sessionsSelfHint');
+    assert.strictEqual(typeof table.sessionsSelfHint, 'string', lang + ' 的 sessionsSelfHint 不是字符串');
+    assert.ok(table.sessionsSelfHint.trim().length >= 10,
+      lang + ' 文案太短 / 是空串: ' + JSON.stringify(table.sessionsSelfHint));
+  });
+  assert.ok(/当前会话/.test(X.STRINGS.zh.sessionsSelfHint),
+    'zh 文案没说清是「当前会话」: ' + X.STRINGS.zh.sessionsSelfHint);
+  assert.ok(/current session/i.test(X.STRINGS.en.sessionsSelfHint),
+    'en 文案没说清是 current session: ' + X.STRINGS.en.sessionsSelfHint);
+  // t() 真能取到（键名写错时 t() 会回落成键名本身，上面两条正则就抓不到）
+  assert.strictEqual(X.t('zh', 'sessionsSelfHint'), X.STRINGS.zh.sessionsSelfHint);
+  assert.strictEqual(X.t('en', 'sessionsSelfHint'), X.STRINGS.en.sessionsSelfHint);
+});
+
+/* 316 回归保护：v1.42.0 的 ArrowDown/ArrowUp/j/k 语义逐字不变（含首行/末行/未选中边界）。 */
+testExtra('316 回归：ArrowDown/ArrowUp/j/k 的换行语义与 v1.42.0 一致', () => {
+  const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  planEq(X.sessionsKeyPlan(rows, 'a', 'ArrowDown', 'zz'), 'move', 'b');
+  planEq(X.sessionsKeyPlan(rows, 'b', 'ArrowUp', 'zz'), 'move', 'a');
+  planEq(X.sessionsKeyPlan(rows, 'c', 'ArrowDown', 'zz'), 'move', 'c'); // 末行停在末行
+  planEq(X.sessionsKeyPlan(rows, 'a', 'ArrowUp', 'zz'), 'move', 'a'); // 首行停在首行
+  // 没选中时上下都落到第一行（v1.42.0 就是 cur < 0 ? 0 : ...）
+  planEq(X.sessionsKeyPlan(rows, null, 'ArrowDown', 'zz'), 'move', 'a');
+  planEq(X.sessionsKeyPlan(rows, null, 'ArrowUp', 'zz'), 'move', 'a');
+  // j/k 与方向键同义（含大写）
+  planEq(X.sessionsKeyPlan(rows, 'a', 'j', 'zz'), 'move', 'b');
+  planEq(X.sessionsKeyPlan(rows, 'b', 'K', 'zz'), 'move', 'a');
+  // 「当前会话」那条限制只作用于 Enter：它自己的行仍可被上下键选中/穿过去
+  planEq(X.sessionsKeyPlan(rows, 'c', 'ArrowUp', 'c'), 'move', 'b');
+  planEq(X.sessionsKeyPlan(rows, 'c', 'ArrowDown', 'c'), 'move', 'c');
+});
+
+/* 317 没选中行时按 Enter：不做事、不抛（也不能「顺手预览第一个」）。 */
+testExtra('317 Enter 在没有选中行时不做事、不抛', () => {
+  const rows = [{ id: 'a' }, { id: 'b' }];
+  planEq(X.sessionsKeyPlan(rows, null, 'Enter', 'a'), 'none', null);
+  planEq(X.sessionsKeyPlan(rows, 'not-in-list', 'Enter', 'a'), 'none', null);
+  planEq(X.sessionsKeyPlan([], null, 'Enter', 'a'), 'none', null);
+  planEq(X.sessionsKeyPlan(null, 'a', 'Enter', 'a'), 'none', null);
+  planEq(X.sessionsEnterPlan(null, 'a'), 'none', null);
+  planEq(X.sessionsEnterPlan({}, 'a'), 'none', null);
+  planEq(X.sessionsEnterPlan({ id: 42 }, 'a'), 'none', null);
+  // 未映射的键既不 move 也不 preview（处理器据此不 preventDefault、不吞键）
+  planEq(X.sessionsKeyPlan(rows, 'a', 'Delete', 'a'), 'none', null);
+});
+
+/* 318 接入断言：纯函数再对，没接进处理器也等于没修。同时锁住 startPreview 的既有设计。 */
+testExtra('318 接入：Enter 走 startPreview、current 分支先 return、不预览当前会话', () => {
+  const start = src.indexOf('const onSessionsKeyDown = function (ev) {');
+  assert.ok(start > 0, '源码里找不到 onSessionsKeyDown');
+  const end = src.indexOf('\n          };', start);
+  assert.ok(end > start, 'onSessionsKeyDown 的范围切不出来');
+  const body = src.slice(start, end);
+  assert.ok(body.indexOf('sessionsKeyPlan(') >= 0, '处理器没走 sessionsKeyPlan（判定与副作用又混在一起）');
+  assert.strictEqual(body.indexOf('openSessionRow'), -1,
+    'Enter 又回到 openSessionRow（= 只重选一次）—— 键盘用户会再次进不了预览树');
+  const iCurrent = body.indexOf("plan.kind === 'current'");
+  const iPreview = body.indexOf('startPreview(plan.id)');
+  assert.ok(iCurrent >= 0, '处理器没有 current 分支（当前会话按 Enter 会静默无反应）');
+  assert.ok(iPreview >= 0, '处理器没有 startPreview(plan.id)（Enter 进不了预览树）');
+  assert.ok(iCurrent < iPreview, 'current 分支必须在 startPreview 之前 return，否则会预览当前会话');
+  assert.ok(body.indexOf('setSessSelfHint(true)') > iCurrent, 'current 分支没有点亮解释条');
+  assert.ok(body.indexOf("if (plan.kind === 'none') return;") >= 0,
+    '未识别的情况必须先 return（否则空列表/未选中也会 preventDefault 吞键）');
+  // 面板真的把解释条画出来（有函数没人调 = 用户看不到）
+  assert.ok(src.indexOf("? sessionsSelfHint(h, tt('sessionsSelfHint'))") >= 0,
+    '面板没有渲染 sessionsSelfHint —— 反馈永远看不见');
+  // startPreview 的两条既有设计没被这次改动顺手改掉
+  assert.ok(src.indexOf('if (sid === sessCurrentId) return;') >= 0,
+    'startPreview 丢了「不预览当前会话」的保护');
+  assert.ok(src.indexOf("setViewMode('tree')") >= 0, 'startPreview 丢了切到树视图');
+  // 鼠标路径回归：点「看树」按钮仍接 startPreview
+  assert.ok(src.indexOf('onOpen: startPreview') >= 0, '「看树」按钮的 onOpen 不再接 startPreview');
+  // 反馈不许用阻塞式对话框
+  assert.strictEqual(/\b(alert|confirm)\s*\(/.test(src), false, '不许用 alert/confirm 做反馈');
+});
 if (extraFailures.length) {
   console.error('FAIL extras ' + extraPassed + '/' + EXTRA_TOTAL);
   extraFailures.forEach((f) => console.error(' - ' + f));

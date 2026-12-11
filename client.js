@@ -296,9 +296,10 @@
       sessionsTrendNote: '后半程每事件的工具调用数 ÷ 前半程（>1 越跑越密，<1 越跑越疏；1 = 前后一样。只描述会话内部变化，不作评价）',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
-      /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释），
-       * 所以 Enter 实际只能「选中并看这个会话的派发结构」。承诺一个做不到的动作比不承诺更糟，
-       * 文案改成它真正做的事。 */
+      /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释）。
+       * v1.43.0 起 Enter = 只读预览这一行的会话（startPreview），不承诺切换；当前会话按 Enter
+       * 不会预览自己（那是设计），必须给这句解释 —— 静默无反应会让用户以为键盘坏了。 */
+      sessionsSelfHint: '当前会话本来就在看实时树，不用预览自己 —— 选别的会话再按 Enter 就能看那棵只读树',
       /* 为什么明说「少于 3 次不显示」：实测本机 80 个会话里有 71 个（89%）根本没派发过，
        * 选中后整条派发摘要不渲染。不给解释的话，用户分不清是「这个会话没派发」
        * 还是「功能坏了」。空白本身没错（样本不足就不猜），但**空白需要被解释**。 */
@@ -583,6 +584,7 @@
       sessionsTrendNote: 'tool-call density of the second half ÷ the first half (>1 = denser later, <1 = sparser later, 1 = unchanged; describes change inside the session, not quality)',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
+      sessionsSelfHint: 'The current session already shows its live tree, so there is nothing to preview here — select another row and press Enter to see that read-only tree',
       sessionsFoot: 'Click a row for its dispatch stats · sessions with fewer than 3 dispatches show none',
       sessionsNoTitle: '(untitled)',
       sessionsUncounted: 'not measured',
@@ -1144,6 +1146,61 @@
         if (typeof o.onOpen === 'function') o.onOpen(id);
       },
     }, label);
+  }
+
+  /** 会话列表 Enter 的判定（纯函数）：把「选中哪一行 + 是不是当前会话」压成三种决定。
+   * 键盘处理器只做副作用，判断全在这里（自测能直接断言，不用伪造 DOM 事件）：
+   *  · 'preview' —— 非当前会话：进只读预览树（startPreview）
+   *  · 'current' —— 当前会话：**不预览自己**（startPreview 内部就会 return，这是既有设计，不改），
+   *                 但必须给一句解释，否则按键看着像坏了（v1.33.0：错误的解释比不解释更糟，
+   *                 而这里原本属于「不解释」——同样不行）
+   *  · 'none'    —— 没有可用 id：什么都不做，也不抛 */
+  function sessionsEnterPlan(session, currentId) {
+    const id = session && typeof session.id === 'string' ? session.id : '';
+    if (!id) return { kind: 'none', id: null };
+    const cur = typeof currentId === 'string' ? currentId : '';
+    if (cur && id === cur) return { kind: 'current', id: id };
+    return { kind: 'preview', id: id };
+  }
+
+  /** 会话列表的键盘判定（纯函数，副作用留给调用方）。键位与 v1.42.0 逐字一致：
+   * ArrowDown/j 下一行、ArrowUp/k 上一行、Enter 打开；没选中（cur < 0）时上下都落到第一行。
+   * 返回 kind：'move'（换选中行，id 可能为 null = 行没有字符串 id）/ 'preview' / 'current' /
+   * 'none'（不处理：未映射的键、空列表、没有选中行时的 Enter）。
+   * 为什么要这一层：旧代码把三件事（找行、改选中、按 Enter 打开）全塞在事件处理器里，
+   * 只能靠静态断言「源码里有没有这行」来测；抽出来之后行为本身可断言。 */
+  function sessionsKeyPlan(rows, selId, key, currentId) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) return { kind: 'none', id: null };
+    let cur = -1;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] && list[i].id === selId) { cur = i; break; }
+    }
+    const k = typeof key === 'string' ? key : '';
+    const rowId = function (row) {
+      return row && typeof row.id === 'string' ? row.id : null;
+    };
+    if (k === 'ArrowDown' || k === 'j' || k === 'J') {
+      return { kind: 'move', id: rowId(list[cur < 0 ? 0 : Math.min(list.length - 1, cur + 1)]) };
+    }
+    if (k === 'ArrowUp' || k === 'k' || k === 'K') {
+      return { kind: 'move', id: rowId(list[cur < 0 ? 0 : Math.max(0, cur - 1)]) };
+    }
+    if (k === 'Enter' && cur >= 0) return sessionsEnterPlan(list[cur], currentId);
+    return { kind: 'none', id: null };
+  }
+
+  /** 当前会话按 Enter 的那条解释（纯函数：只吃 h + 已经翻好的文案）。返回 null 时不渲染 ——
+   * 不画一条空提示占位。不用 alert/confirm（阻塞式），也不常驻：调用方在下一次已知操作时清掉。 */
+  function sessionsSelfHint(h, text) {
+    if (typeof h !== 'function') return null;
+    const body = String(text == null ? '' : text).trim();
+    if (!body) return null;
+    return h('div', {
+      className: 'gt-sessions-selfhint',
+      'data-gt': 'sessions-self-hint',
+      role: 'status',
+    }, body);
   }
 
   /** 燃烧分档：<34 低 / <67 中 / 其余高（决定色条颜色）。
@@ -3994,6 +4051,10 @@
     '.gt-sessions-state { flex:1 1 auto; display:flex; align-items:center; justify-content:center; padding:12px 16px; text-align:center; font-size:11.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
     '.gt-sessions-state[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
     '.gt-sessions-note { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-state-warn-label,#f59e0b); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
+    /* 当前会话按 Enter 的那句解释（v1.43.0）：不是错误，别借用警告色。
+       只在下一次已知操作前存在（换行 / 预览别的会话 / 点行都清掉），不常驻 —— 常驻提示条
+       会把列表挤下去，用户还会以为它永远不会消失。min-width:0 + overflow-wrap 是 flex 项纪律。 */
+    '.gt-sessions-selfhint { flex:0 0 auto; min-width:0; margin:4px 10px 0; padding:4px 8px; border-radius:6px; border:1px solid rgba(56,189,248,.45); background: rgba(56,189,248,.12); color: var(--dsw-alias-label-primary,#e5e7eb); font-size:11px; line-height:1.45; overflow-wrap:anywhere; }',
     '.gt-sessions-dispatch { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-label-secondary,#6b7280); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
     /* 每轮调用数：独立一行（派发摘要只在样本够时才出，并进去会把这个指标一起藏掉）。
        两条同时出现时并成一块，不叠两条虚线。 */
@@ -4395,6 +4456,12 @@
           const sessSelState = React.useState(null);
           const sessSel = sessSelState[0];
           const setSessSel = sessSelState[1];
+          /* 「当前会话按 Enter」的那一句解释（见 sessionsSelfHint）：只在这一种情况下为 true。
+           * 不常驻 —— 下一次已知操作（换行 / 预览别的会话 / 点行）就清掉，见 onSessionsKeyDown /
+           * openSessionRow。为什么不用 alert：阻塞式对话框会打断键盘流，且浏览器里还带焦点陷阱。 */
+          const sessSelfHintState = React.useState(false);
+          const sessSelfHint = sessSelfHintState[0];
+          const setSessSelfHint = sessSelfHintState[1];
           /* 一次 /stats 拿到的会话级指标：{ id, dispatch, callsPerTurn, retries } 或 null。带上 id 是为了
            * 换行时旧会话的数字不会冒充新会话的（拿到的 id 不一致就整条不显示）。
            * callsPerTurn / retries 都是同一次请求的顶层字段，新老 Host 差别就在这里：老 Host
@@ -6438,6 +6505,8 @@
           const openSessionRow = function (session) {
             const id = session && typeof session.id === 'string' ? session.id : '';
             setSessSel(id || null);
+            // 用户下一次操作了：上一次「当前会话不用预览」的解释随之消失，不常驻
+            setSessSelfHint(false);
           };
 
           /* 「看树」= 只读预览另一个会话（**不切会话**）。点了才发一次 /history 请求，
@@ -6495,34 +6564,33 @@
             })
             : null;
 
-          /* 会话视图键盘：j/k（与树视图一致）+ Enter 打开；输入框 / 下拉聚焦时不吞键。 */
+          /* 会话视图键盘：j/k（与树视图一致）+ Enter 看树；输入框 / 下拉聚焦时不吞键。
+           * 判定全部在 sessionsKeyPlan（纯函数，test/logic.mjs 直接断言），这里只做副作用：
+           *  · move    → 换选中行（v1.42.0 的 ArrowUp/ArrowDown 行为，逐字不变）
+           *  · preview → startPreview(id)：进只读预览树（截到 v1.42.0，Enter 只重选一下，
+           *              键盘用户根本进不了预览树 —— 这次修的就是它）
+           *  · current → 不预览自己（startPreview 内部就 return），改成给一句可见解释
+           *  · none    → 什么都不做（未映射的键 / 空列表 / 没选中时的 Enter），不 preventDefault */
           const onSessionsKeyDown = function (ev) {
             const target = ev && ev.target;
             const tag = target && target.tagName;
             if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
               || (target && target.isContentEditable)) return;
             if (!sessVisible.length) return;
-            let cur = -1;
-            for (let i = 0; i < sessVisible.length; i += 1) {
-              if (sessVisible[i] && sessVisible[i].id === sessSel) { cur = i; break; }
-            }
-            const key = ev && ev.key;
-            if (key === 'ArrowDown' || key === 'j' || key === 'J') {
-              ev.preventDefault();
-              const next = sessVisible[cur < 0 ? 0 : Math.min(sessVisible.length - 1, cur + 1)];
-              if (next) setSessSel(typeof next.id === 'string' ? next.id : null);
+            const plan = sessionsKeyPlan(sessVisible, sessSel, ev && ev.key, sessCurrentId);
+            if (plan.kind === 'none') return;
+            ev.preventDefault();
+            // 任何一次被识别的键都先撤掉上一次的解释条：它只描述「刚才那一下」
+            setSessSelfHint(false);
+            if (plan.kind === 'move') {
+              setSessSel(plan.id || null);
               return;
             }
-            if (key === 'ArrowUp' || key === 'k' || key === 'K') {
-              ev.preventDefault();
-              const prev = sessVisible[cur < 0 ? 0 : Math.max(0, cur - 1)];
-              if (prev) setSessSel(typeof prev.id === 'string' ? prev.id : null);
+            if (plan.kind === 'current') {
+              setSessSelfHint(true);
               return;
             }
-            if (key === 'Enter' && cur >= 0) {
-              ev.preventDefault();
-              openSessionRow(sessVisible[cur]);
-            }
+            startPreview(plan.id);
           };
 
           // 统计字段为 null 时显示「—」（Host 没解出来就是没解出来，不显示成 0）
@@ -6702,6 +6770,11 @@
                 'data-gt': 'sessions-empty',
                 'data-state': sessNotice.kind,
               }, sessNotice.text)
+              : null,
+            /* 当前会话按 Enter：不预览自己（startPreview 的设计），但必须解释为什么。
+             * 只在这一种情况下出现，下一次已知操作就清掉（不是常驻占位，也不用 alert）。 */
+            sessSelfHint
+              ? sessionsSelfHint(h, tt('sessionsSelfHint'))
               : null,
             sessVisible.length
               ? h('div', {
@@ -6900,6 +6973,8 @@
                   const next = sessionsOpen ? 'tree' : 'sessions';
                   setViewMode(next);
                   writeViewKey(prefsStorage(), next);
+                  // 换视图 = 用户已经走开了：上一次「当前会话不用预览」的解释不能跟着带过去
+                  setSessSelfHint(false);
                   // 打开时把当前搜索词直接交给 Host：第一次请求就不用旧的 q
                   if (next === 'sessions') setSessQuery(query.trim());
                 },
@@ -7726,6 +7801,10 @@
       previewBannerText: previewBannerText,
       previewNoteText: previewNoteText,
       previewOpenRow: previewOpenRow,
+      // 会话列表键盘（v1.43.0）：Enter 看树 / 当前会话只给解释；三个纯函数给自测直接打
+      sessionsEnterPlan: sessionsEnterPlan,
+      sessionsKeyPlan: sessionsKeyPlan,
+      sessionsSelfHint: sessionsSelfHint,
       PREVIEW_PAGE_LIMIT: PREVIEW_PAGE_LIMIT,
       // 预览会话的往回翻页（previewPage 的合并/隔离/文案）：纯函数给自测直接打
       previewPageOf: previewPageOf,
