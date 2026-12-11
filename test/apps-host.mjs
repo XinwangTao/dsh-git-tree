@@ -1472,6 +1472,150 @@ ok('stats 的 session 里也有 eventsPerCall=5（与清单同一份投影）',
   percallStats.status === 200 && (percallStats.body.session || {}).eventsPerCall === 5,
   JSON.stringify((percallStats.body || {}).session))
 
+// ===== 每个事件的输入 token tokenInputPerEvent = 输入 token 总数 ÷ 事件总数 =====
+/* 为什么单独造一组：已发布的指标没有一条回答「同一件事花了多少上下文」——
+ * records / toolCalls / bytes 是总量，pressure / toolEvenness / callDensityTrend / eventsPerCall
+ * 看的是「怎么分布」与「空隙多大」。这一条问的是「每件事吃掉了多少 token」：同样是 1000 个事件，
+ * 有的每个事件只花 300 输入 token（消息都短），有的花 3000（每次都在读长文档）。
+ * token 多**不代表坏**（可能正是在读长文档），所以测试只钉公式与 null 边界，不判好坏。
+ * ⚠️ token 字段不在 data.* 下，而在 data.usage.*（实测 1053 个真实会话里全部落在
+ *    assistant/message 的 data.usage.inputTokens 上；data.inputTokens 命中 0 个）。
+ * 全部纯 .jsonl（不依赖 zstd，Node 20 上也能跑），把公式与 null 边界钉死：
+ *   tok-fixed     10 条事件 / usage 合计 1000      → 100
+ *   tok-round      3 条事件 / usage 合计  100      → 33.33（2 位小数，不是 33.3 / 33）
+ *   tok-string    10 条事件 / 字符串 '500' + 数字 300 → 30（字符串那条跳过；若被计入会是 80）
+ *   tok-zerotok    5 条事件 / usage.inputTokens 全 0 → null（分子为 0，不是「零上下文」）
+ *   tok-nousage   10 条事件 / 整份没有任何 usage     → null（不是 0）
+ *   tok-noevents   0 条事件                        → null（分母为 0） */
+const TOK_ROOT = join(FIXTURE_DIR, 'sessions-tokenperevent')
+const TOK_PROJECT = join(TOK_ROOT, '--tokenperevent-project--')
+/** 带 usage 的 assistant/message：token 字段就挂在这个 data.usage 下。 */
+const usageRecord = (inputTokens) => ({ type: 'assistant/message', data: { usage: { inputTokens } } })
+/** 占位事件：同样计入 records（分母是**事件总数**，不是消息数）。 */
+const stepRecord = () => ({ type: 'step/start', data: {} })
+const tokCalls = (n) => Array.from({ length: n }, () => ({ type: 'tool/call', data: { name: 'pwsh' } }))
+const TOK_SESSIONS = [
+  // 10 条事件 = 2 条 usage(400+600) + 4 次 tool/call + 4 条占位：records=10、toolCalls=4
+  ['tok-fixed', [usageRecord(400), usageRecord(600), ...tokCalls(4), ...Array.from({ length: 4 }, stepRecord)], 6000],
+  // 100 / 3 = 33.3333… → 33.33
+  ['tok-round', [usageRecord(100), stepRecord(), stepRecord()], 5000],
+  // 字符串那条必须被跳过：只累加 300 → 300 / 10 = 30（若把 '500' 当数字会是 80）
+  ['tok-string', [usageRecord('500'), usageRecord(300), ...Array.from({ length: 8 }, stepRecord)], 4000],
+  ['tok-zerotok', [usageRecord(0), ...Array.from({ length: 4 }, stepRecord)], 3000],
+  ['tok-nousage', Array.from({ length: 10 }, stepRecord), 2000],
+  ['tok-noevents', [], 1000],
+]
+mkdirSync(TOK_PROJECT, { recursive: true })
+for (const [id, records, ago] of TOK_SESSIONS) {
+  writePlainSession(join(TOK_PROJECT, id), records, new Date(NOW - ago))
+}
+process.env.GITTREE_SESSIONS_ROOT = TOK_ROOT
+mod.resetSessionsCache()
+
+const tokRes = await call('/git-tree/sessions')
+const tokRows = (tokRes.body || {}).sessions || []
+const tokById = Object.fromEntries(tokRows.map(s => [s.id, s]))
+const tokIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// 115) 字段契约：6 行都**有**这个键（不是缺省 undefined），类型只允许 number|null，且都是 2 位小数
+ok('每行都有 tokenInputPerEvent(number|null) 键，数值都只有 2 位小数',
+  tokRows.length === 6
+  && tokRows.every(s => Object.prototype.hasOwnProperty.call(s, 'tokenInputPerEvent')
+    && (s.tokenInputPerEvent === null || typeof s.tokenInputPerEvent === 'number'))
+  && tokRows.every(s => s.tokenInputPerEvent === null
+    || Math.round(s.tokenInputPerEvent * 100) / 100 === s.tokenInputPerEvent),
+  JSON.stringify(tokRows.map(s => s.id + ':' + s.tokenInputPerEvent)))
+
+// 116) 公式 + 字段路径：usage.inputTokens 合计 1000 / 10 条事件 = 100
+//      （分子读错路径的话这里会是 0 —— 上一轮用 data.inputTokens 猜的时候 1025 个会话 0 命中）
+const tokFixed = tokById['tok-fixed'] || {}
+ok('usage 合计 1000 / 10 条事件 → tokenInputPerEvent === 100（字段取自 data.usage.inputTokens）',
+  tokFixed.records === 10
+  && tokFixed.tokenInputPerEvent === 100,
+  JSON.stringify(tokFixed))
+
+// 117) 关键边界：整份没有任何 usage → null，绝不能是 0（0 读起来是「每个事件零 token」）
+const tokNoUsage = (tokById['tok-nousage'] || {}).tokenInputPerEvent
+ok('没有任何 usage → tokenInputPerEvent === null（不是 0、不是 Infinity）',
+  (tokById['tok-nousage'] || {}).records === 10
+  && tokNoUsage === null
+  && tokNoUsage !== 0
+  && !Object.is(tokNoUsage, Number.POSITIVE_INFINITY),
+  String(tokNoUsage))
+
+// 118) 关键边界：events === 0 → null（分母为 0，比值无定义）
+const tokNoEvents = (tokById['tok-noevents'] || {}).tokenInputPerEvent
+ok('events=0 → tokenInputPerEvent === null（不是 0、不是 Infinity）',
+  (tokById['tok-noevents'] || {}).records === 0
+  && tokNoEvents === null
+  && tokNoEvents !== 0
+  && !Object.is(tokNoEvents, Number.POSITIVE_INFINITY),
+  String(tokNoEvents))
+
+// 119) usage.inputTokens 是字符串 → 跳过该事件（不参与累加，也不抛）
+//      只累加那条 300：300 / 10 = 30；若把 '500' 也算进去会是 80
+ok("usage.inputTokens 是字符串 → 跳过该事件：只累加 300 → 30（不是 80、不抛异常）",
+  tokRes.status === 200
+  && (tokById['tok-string'] || {}).tokenInputPerEvent === 30,
+  JSON.stringify(tokById['tok-string']))
+
+// 120) 2 位小数：100 / 3 = 33.3333… → 33.33（1 位会压成 33.3，整数会压成 33）
+ok('100 / 3 → tokenInputPerEvent === 33.33（2 位小数，不是 33.3 / 33）',
+  (tokById['tok-round'] || {}).tokenInputPerEvent === 33.33,
+  JSON.stringify(tokById['tok-round']))
+
+// 121) 关键边界：usage 全 0 → 分子为 0 → null（不是 0；「没花 token」与「没量到」必须分开）
+ok('usage.inputTokens 全为 0 → tokenInputPerEvent === null（不是 0）',
+  (tokById['tok-zerotok'] || {}).tokenInputPerEvent === null,
+  JSON.stringify(tokById['tok-zerotok']))
+
+/* 122) 公式直测 + Infinity 陷阱。
+ * 为什么必须直测返回值：JSON.stringify(Infinity) 是 'null'，所以「HTTP 响应里是 null」
+ * 分不清是「null」还是「漏出去的 Infinity」。这里直接拿函数返回值判 Object.is。 */
+const tokInf = mod.tokenInputPerEventOf(1000, 0)
+ok('tokenInputPerEventOf：1000/10=100 / 100/3=33.33 / 0=null / 分母 0=null / NaN=null / 字符串=null，且返回值不是 Infinity',
+  mod.tokenInputPerEventOf(1000, 10) === 100
+  && mod.tokenInputPerEventOf(100, 3) === 33.33
+  && mod.tokenInputPerEventOf(1, 1) === 1
+  && mod.tokenInputPerEventOf(0, 10) === null
+  && tokInf === null
+  && !Object.is(tokInf, Number.POSITIVE_INFINITY)
+  && mod.tokenInputPerEventOf(NaN, 10) === null
+  && mod.tokenInputPerEventOf(1000, -1) === null
+  && mod.tokenInputPerEventOf('1000', 10) === null
+  && mod.tokenInputPerEventOf(Number.POSITIVE_INFINITY, 10) === null,
+  JSON.stringify([mod.tokenInputPerEventOf(1000, 10), mod.tokenInputPerEventOf(100, 3),
+    mod.tokenInputPerEventOf(0, 10), tokInf, mod.tokenInputPerEventOf('1000', 10)]))
+
+// 123) 排序键真的生效：降序 100 → 33.33 → 30，三个 null 在末尾（sort 不报错、不 400）
+const tokDesc = await call('/git-tree/sessions?sort=tokenInputPerEvent&order=desc')
+const tokDescIds = tokIds(tokDesc.body)
+ok('sort=tokenInputPerEvent&order=desc：100 → 33.33 → 30，三个 null 在末尾',
+  tokDesc.status === 200
+  && tokDescIds.slice(0, 3).join(',') === 'tok-fixed,tok-round,tok-string'
+  && new Set(tokDescIds.slice(3)).size === 3
+  && tokDescIds.slice(3).every(id => (tokById[id] || {}).tokenInputPerEvent === null),
+  tokDescIds.join(','))
+
+// 124) 关键反例：升序时 null 仍然在末尾（不能被当成最小值排到最前冒充「零上下文」）
+const tokAsc = await call('/git-tree/sessions?sort=tokenInputPerEvent&order=asc')
+const tokAscIds = tokIds(tokAsc.body)
+ok('sort=tokenInputPerEvent&order=asc：30 → 33.33 → 100，null 仍在末尾',
+  tokAscIds.slice(0, 3).join(',') === 'tok-string,tok-round,tok-fixed'
+  && tokAscIds.slice(3).every(id => (tokById[id] || {}).tokenInputPerEvent === null),
+  tokAscIds.join(','))
+
+// 125) 与 eventsPerCall 共存：新指标不能挤掉上一版字段（10 条事件 / 4 次调用 → 2.5）
+ok('tokenInputPerEvent 与 eventsPerCall 同时出现在同一份投影里（100 与 2.5）',
+  tokFixed.tokenInputPerEvent === 100 && tokFixed.eventsPerCall === 2.5,
+  JSON.stringify({ tokenInputPerEvent: tokFixed.tokenInputPerEvent, eventsPerCall: tokFixed.eventsPerCall }))
+
+// 126) /stats 与清单走同一份投影（publicSession），字段不会只在一处出现
+const tokStats = await call('/git-tree/stats?sessionId=tok-fixed')
+ok('stats 的 session 里也有 tokenInputPerEvent=100（与清单同一份投影）',
+  tokStats.status === 200 && (tokStats.body.session || {}).tokenInputPerEvent === 100,
+  JSON.stringify((tokStats.body || {}).session))
+
 // ===== limit 上限 = 200（与扫盘统计上限 SESSIONS_LIMIT 一致） =====
 // 205 个会话：前 3 个有真实统计（mtime 最新，必进前 200），其余 202 个是空目录。
 const CAP_ROOT = join(FIXTURE_DIR, 'sessions-cap')

@@ -409,8 +409,11 @@ const SESSIONS_MAX_OFFSET = 100000
  *  callDensityTrend 与上面几个都不同：它们全是**水平量**（总共多少次、多长），它是**方向量**
  *  （会话内部在加速还是减速）。两个会话可以 toolCalls / records 完全相同，一个在加速一个在减速。
  *  eventsPerCall 补的是「工具调用之间的空隙有多大」：同样是 100 次调用，有的会话中间发生了
- *  300 件事（大量思考 / 消息 / 派发），有的只发生了 110 件（几乎全是工具调用）。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall']
+ *  300 件事（大量思考 / 消息 / 派发），有的只发生了 110 件（几乎全是工具调用）。
+ *  tokenInputPerEvent 补的是**另一个轴**：同样是 1000 个事件，有的每个事件只花 300 输入 token
+ *  （消息都很短），有的花 3000（每次都在读一大坨上下文）。它问的是「同一件事花了多少上下文」，
+ *  实测与本仓库已发布指标的最大 |ρ| 只有 0.0193（与 eventsPerCall 几乎完全正交）。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -483,6 +486,7 @@ function makeSession(id, project, dir, files) {
     toolEvenness: null,
     callDensityTrend: null,
     eventsPerCall: null,
+    tokenInputPerEvent: null,
   }
 }
 
@@ -622,6 +626,37 @@ export function eventsPerCallOf(events, toolCalls) {
   return Math.round(value * 100) / 100
 }
 
+/* ── 每个事件的输入 token tokenInputPerEvent = 输入 token 总数 ÷ 事件总数 ──────
+ * 已发布的指标里没有一条回答「同一件事花了多少上下文」：records / toolCalls / bytes 是总量，
+ * pressure 看压缩频率、toolEvenness 看工具摊得平不平、callDensityTrend 看内部在加速还是减速、
+ * eventsPerCall 看调用之间的空隙有多大 —— 全是「发生了多少件」或「怎么分布」，
+ * 没有一条是「每件事吃掉了多少 token」。
+ *
+ * 语义：同样是 1000 个事件，有的会话每个事件只花 300 输入 token（消息都很短），
+ * 有的花 3000（每次都在读一大坨上下文）。**token 多不代表坏**（可能正是在读长文档），
+ * 所以名字只描述比值，不带任何方向词。
+ *
+ * 分子来自 makeCounter 的同一趟流式扫描（usage.inputTokens 累加），分母是同一趟的 records，
+ * 不需要第二次读盘。
+ *
+ * 边界一律 null，绝不伪造（也不让浮点除零的 Infinity 漏出去）：
+ *  · events <= 0：分母为 0，比值无定义 —— **绝不填 0 或 Infinity**；
+ *  · totalInputTokens <= 0：分子为 0（含「整份会话没有任何 usage」）—— 同上，给 0 等于谎报
+ *    「每个事件零 token」，那是「没量到」不是「不花上下文」；
+ *  · 参数不是有限数（字符串 / NaN / undefined）或算出来不是有限数：算不出来。
+ * 2 位小数：与 callDensityTrend / eventsPerCall 同一个口径（这个量实测跨三个数量级）。
+ */
+export function tokenInputPerEventOf(totalInputTokens, events) {
+  if (!Number.isFinite(totalInputTokens) || !Number.isFinite(events)) return null
+  if (events <= 0) return null
+  if (totalInputTokens <= 0) return null
+  const value = totalInputTokens / events
+  /* 双保险：上面已经挡掉 0 分母，但将来若有人放宽判据，这一行仍然不会把 Infinity 放出去
+   * （JSON.stringify(Infinity) 是 null，漏出去的症状是「静默变成 null」，极难查）。 */
+  if (!Number.isFinite(value)) return null
+  return Math.round(value * 100) / 100
+}
+
 /** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。
  *  字段形状：{ id, project, title, mtime, bytes, records|null, compactions|null, toolCalls|null,
  *  burn|null, pressure|null, pressureHeavy, toolEvenness|null }
@@ -656,6 +691,9 @@ function publicSession(session, burn) {
     /* 每次工具调用的事件数（2 位小数）：同一条 measureSession 一次除法算好。null = 0 次调用
      * （分母无定义）/ 0 条事件 / 没量到 —— 绝不退回 0 或 Infinity。 */
     eventsPerCall: typeof session.eventsPerCall === 'number' ? session.eventsPerCall : null,
+    /* 每个事件的输入 token（2 位小数）：同一条 measureSession 一次除法算好。null = 0 条事件 /
+     * 整份会话没有任何 usage（分子为 0）/ 没量到 —— 绝不退回 0 或 Infinity。 */
+    tokenInputPerEvent: typeof session.tokenInputPerEvent === 'number' ? session.tokenInputPerEvent : null,
   }
 }
 
@@ -877,6 +915,9 @@ function makeCounter() {
     dispatchCalls: [],
     // wait_agent 只数次数：它不产生 tool/result，「空转率」不可测，别去配对。
     waitCalls: 0,
+    /* 输入 token 累计（tokenInputPerEvent 的分子）：只认 data.usage.inputTokens 是真数字的记录。
+     * 分子与分母（records）都来自这一趟扫描，不需要第二遍读盘。 */
+    inputTokens: 0,
     /* 工具名分布 Map<name, count>：toolEvenness 的原料，与 toolCalls 共用同一次解析。
      * 到 measureSession 末尾才折算成一个数，不把 Map 甩进 /sessions 的 200 条清单。 */
     toolNames: new Map(),
@@ -947,6 +988,20 @@ function makeCounter() {
           if (record && typeof record.time === 'number' && data && typeof data.turn === 'number') {
             if (record.type === 'turn/start') acc.turnStarts.push({ turn: data.turn, time: record.time })
             else if (record.type === 'turn/end') acc.turnEnds.push({ turn: data.turn, time: record.time })
+          }
+        } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
+      }
+      /* 输入 token：token 字段不在 data.* 下，而在 **data.usage.***（实测 1053 个会话里
+       * 全部落在 assistant/message 的 data.usage 上：inputTokens / outputTokens / totalTokens /
+       * cacheReadTokens）。子串 'usage' 先挡掉绝大多数行，命中才解析 —— 与上面几条同一趟扫描。
+       * 只收有限数：字符串 / 缺失 / null 一律跳过这一条，不当 0 记账（否则分子被悄悄调小）。 */
+      if (trimmed.includes('usage')) {
+        try {
+          const record = JSON.parse(trimmed)
+          const data = record && typeof record === 'object' ? record.data : null
+          const usage = data && typeof data === 'object' ? data.usage : null
+          if (usage && typeof usage === 'object' && Number.isFinite(usage.inputTokens)) {
+            acc.inputTokens += usage.inputTokens
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
@@ -1529,6 +1584,7 @@ const NO_STATS = {
   retries: null,
   callDensityTrend: null,
   eventsPerCall: null,
+  tokenInputPerEvent: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1587,6 +1643,8 @@ async function measureSession(session, deadline) {
     callDensityTrend,
     // 每次调用的事件数：分子 records / 分母 toolCalls 都是上面那一趟扫描数好的，不再读盘
     eventsPerCall: eventsPerCallOf(counter.records, counter.toolCalls),
+    // 每个事件的输入 token：分子就来自同一趟扫描累加的 usage.inputTokens，分母是 records
+    tokenInputPerEvent: tokenInputPerEventOf(counter.inputTokens, counter.records),
     rhythm,
     effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
     // 派发结构：与 toolCalls 同一次流式扫描里收齐，不额外读盘
@@ -1731,6 +1789,10 @@ function sortValue(session, key, scores) {
   /* 每次调用的事件数：与 publicSession 同一个字段（已经 2 位小数）。null（0 次调用 /
    * 0 条事件 / 没量到）同样交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「零空隙」。 */
   if (key === 'eventsPerCall') return typeof session.eventsPerCall === 'number' ? session.eventsPerCall : null
+  /* 每个事件的输入 token：与 publicSession 同一个字段（已经 2 位小数）。null（0 条事件 /
+   * 整份会话没有 usage / 没量到）同样交给末尾规则 —— 拿 0 顶替会在升序里排最前，
+   * 冒充「零上下文」，而真相是「没量到」。 */
+  if (key === 'tokenInputPerEvent') return typeof session.tokenInputPerEvent === 'number' ? session.tokenInputPerEvent : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }
