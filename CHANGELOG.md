@@ -2,6 +2,52 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.8.0] - 2026-12-11
+
+1.7.0 的「压缩节奏」能看出压缩在加速，但那可能是**上下文真的在涨**（未必是坏事），也可能只是**压缩在空转**（明确是坏事）。两个完全不同的诊断，节奏本身分不出来 —— 它只有间隔，没有收益。这一版补上收益这一维：把成功率、节奏、token 收益三者合起来，判出五个结论。
+
+核心反例是本机一个约 22 MB 的会话：压缩 **100% 成功**、节奏 `accelerating(2.8)`。只看成功率全成功，只看节奏「也许上下文涨得快」。但它的**token 收益比只有 0.2** —— 每次切掉的东西不到早期的一半。**机器在转，没有产出。** 这才是这一版要能说出口的那句话。
+
+实测本机五个大会话，五种结论都出现过，指标有区分度：
+
+| 会话 | 成功率 | 节奏 | token 比 | 结论 |
+| --- | --- | --- | --- | --- |
+| 29.0 MB | 90% | accel 2.4 | 0.7 | steady |
+| 23.9 MB | **60%** | accel 7.6 | 0.4 | **failing**（成功率先触发） |
+| 23.4 MB | 90% | slowing 0.6 | 1.3 | **healthy** |
+| 22.0 MB | **100%** | accel 2.8 | **0.2** | **churning** |
+| 16.5 MB | 50% | steady 1.4 | 1.0 | **failing** |
+
+第三行与第四行是重点：**23.4 MB 是健康的**（压缩变少、每次切得更多），**22.0 MB 是空转的**（压缩全成功、但收益只剩 20%）。这个指标不是「永远报警」。
+
+### Added
+
+- **`compactionEffectiveness(startList, tokenList, rhythm)`**（两个半边各一份，规则完全相同）：返回 `successRate`（summary 数 ÷ start 数，2 位小数）、`tokenRatio`（后半程平均切掉 tokens ÷ 前半程平均值，1 位小数）、`firstTokens` / `secondTokens`、`verdict`（`unknown` / `failing` / `churning` / `healthy` / `steady`）、`comparable`。判据按优先级**命中即止**：`startCount < 6` → `unknown`；`successRate < 0.7` → `failing`；`tokenRatio === null` → `unknown`；节奏 `accelerating` 且 `tokenRatio < 0.7` → `churning`；`tokenRatio >= 1.0` → `healthy`；否则 `steady`。
+- **`/git-tree/stats` 响应新增 `effectiveness`**（Host）：与 `rhythm` 同一次扫描产出，从整份磁盘历史算；会话读不到、解压失败时为 `null`（不伪造零值）。`tokens` 先按 `seq` 升序再切前后两半 —— 多文件拼接时行顺序不保证等于 `seq` 顺序，乱着切会把两半算歪。
+- **`failing` 与 `churning` 分开报**：前者是压缩开始了却没产出摘要，要看**压缩本身为什么失败**；后者是压缩都成功了、但每次切得越来越少，要看**上下文增长是不是快过了压缩能力**。两者的处置方向不同，合成一档就丢失了这条区别。
+
+### Changed
+
+- **文档**：`docs/APPS.md` 路由表补 `/git-tree/stats` 的 `effectiveness`，新增一小节写清六个键、`verdict` 五个取值与优先级、以及「`comparable: false` 时界面不显示（不猜）」；并**明确写出 `tokenRatio` 与 `rhythm.ratio` 方向相反** —— 一个「越大越有效」（第二次/第一次），一个「越大越频繁」（第一次/第二次），各自读起来都是「越大越好」，混用就会读反。`docs/ARCHITECTURE.md` 新增第 15 节「压缩有效性：区分『上下文在涨』与『压缩在空转』」（为什么节奏不够、为什么必须组合三个量、为什么成功率优先级最高、为什么阈值是 0.7 与 1.0）。
+- **版本号**：`package.json` 从 `1.7.0` 升到 `1.8.0`。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.8.0`；`CHANGELOG.md` 含 `[1.8.0]` 段且位于 `[1.7.0]` 之前。
+- 文档自检：`docs/APPS.md` 同时出现 `effectiveness` / `churning` / `comparable` 与六个键名；`docs/ARCHITECTURE.md` 含「压缩有效性：区分」这一节。
+- 本节只记录文档与版本号的改动；`compactionEffectiveness` 的判档、`/stats` 的 `effectiveness` 字段、面板文案这些**运行时行为**属实现侧，不在此声明，也没有为它们编造截图。
+
+### 已知限制
+
+- **阈值是冻结的朴素判断**：0.7 / 1.0 不追求统计显著性，也没有按会话规模分层。要改必须两个半边一起改，否则同一会话在两处会给出不同 `verdict`。
+- **样本不足就不显示**：`startCount < 6` 或算不出 `tokenRatio` 时 `comparable` 为 `false`，界面整行不出现 —— 在 3 次压缩上编一个「有效性」比不显示更糟。
+- **`tokenRatio` 需要可用的 token 数 `>= 6`**：旧 Host 产出的 summary 可能没带 `shadowedTokenCount`，那种会话会落到 `unknown`，不是「收益为 0」。
+- **`successRate` 的 1.0 有两种来源**：一次压缩都没开始时按 1 算（「没发生」不是「失败」），此时由 `startCount < 6` 兜成 `unknown`；把它当「压缩全部成功」的下游要自己再看 `startCount`。
+- **发布流程还差一步**：`npm run changelog` 的 F3 判据要求「CHANGELOG 顶部版本 == `package.json` == 最新 git tag」，本仓库还没有 `v1.8.0` tag，在 tag 打上之前这条会红。
+
+---
+
 ## [1.7.0] - 2026-12-11
 
 1.6.0 让 compaction 行说出了「切掉多少 tokens」—— 但那是**单次快照**。真正说明问题的是**节奏**：压缩一次比一次密，说明上下文正在失控；间隔不变说明还稳得住。这一版把「间隔」接上屏幕，并让 Host 从整份磁盘历史算同一件事。

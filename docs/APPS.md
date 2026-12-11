@@ -212,7 +212,7 @@
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
 | `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&q=<substring>`（全省略 = `burn` / `desc` / 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, sessions[] }` |
-| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm }` |
+| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm, effectiveness }` |
 | `/git-tree/history` | exact | GET | `?sessionId=<id>&before=<seq>&limit=<n>`（`before` 省略 = 最新一页；`limit` 默认 500、最大 2000） | 200 `{ ok, sessionId, nodes[], nextBefore, hasMore, totalRecords, truncated }` |
 
 字段细节：
@@ -222,7 +222,7 @@
 - `/git-tree/health` 的 `version` 读自 `package.json`，读不到时为 `null`；`count` 是本次快照的条目数。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
 - `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。
-- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。
+- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
 - `/git-tree/launch` 成功时 `launched` 形状：`{ app, path }` 或 `{ app, project, path }`（带项目时）。请求里的 `cwd` 必须是绝对且存在的目录，否则被忽略（不报错）。
@@ -262,6 +262,37 @@
 - **`count < 6` 时 `trend` 是 `unknown`，`ratio` / `firstAvg` / `secondAvg` 都是 `null`（不是 0）**：样本不足就不下判断，不拿 3 次压缩编一个趋势。
 - 整个节奏算不出来（会话读不到、解压失败）时 `rhythm` 本身为 `null`，同样不伪造零值。
 - 实测一例：某会话前半程平均 215 条、后半程 299 条，`ratio` 为 0.7 —— 间隔涨了约 39%，但**没到** `slowing` 的阈值，返回的是 `steady`。这也说明它不是「永远报警」的指标。
+
+### `/git-tree/stats` 的 `effectiveness`
+
+`rhythm` 只回答「压缩得多频繁」，`effectiveness` 回答「压缩有没有用」。两者必须一起看：节奏加速既可能是**上下文真的在涨**（未必是坏事），也可能只是**压缩在空转**（明确是坏事），节奏本身分不出这两种诊断。与 `rhythm` 同一次扫描产出，同样从整份磁盘历史算；会话读不到、解压失败时为 `null`（不伪造零值）。
+
+| 键 | 类型 | 含义 |
+| --- | --- | --- |
+| `successRate` | number | `compaction/summary` 条数 ÷ `compaction/start` 条数，保留 2 位小数 |
+| `tokenRatio` | number \| null | 后半程平均切掉 tokens ÷ 前半程平均切掉 tokens，保留 1 位小数 |
+| `firstTokens` | number \| null | 前半程平均切掉 tokens（整数） |
+| `secondTokens` | number \| null | 后半程平均切掉 tokens（整数） |
+| `verdict` | string | `unknown` / `failing` / `churning` / `healthy` / `steady` |
+| `comparable` | boolean | `startCount >= 6` 且 `tokenRatio !== null`；为 `false` 时界面不显示这一行 |
+
+`verdict` 按下面的顺序判，**命中即止**：
+
+```text
+startCount < 6                                    → unknown（样本不足）
+successRate < 0.7                                 → failing（压缩反复失败）
+tokenRatio === null                               → unknown
+rhythm.trend === accelerating && tokenRatio < 0.7 → churning（空转）
+tokenRatio >= 1.0                                 → healthy（收益在升）
+否则                                               → steady
+```
+
+- **`tokenRatio` 与 `rhythm.ratio` 方向相反，这是故意的**：`tokenRatio = 第二次 / 第一次`（`> 1` = 后半程每次切得更多 = 越有效），`rhythm.ratio = 第一次 / 第二次`（`> 1` = 后半程间隔更短 = 更频繁）。两个数各自读起来都是「越大越好」，但一个说的是**有效**、一个说的是**频繁**，别混用。
+- 一次压缩都没开始的会话，`successRate` 按 `1` 算（「没发生」不是「失败」），判据由 `startCount < 6` 兜成 `unknown`。
+- `tokenRatio` 需要可用 token 数 `>= 6` 才计算；前半程平均为 0 时也是 `null`（除不出比，不写 0）。
+- `failing` 与 `churning` 的处置不同：前者是压缩开始了却没产出摘要，要看**压缩本身为什么失败**；后者是压缩都成功了、但每次切得越来越少，要看**上下文增长是不是快过了压缩能力**。
+- `comparable: false` 时界面**整行不显示**（不显示「未知」占位）—— 与 `rhythm` 的「样本不足就不猜」同一条原则。
+- 实测一例：约 22 MB 的会话 `successRate` 为 `1`、`rhythm.trend` 为 `accelerating`，单看都正常，但 `tokenRatio` 只有 `0.2`，判 `churning`。同一个指标在约 23.4 MB 的会话上给的是 `healthy`（`tokenRatio` `1.3`，压缩变少、每次切得更多），所以它不是「永远报警」。
 
 ### `/git-tree/sessions` 的查询参数与 `burn`
 
