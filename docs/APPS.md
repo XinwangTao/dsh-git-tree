@@ -212,7 +212,7 @@
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
 | `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&q=<substring>`（全省略 = `burn` / `desc` / 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, sessions[] }` |
-| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session }` |
+| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm }` |
 | `/git-tree/history` | exact | GET | `?sessionId=<id>&before=<seq>&limit=<n>`（`before` 省略 = 最新一页；`limit` 默认 500、最大 2000） | 200 `{ ok, sessionId, nodes[], nextBefore, hasMore, totalRecords, truncated }` |
 
 字段细节：
@@ -222,7 +222,7 @@
 - `/git-tree/health` 的 `version` 读自 `package.json`，读不到时为 `null`；`count` 是本次快照的条目数。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
 - `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。
-- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。
+- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
 - `/git-tree/launch` 成功时 `launched` 形状：`{ app, path }` 或 `{ app, project, path }`（带项目时）。请求里的 `cwd` 必须是绝对且存在的目录，否则被忽略（不报错）。
@@ -245,6 +245,23 @@
 - `compaction/summary` 的正文（`summary` 字段）**不进入响应**：单条约 9685 字，124 条合计约 1.2 MB，而面板只需要 token 数与区间。
 
 > **这些键可能缺省，缺省不等于 0。** Host 只写它真有的键，**不写 `null`**：老版本 Host 的 `compaction` 节点这四个键一个都没有；`prune` 节点没有 `turn`；配对失败的 summary 兜底节点只有记录自带 `turn` 时才有。消费方必须逐键判空（例如 `typeof node.tokens === 'number'`），不能假定键存在，也不能把缺省当成「切掉了 0 个 token」——那会把「不知道」显示成一个具体的数。
+
+### `/git-tree/stats` 的 `rhythm`
+
+`rhythm` 回答的是**这个会话的压缩在加速还是变慢**，从**整份磁盘历史**算（不是面板窗口），所以它和面板底部那行「压缩节奏」可能给出不同结论 —— 会话越大差得越多。
+
+| 键 | 类型 | 含义 |
+| --- | --- | --- |
+| `count` | number | 参与计算的压缩次数（`compaction/start` 的条数） |
+| `trend` | string | `accelerating` / `steady` / `slowing` / `unknown` |
+| `ratio` | number \| null | 前半程平均间隔 ÷ 后半程平均间隔，保留 1 位小数 |
+| `firstAvg` | number \| null | 前半程平均间隔（条） |
+| `secondAvg` | number \| null | 后半程平均间隔（条） |
+
+- `ratio > 1` 表示后半程压缩得更频繁 = **在加速**：`>= 1.5` 判 `accelerating`，`<= 0.67` 判 `slowing`，中间一律 `steady`。两个阈值是对称的（`1 / 1.5 ≈ 0.67`），1.5 倍以内的变化算「没变」，不在噪声上跳档。
+- **`count < 6` 时 `trend` 是 `unknown`，`ratio` / `firstAvg` / `secondAvg` 都是 `null`（不是 0）**：样本不足就不下判断，不拿 3 次压缩编一个趋势。
+- 整个节奏算不出来（会话读不到、解压失败）时 `rhythm` 本身为 `null`，同样不伪造零值。
+- 实测一例：某会话前半程平均 215 条、后半程 299 条，`ratio` 为 0.7 —— 间隔涨了约 39%，但**没到** `slowing` 的阈值，返回的是 `steady`。这也说明它不是「永远报警」的指标。
 
 ### `/git-tree/sessions` 的查询参数与 `burn`
 

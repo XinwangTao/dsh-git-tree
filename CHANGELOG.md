@@ -2,6 +2,51 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.7.0] - 2026-12-11
+
+1.6.0 让 compaction 行说出了「切掉多少 tokens」—— 但那是**单次快照**。真正说明问题的是**节奏**：压缩一次比一次密，说明上下文正在失控；间隔不变说明还稳得住。这一版把「间隔」接上屏幕，并让 Host 从整份磁盘历史算同一件事。
+
+实测本机三个 23–29 MB 的真实会话，用来看阈值是否有区分度：
+
+| 会话 | 前半程平均间隔 | 后半程平均间隔 | ratio | 判断 |
+| --- | --- | --- | --- | --- |
+| 29 MB | 319 条 | 151 条 | 2.1 | accelerating |
+| 23.9 MB | 117 条 | 19 条 | 6.2 | accelerating |
+| 23.4 MB | 215 条 | 299 条 | 0.7 | **steady（稳定，未达 slowing 阈值）** |
+
+第三行是关键论据：那个会话的间隔涨了约 39%，但**没有**被判成 `accelerating` —— 这个指标不是「永远报警」。要判 `slowing` 得 `ratio <= 0.67`，也就是真的慢一倍半以上；两个阈值是对称的（`1 / 1.5 ≈ 0.67`），1.5 倍以内的变化算「没变」。
+
+### Added
+
+- **`compactionRhythm(seqList)`**（两个半边各一份，规则完全相同）：返回 `count`（压缩次数）、`trend`（`accelerating` / `steady` / `slowing` / `unknown`）、`ratio` / `firstAvg` / `secondAvg`。**`count < 6` 时返回 `unknown` 且三个数值键均为 `null`** —— 样本不足就不下判断，不猜。
+- **面板底部「压缩节奏」**（面板）：新增 `data-gt="compact-rhythm"`，加速时「压缩在加速（间隔 319 → 151 条）」、稳定时「压缩节奏稳定（平均每 234 条）」、变慢时沿用同一句式给前后间隔；加速用警示色，其余用次要文字色。`unknown` 或样本不足时**整行不显示**（不显示「未知」占位）。
+- **迷你火花线**（面板）：节奏文案旁边一条约 120×16 的内联 SVG，每个 compaction 一个竖条 —— 横向位置按该次的 `seq` 铺开，高度按那次切掉的 tokens 归一化；没有 tokens 数据时只画等高低线，表示「这里发生过压缩」。纯装饰（`aria-hidden`）。
+- **`lastDiag` 新增 `compactTrend` 键**（面板）：值即 `trend`，便于排查时直接看判档结果。
+- **`/git-tree/stats` 响应新增 `rhythm`**（Host）：从**整份磁盘历史**算，形状与面板那份同构；算不出来时为 `null`（不伪造零值）。
+
+### Changed
+
+- **文档**：`docs/APPS.md` 路由表补 `/git-tree/stats` 的 `rhythm`，并新增一小节写清形状、`trend` 四个取值、对称阈值，以及「`count < 6` 时是 `unknown`、`ratio` 为 `null`（不是 0）」；`docs/ARCHITECTURE.md` 新增第 14 节「压缩节奏：从快照到趋势」（快照的局限、比值语义、为什么用前后半程对比而不是线性回归、为什么 `count < 6` 不判断、为什么两个半边各算一份）。
+- **版本号**：`package.json` 从 `1.6.0` 升到 `1.7.0`。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `扫描 33 个文件，0 条命中` / `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.7.0`；`CHANGELOG.md` 含 `[1.7.0]` 段且位于 `[1.6.0]` 之前。
+- 文档自检：`docs/APPS.md` 同时出现 `rhythm` / `accelerating` / `unknown`；`docs/ARCHITECTURE.md` 含「压缩节奏：从快照到趋势」。
+- 本节只记录文档与版本号的改动；`compactionRhythm` 的判档、面板文案、火花线、`/stats` 的 `rhythm` 字段这些**运行时行为**属实现侧，不在此声明，也没有为它们编造截图。
+
+### 已知限制
+
+- **样本不足就不显示**：压缩少于 6 次的会话拿不到 `trend`（`/stats` 里是 `unknown`），面板底部也不会出现这一行 —— 这是刻意的：在 3 次压缩上编一个趋势比不显示更糟。
+- **两个半边算的不是同一段历史**：面板只用当前窗口里的压缩事件，`/stats` 用整份磁盘历史。会话越大，同一个会话的两处结论越可能不同；要「整个会话」的判断就看 `/stats`。
+- **间隔的单位是事件条数，不是时间**：`gaps` 是相邻两次压缩相隔多少条事件，不是分钟、也不是 token；会话被修剪后 seq 有缺口，缺口也会被算进间隔。
+- **阈值固定**：0.67 / 1.5 是冻结算法的常量，不能配置。要改必须两个半边一起改，否则同一会话在面板与 `/stats` 上会给出不同判档。
+- **发布流程还差一步**：`npm run changelog` 的 F3 判据要求「CHANGELOG 顶部版本 == `package.json` == 最新 git tag」，本仓库还没有 `v1.7.0` tag，在 tag 打上之前这条会红。
+- **节奏可能把「压缩失败」读成「上下文失控」**：本机实测有会话出现 `compaction/start` 远多于 `compaction/summary`（一个 23.9MB 会话 360 次 start / 227 次 summary，**133 次没有产出摘要，占 37%**）。节奏是按 start 的 seq 算的，所以那种会话的「加速」可能真实含义是「压缩反复失败重试」，而不是「上下文增长更快」。两者的处置完全不同，看到加速时值得再看一眼 `compaction` 行里有没有大量没带 tokens 的条目。
+
+---
+
 ## [1.6.0] - 2026-12-11
 
 1.5.1 修的是「拿不到就报 null」，这一版回答的是**这个插件最初的问题**：会话到底被压缩了多少、每次切掉了什么。到 1.5.1 为止，面板上的 compaction 行只有一个灰色圆点 —— 没有切掉多少、没有切的是哪一段。而这些数据一直躺在磁盘上每一条 `compaction/summary` 里，五个版本没人读。
