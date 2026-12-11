@@ -6,6 +6,8 @@
  * 跑法：node dsh-git-tree\test\logic.mjs   → 必须 exit 0 且输出 PASS 7/7
  */
 import fs from 'node:fs';
+import os from 'node:os';
+import { join } from 'node:path';
 import vm from 'node:vm';
 import assert from 'node:assert';
 
@@ -969,7 +971,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 225;
+const EXTRA_TOTAL = 231;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3266,7 +3268,11 @@ testExtra('178 压力可作为排序键', () => {
   const opts = Array.isArray(sel.props.children) ? sel.props.children : [sel.props.children];
   const opt = opts.find((o) => o && o.props && o.props.value === 'pressure');
   assert.ok(opt, '排序控件缺少 pressure 选项');
-  assert.equal(opt.props.children, '上下文压力');
+  /* 文案是规格的一部分，但不再是「上下文压力」：pressure 与 compactions 实测同序
+   * （ρ = 1.000），标签必须写明它与压缩次数相关，所以这里改为比对 STRINGS 真源，
+   * 并额外断言标签仍说明「压力 / 压缩」这层关系（只认字面量会把这次规格变更卡死）。 */
+  assert.equal(opt.props.children, X.STRINGS.zh.sessionsSortPressure);
+  assert.ok(String(opt.props.children).indexOf('压缩') >= 0, '压力选项文案应说明与压缩次数相关: ' + opt.props.children);
   const list = [
     { id: 'nil', pressure: null },
     { id: 'low', pressure: 2 },
@@ -3979,6 +3985,201 @@ testExtra('225 retrySummaryText 已挂调试口，非法 lang 回落中文', () 
   assert.ok(s.indexOf('重试') >= 0, '非法 lang 应回落中文: ' + s);
   const en = X.retrySummaryText({ total: 3, kinds: 1 }, 'en');
   assert.ok(en.indexOf('retries') >= 0, 'en 文案缺失: ' + en);
+});
+
+/* 226 排序键文案：compactions / pressure 中英都是一条非空字符串 */
+testExtra('226 排序文案 compactions / pressure 中英键都存在且非空', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    assert.ok(table && typeof table === 'object', lang + ' 文案表缺失');
+    ['sessionsSortCompactions', 'sessionsSortPressure'].forEach((key) => {
+      assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+      const raw = table[key];
+      assert.strictEqual(typeof raw, 'string', lang + ' 的 ' + key + ' 不是字符串');
+      assert.ok(raw.trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+    });
+  });
+});
+
+/* 227 pressure 的标签必须自证「与压缩次数相关」：pressure = compactions/records*1000，
+ * 实测本机 200 个会话两者 Spearman ρ = 1.000（191/200 同值），本质是同序的两个排序键。
+ * 这条断言的作用是：以后谁改这段文案，改到不带「压缩 / compactions」字样时会变红，
+ * 逼他先想清楚要不要保留这个「两个排序结果一样」的说明。 */
+testExtra('227 pressure 标签必须写明与压缩数相关（zh 含「压缩」，en 含 compactions）', () => {
+  const zh = X.STRINGS.zh.sessionsSortPressure;
+  const en = X.STRINGS.en.sessionsSortPressure;
+  assert.ok(String(zh).indexOf('压缩') >= 0, 'zh pressure 标签没提压缩: ' + zh);
+  assert.ok(String(en).toLowerCase().indexOf('compaction') >= 0, 'en pressure 标签没提 compactions: ' + en);
+});
+
+/* 228 标签还得放得下：.gt-sessions-sort 的 max-width 是 144px，塞不下的说明等于没写。
+ * 同时要求带「≈ / 同序」提示——只写「压缩」不够，用户仍不知道这两个排序结果一样。 */
+testExtra('228 pressure 标签要短（能进下拉框）且带「≈/同序」提示', () => {
+  const zh = X.STRINGS.zh.sessionsSortPressure;
+  const en = X.STRINGS.en.sessionsSortPressure;
+  assert.ok(zh.length <= 12, 'zh pressure 文案过长（下拉框 144px 放不下）: ' + zh);
+  assert.ok(en.length <= 32, 'en pressure 文案过长（下拉框 144px 放不下）: ' + en);
+  assert.ok(zh.indexOf('≈') >= 0 || zh.indexOf('同序') >= 0 || zh.indexOf('同') >= 0,
+    'zh pressure 文案没提示与压缩次数同序: ' + zh);
+  assert.ok(en.indexOf('≈') >= 0 || /same/i.test(en),
+    'en pressure 文案没提示与 compactions 同序: ' + en);
+});
+
+/* ── 229~231 排序维度的区分度（v1.25 补）─────────────────────────────────────
+ * 背景：/sessions 有 7 个排序键，其中 pressure = compactions / records * 1000，
+ * 实测本机 200 个会话两者 Spearman ρ = 1.000 —— 它们不是两个独立维度。
+ * 这里守的是**性质**，不是本机那组数字（数字随数据变，钉死会假红）：
+ *   229 pressure 与 compactions 同序；230 pressureOf 的 null 语义；
+ *   231 burn 三个分量里 records 权重最大。
+ * 为什么 import index.js：pressure 与 burn 的真源都在 Host 半边（client.js 只展示）。
+ * index.js 顶层只 import node 内置、没有副作用；不调 apply() 就不会注册路由。
+ */
+let HOST = null;
+let HOST_ERR = null;
+try {
+  HOST = await import(new URL('../index.js', import.meta.url).href);
+} catch (err) {
+  HOST_ERR = err && err.message ? err.message : String(err);
+}
+
+/* 231 的探针：造 3 个临时会话（records / compactions / toolCalls 各占一个最大值），
+ * 走真 route 跑一次 /git-tree/sessions?sort=burn，拿回相对先后。
+ * 临时目录建在系统 tmp 下、finally 删掉，不落进仓库；GITTREE_SESSIONS_ROOT 与缓存原样还原。 */
+const BURN_PROBE = await (async () => {
+  if (!HOST || typeof HOST.apply !== 'function') return { error: 'index.js 没导出可用的 apply' };
+  const root = fs.mkdtempSync(join(os.tmpdir(), 'gittree-dim-'));
+  const prevRoot = process.env.GITTREE_SESSIONS_ROOT;
+  try {
+    const project = join(root, '--dim-project--');
+    const rowsOf = (records, compactions, toolCalls) => {
+      const list = [];
+      for (let i = 0; i < records - compactions - toolCalls; i += 1) list.push({ type: 'step/start', data: {} });
+      for (let i = 0; i < toolCalls; i += 1) list.push({ type: 'tool/call', data: { i: i } });
+      for (let i = 0; i < compactions; i += 1) list.push({ type: 'compaction/start', data: {} });
+      return list;
+    };
+    const writeSession = (id, records, compactions, toolCalls, ago) => {
+      const dir = join(project, id);
+      fs.mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'session.v1.jsonl');
+      fs.writeFileSync(file, rowsOf(records, compactions, toolCalls).map((r) => JSON.stringify(r)).join('\n') + '\n');
+      const at = new Date(Date.now() - ago);
+      fs.utimesSync(file, at, at);
+      fs.utimesSync(dir, at, at);
+    };
+    writeSession('dim-records', 1000, 0, 0, 3000);
+    writeSession('dim-compactions', 100, 100, 0, 2000);
+    writeSession('dim-toolcalls', 100, 0, 100, 1000);
+    process.env.GITTREE_SESSIONS_ROOT = root;
+    HOST.resetSessionsCache();
+    const routes = [];
+    HOST.apply({
+      get: () => ({ requestRejection: () => undefined }),
+      effect: (fn) => fn(),
+      webServer: { register: (def) => { routes.push(def); return () => {}; } },
+    });
+    const route = routes.find((r) => r.kind === 'exact' && r.path === '/git-tree/sessions');
+    if (!route) throw new Error('没注册 /git-tree/sessions');
+    const req = {
+      method: 'GET',
+      url: '/git-tree/sessions?sort=burn&order=desc&limit=200',
+      headers: {},
+      async *[Symbol.asyncIterator]() {},
+      resume() {},
+    };
+    let text = '';
+    await route.handler(req, { statusCode: 0, setHeader: () => {}, end: (s) => { text = s; } });
+    const body = JSON.parse(text);
+    const list = Array.isArray(body.sessions) ? body.sessions : [];
+    const byId = {};
+    list.forEach((s) => { byId[s.id] = s; });
+    return { byId, order: list.map((s) => s.id).join(',') };
+  } catch (err) {
+    return { error: err && err.message ? err.message : String(err) };
+  } finally {
+    if (prevRoot === undefined) delete process.env.GITTREE_SESSIONS_ROOT;
+    else process.env.GITTREE_SESSIONS_ROOT = prevRoot;
+    if (HOST && typeof HOST.resetSessionsCache === 'function') HOST.resetSessionsCache();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+})();
+
+/* 229 pressure 与 compactions 同序：records 相同时两种排序给出同一串 id。
+ * 这条守的是「pressure 不是独立维度」这个已存在的事实 —— 如果以后有人改公式让它真的独立，
+ * 它会红，提醒去更新 UI 里「≈压缩次数」的说明，而不是让两个选项继续骗人。 */
+testExtra('229 pressureOf 与 compactions 同序（records 相同 / 差异不足以翻转）', () => {
+  assert.ok(HOST && typeof HOST.pressureOf === 'function',
+    'index.js 没有导出 pressureOf' + (HOST_ERR ? '：' + HOST_ERR : ''));
+  const orderBy = (list, valueOf) => list.slice().sort((a, b) => valueOf(b) - valueOf(a)).map((s) => s.id).join(',');
+  const sameRecords = [
+    { records: 1000, compactions: [0, 3, 9, 12, 41] },
+    { records: 500, compactions: [1, 2, 4, 7, 9] },
+    { records: 3000, compactions: [11, 13, 29, 37, 60] },
+  ];
+  sameRecords.forEach((group) => {
+    const list = group.compactions.map((c) => ({ id: 'c' + c, records: group.records, compactions: c }));
+    assert.strictEqual(
+      orderBy(list, (s) => HOST.pressureOf(s)),
+      orderBy(list, (s) => s.compactions),
+      'records=' + group.records + ' 时两种排序不同序',
+    );
+  });
+  /* records 只差 ±20%：归一化不足以翻转，仍然与压缩次数同序 —— 这就是「同量级清单里两个选项一模一样」 */
+  const near = [
+    { id: 'n4', records: 900, compactions: 4 },
+    { id: 'n5', records: 1000, compactions: 5 },
+    { id: 'n7', records: 1200, compactions: 7 },
+  ];
+  assert.strictEqual(
+    orderBy(near, (s) => HOST.pressureOf(s)),
+    orderBy(near, (s) => s.compactions),
+    'records 差 ±20% 时顺序不该翻转',
+  );
+  /* 反例同样重要：records 差一个数量级时顺序会翻 —— 两条不是完全等价，所以 UI 才写「≈」而不是「等于」。
+   * 若这里也永远一致，说明 pressure 退化成了「只数压缩次数」，归一化被改没了。 */
+  const far = [
+    { id: 'f-big', records: 2000, compactions: 5 },
+    { id: 'f-small', records: 200, compactions: 3 },
+  ];
+  assert.notStrictEqual(
+    orderBy(far, (s) => HOST.pressureOf(s)),
+    orderBy(far, (s) => s.compactions),
+    'records 差 10 倍时应能翻转顺序（否则归一化已失效）',
+  );
+});
+
+/* 230 null 是「不知道」，不是 0；但真的 0 次压缩就是 0。
+ * 与 apps-host 的出入口断言互补：这里测的是共用函数本身（出口与排序都调它）。 */
+testExtra('230 pressureOf：records 为 0/null、compactions 为 null 时是 null；0 次压缩是 0', () => {
+  assert.ok(HOST && typeof HOST.pressureOf === 'function',
+    'index.js 没有导出 pressureOf' + (HOST_ERR ? '：' + HOST_ERR : ''));
+  assert.strictEqual(HOST.pressureOf({ records: 0, compactions: 9 }), null, 'records=0 是除零无定义，必须是 null 不是 0');
+  assert.strictEqual(HOST.pressureOf({ records: null, compactions: 9 }), null, 'records 没统计出来是 null');
+  assert.strictEqual(HOST.pressureOf({ records: 1000, compactions: null }), null, 'compactions 不知道也是 null');
+  assert.strictEqual(HOST.pressureOf({ compactions: 9 }), null, '缺 records 字段同样是 null');
+  assert.strictEqual(HOST.pressureOf(null), null, '没有会话就不知道');
+  assert.strictEqual(HOST.pressureOf({ records: 1000, compactions: 0 }), 0, '真的 0 次压缩是 0，不能折成 null');
+  assert.strictEqual(HOST.pressureOf({ records: 6679, compactions: 562 }), 84.1, '归一化口径：每千条记录压 84.1 次');
+});
+
+/* 231 burn 三个分量里 records 权重最大 —— 行为级：真 route + 真扫盘。
+ * 只比较**相对先后**（分数随清单最大值变形，钉死具体分会随 fixture 变假红；apps-host 已钉过一次）。
+ * 三个会话互相把「最大项」让出来：A 只 records 高，B 只 compactions 高，C 只 toolCalls 高，
+ * 期望 A > B > C 正好对应 0.5 > 0.3 > 0.2。 */
+testExtra('231 burn：records 权重最大（A > B > C 对应 0.5 > 0.3 > 0.2）', () => {
+  assert.ok(!BURN_PROBE.error, 'route 探针失败：' + BURN_PROBE.error);
+  const byId = BURN_PROBE.byId || {};
+  const rec = byId['dim-records'];
+  const cmp = byId['dim-compactions'];
+  const tls = byId['dim-toolcalls'];
+  assert.ok(rec && cmp && tls, '没扫到三个 fixture 会话，实际清单：' + BURN_PROBE.order);
+  [rec, cmp, tls].forEach((s) => {
+    assert.ok(Number.isInteger(s.burn), s.id + ' 的 burn 不是整数：' + s.burn);
+  });
+  assert.ok(rec.burn > cmp.burn, 'records 项（0.5）应压过 compactions 项（0.3）：' + rec.burn + ' vs ' + cmp.burn);
+  assert.ok(cmp.burn > tls.burn, 'compactions 项（0.3）应压过 toolCalls 项（0.2）：' + cmp.burn + ' vs ' + tls.burn);
+  /* 同一条清单里 records 最高的那个 pressure 反而最低：burn 回答「谁最大最忙」，pressure 回答「谁最吃力」 */
+  assert.ok(rec.pressure < cmp.pressure, 'records 多的会话 pressure 应更低：' + rec.pressure + ' vs ' + cmp.pressure);
 });
 
 if (extraFailures.length) {

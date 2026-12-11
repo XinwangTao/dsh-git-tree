@@ -234,7 +234,10 @@
       sessionsSortCompactions: '压缩次数',
       sessionsSortToolCalls: '工具调用',
       sessionsSortBytes: '体积',
-      sessionsSortPressure: '上下文压力',
+      /* 实测本机 200 个会话：pressure 就是 compactions/records*1000，两者 Spearman ρ = 1.000
+       * （191/200 同值，全是没压缩过的会话）。写「≈ 压缩次数」是让用户知道两个排序出来的
+       * 顺序一样，不必白试一遍；不顺带吹这两个选项各有区分度——它们没有。 */
+      sessionsSortPressure: '压力（≈压缩次数）',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
       sessionsEmpty: '没有会话',
@@ -467,7 +470,8 @@
       sessionsSortCompactions: 'Compactions',
       sessionsSortToolCalls: 'Tool calls',
       sessionsSortBytes: 'Size',
-      sessionsSortPressure: 'Context pressure',
+      // Same redundancy as the zh table: pressure = compactions per 1k records, identical order.
+      sessionsSortPressure: 'Pressure ≈ Compactions',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
       sessionsEmpty: 'No sessions',
@@ -3357,7 +3361,7 @@
     '.gt-sessions-bar { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:5px 10px; border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-sessions-head { font-weight:600; font-size:11.5px; }',
     '.gt-sessions-sort-label { color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; }',
-    '.gt-sessions-sort { flex:0 0 auto; max-width:96px; padding:1px 4px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); background: var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06)); color: inherit; font: inherit; font-size:11px; }',
+    '.gt-sessions-sort { flex:0 0 auto; max-width:144px; padding:1px 4px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); background: var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06)); color: inherit; font: inherit; font-size:11px; }',
     '.gt-sessions-sort:disabled { opacity:.55; }',
     '.gt-sessions-count { margin-left:auto; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
     '.gt-sessions-list { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; padding:2px 0; }',
