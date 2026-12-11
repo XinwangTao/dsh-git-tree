@@ -1996,6 +1996,63 @@ ok('兜底后的 argsRaw 仍是字符串（不把对象直发，客户端 parsed
 delete process.env.GITTREE_SESSIONS_ROOT
 mod.resetSessionsCache()
 
+// ── /health：repoVersion（磁盘现值）+ stale（更新了但没重启）──────────────────
+/* 要解决的真问题：VERSION 是模块加载时的快照，磁盘 package.json 升到 1.12.x 之后运行中的进程
+ * 仍只报旧版本，而 /health 一个字都不提「你需要重启」。repoVersion 每次请求现读；stale 只在
+ * 两者都拿得到且不一致时为 true（不知道就别喊，宁可不提示也不误报）。 */
+const PKG = join(ROOT, 'package.json')
+const diskVersion = () => JSON.parse(readFileSync(PKG, 'utf8')).version
+const healthStale = await call('/git-tree/health')
+const hs = healthStale.body || {}
+
+ok('/health 带 repoVersion 键（磁盘现值，不是加载时快照）',
+  healthStale.status === 200 && Object.prototype.hasOwnProperty.call(hs, 'repoVersion'),
+  JSON.stringify({ repoVersion: hs.repoVersion }))
+ok('/health 带 stale 键且是布尔',
+  typeof hs.stale === 'boolean', 'typeof stale=' + typeof hs.stale)
+ok('repoVersion 等于磁盘 package.json 的 version（现读一次比对）',
+  hs.repoVersion === diskVersion(), 'repoVersion=' + hs.repoVersion + ' 磁盘=' + diskVersion())
+/* 这里断的是 stale 与「两版本是否相等」的**关系**，不是 stale 的某个具体值。
+ *
+ * 为什么不断言 stale === false：这一版有个天然的时序窗口 —— 测试进程在 import 时把
+ * 当时的 package.json 读成 VERSION，之后 /health 又现读一次磁盘。如果这中间有别的进程把
+ * 版本号改了（发布脚本、另一个 worker 升号），stale 就会合理地变成 true，断言假红。
+ * 那不是 bug，恰恰是这个功能在正常工作。断关系才既严格又不会误伤。 */
+ok('stale 与「加载时版本 vs 磁盘版本是否相等」严格自洽',
+  hs.stale === (hs.repoVersion !== null && hs.version !== null && hs.repoVersion !== hs.version),
+  JSON.stringify({ version: hs.version, repoVersion: hs.repoVersion, stale: hs.stale }))
+ok('只多出 repoVersion/stale 两个键（原有 6 个键一个不动）',
+  Object.keys(hs).sort().join(',') === 'count,error,ok,repoVersion,sessions,source,stale,version',
+  Object.keys(hs).sort().join(','))
+
+/* 反向用例：临时把磁盘 version 改成假值，再请求一次 —— 运行中进程必须喊 stale。
+ * package.json 一律用 try/finally 按**原始字节**还原，绝不能把仓库版本号留在假值上。 */
+const pkgBytes = readFileSync(PKG)
+let fakeRepo = null
+let fakeStale = null
+let afterRestore = null
+try {
+  writeFileSync(PKG, JSON.stringify({ ...JSON.parse(pkgBytes.toString('utf8')), version: '9.9.9' }, null, 2) + '\n', 'utf8')
+  const fake = await call('/git-tree/health')
+  fakeRepo = fake.body.repoVersion
+  fakeStale = fake.body.stale
+  // 再改一次：证明 repoVersion 不是缓存来的，连续两次请求能读到不同新值
+  writeFileSync(PKG, JSON.stringify({ ...JSON.parse(pkgBytes.toString('utf8')), version: '9.9.8' }, null, 2) + '\n', 'utf8')
+  const again = await call('/git-tree/health')
+  ok('repoVersion 不缓存：中间改文件后下一次请求读到新值（9.9.9 → 9.9.8）',
+    fakeRepo === '9.9.9' && again.body.repoVersion === '9.9.8' && again.body.stale === true,
+    JSON.stringify({ first: fakeRepo, second: again.body.repoVersion, stale: again.body.stale }))
+} finally {
+  writeFileSync(PKG, pkgBytes)
+  afterRestore = await call('/git-tree/health')
+}
+ok('磁盘版本被改大 → repoVersion 跟着变、stale === true（这就是「更新了没重启」）',
+  fakeRepo === '9.9.9' && fakeStale === true, JSON.stringify({ repoVersion: fakeRepo, stale: fakeStale }))
+ok('改回原值后 stale 立刻回到 false（package.json 已按原字节恢复）',
+  afterRestore.body.stale === false && afterRestore.body.repoVersion === hs.repoVersion
+  && readFileSync(PKG).equals(pkgBytes),
+  JSON.stringify({ stale: afterRestore.body.stale, repoVersion: afterRestore.body.repoVersion }))
+
 // 收尾：还原真配置（幂等）
 restoreConfig()
 ok('跑完后本机 apps.json 与开跑前一致', hadUserConfig

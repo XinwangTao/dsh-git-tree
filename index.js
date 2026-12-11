@@ -1,7 +1,7 @@
 /**
  * GitTree「上方工具条」的 Host 半边：
  *  - GET  /git-tree/apps      → 当前允许的工具条条目（**不含可执行命令**，只含展示信息）
- *  - GET  /git-tree/health    → 当前配置来源/条数/错误/插件版本（排查空工具条用）
+ *  - GET  /git-tree/health    → 当前配置来源/条数/错误/加载时版本 + 磁盘版本 + stale（排查空工具条与「更新后没重启」）
  *  - POST /git-tree/launch    → 按 id 启动一个已配置的软件/项目/链接
  *  - GET  /git-tree/icon/<id> → 该条目的自定义图标（apps.json 里 icon 指向的文件）
  *  - GET  /git-tree/sessions  → 本机会话清单（带轻量统计，只读）
@@ -46,15 +46,23 @@ let cached = { path: null, mtime: 0, size: -1, apps: [] }
 /** 最近一次解析失败；成功解析后清 null。/apps 与 /health 把它透出去，免得「工具条是空的」没有理由。 */
 let lastError = null
 
-/** 插件版本（/health 用来确认当前加载的是哪一版）；package.json 读不到就给 null，不让健康检查本身失败。 */
-const VERSION = (() => {
+/** 读磁盘上 package.json 的 version —— **每次调用都真读**，读不到 / 解析失败 / 不是字符串 → null。
+ *  为什么不做模块级常量或 mtime 缓存：模块级常量正是这次要修的 bug（见下 VERSION）；
+ *  mtime 只有毫秒精度，同一毫秒内两次改写会命中旧值，而 /health 是诊断接口、不是热路径，
+ *  一次 readFileSync + JSON.parse 的开销远小于「用户看到旧版本号却以为已更新」的代价。
+ *  所以：不缓存，每次现读。 */
+function readRepoVersion() {
   try {
     const pkg = JSON.parse(readFileSync(PACKAGE_PATH, 'utf8'))
     return typeof pkg.version === 'string' ? pkg.version : null
   } catch {
     return null
   }
-})()
+}
+
+/** 插件**加载时**的版本（/health 的 version 字段就是它）。语义一个字都不改：它回答「这个进程跑的是哪一版」，
+ *  只在模块 import 时算一次，之后磁盘怎么更新它都不会变 —— 这正是需要 repoVersion/stale 兜住的那一半。 */
+const VERSION = readRepoVersion()
 
 const KINDS = new Set(['url', 'exe', 'dir', 'shell', 'file'])
 
@@ -1519,8 +1527,16 @@ export function apply(ctx) {
       if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const { apps, source, error } = appsSnapshot()
+      /* version   = 本模块加载时的快照（这个进程真正在跑的版本）
+       * repoVersion = 磁盘上 package.json 的现值（**每次请求现读**）
+       * stale     = 两者都拿得到且不相等 → 磁盘已经更新、进程还是旧的，**需要重启**才看得到新版功能。
+       *             任一为 null 就报 false：不知道就别喊，宁可不提示也不误报。 */
+      const repoVersion = readRepoVersion()
+      const stale = repoVersion !== null && VERSION !== null && repoVersion !== VERSION
       // sessions 只读缓存：health 绝不为它去扫盘（会话根可能有上千个目录）
-      sendJson(res, 200, { ok: true, source, count: apps.length, error, version: VERSION, sessions: sessionsCacheSummary() })
+      sendJson(res, 200, {
+        ok: true, source, count: apps.length, error, version: VERSION, repoVersion, stale, sessions: sessionsCacheSummary(),
+      })
     },
   }), 'git-tree: GET /git-tree/health')
 

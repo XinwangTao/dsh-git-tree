@@ -817,6 +817,54 @@ function fakeRuntimeSmoke() {
   }));
   const sessionsNoPressureCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (k5) 插件已更新但没重启（GET /git-tree/health 的 stale / repoVersion / version）：
+   *      磁盘 1.12.1、运行中 1.9.0 → 提示条出现且两个版本号都在；同一份数据 stale=false →
+   *      整条不渲染（老 Host 没有这两个字段时行为与升级前一致）。health 走 props 注入：
+   *      假 React 的 setState 是空实现，fetch 回来的数据没法触发重渲染（见 (k)）。 */
+  store.set('dsh-git-tree:view.v1', 'tree');
+  store.delete('dsh-git-tree:staleDismissed:1.12.1');
+  effects.length = 0;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-stale',
+    health: { version: '1.9.0', repoVersion: '1.12.1', stale: true },
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const staleCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const staleDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  effects.length = 0;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-stale-off',
+    health: { version: '1.9.0', repoVersion: '1.12.1', stale: false },
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const noStaleCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const noStaleDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  /* (k6) 已经点掉过这个版本 → 同一份 stale 数据也不再出现（记忆键带版本号）。 */
+  store.set('dsh-git-tree:staleDismissed:1.12.1', '1');
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-stale-dismissed',
+    health: { version: '1.9.0', repoVersion: '1.12.1', stale: true },
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const staleDismissedCapture = { nodes: captured.nodes, text: captured.text };
+  store.delete('dsh-git-tree:staleDismissed:1.12.1');
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -836,6 +884,9 @@ function fakeRuntimeSmoke() {
     turnNoDurCapture: turnNoDurCapture, turnNoDurDiag: turnNoDurDiag,
     slowestCapture: slowestCapture, slowestDiag: slowestDiag, noSlowestCapture: noSlowestCapture,
     sessionsPressureCapture: sessionsPressureCapture, sessionsNoPressureCapture: sessionsNoPressureCapture,
+    staleCapture: staleCapture, staleDiag: staleDiag,
+    noStaleCapture: noStaleCapture, noStaleDiag: noStaleDiag,
+    staleDismissedCapture: staleDismissedCapture,
   };
 }
 
@@ -918,7 +969,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 178;
+const EXTRA_TOTAL = 185;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3223,6 +3274,105 @@ testExtra('178 压力可作为排序键', () => {
   ];
   assert.deepEqual(X.sortSessions(list, 'pressure', 'desc').map((s) => s.id), ['high', 'low', 'nil']);
   assert.deepEqual(X.sortSessions(list, 'pressure', 'asc').map((s) => s.id), ['low', 'high', 'nil']);
+});
+
+/* ===== 179–185：插件已更新但没重启（GET /git-tree/health 的 stale） =====
+ * 实测背景：磁盘 package.json 1.12.1，运行中 /health 还是 1.9.0 —— 用户看文档说有新功能、
+ * 打开面板没有。提示条只在「stale === true 且两个版本号都是非空字符串」时出现。 */
+const STALE_HEALTH = { version: '1.9.0', repoVersion: '1.12.1', stale: true };
+
+/* 179. 纯函数：stale 为 true 且有版本号 → 文案含两个版本号 */
+testExtra('179 stale 文案含两个版本号', () => {
+  const zh = X.staleVersionText(STALE_HEALTH, 'zh');
+  assert.ok(zh.indexOf('1.12.1') >= 0, 'zh 文案缺磁盘版本: ' + zh);
+  assert.ok(zh.indexOf('1.9.0') >= 0, 'zh 文案缺运行版本: ' + zh);
+  assert.ok(zh.indexOf('重启') >= 0, 'zh 文案应说「重启」: ' + zh);
+  const en = X.staleVersionText(STALE_HEALTH, 'en');
+  assert.ok(en.indexOf('1.12.1') >= 0 && en.indexOf('1.9.0') >= 0, 'en 文案缺版本号: ' + en);
+  assert.ok(en.indexOf('restart') >= 0, 'en 文案应说 restart: ' + en);
+  assert.ok(X.staleVersionText(STALE_HEALTH, 'fr').indexOf('重启') >= 0, '未知语言按 zh 兜底');
+});
+
+/* 180. 纯函数：stale 为 false → 空串 */
+testExtra('180 stale=false 给空串', () => {
+  assert.equal(X.staleVersionText({ version: '1.9.0', repoVersion: '1.12.1', stale: false }, 'zh'), '');
+  assert.equal(X.staleVersionText({ version: '1.9.0', repoVersion: '1.12.1' }, 'en'), '', '缺 stale 字段等同老 Host');
+  assert.equal(X.staleVersionText({ version: '1.9.0', repoVersion: '1.9.0', stale: false }, 'zh'), '');
+  assert.equal(X.staleVersionText({ version: '1.9.0', repoVersion: '1.9.0' }, 'zh'), '');
+});
+
+/* 181. 纯函数：stale 为 true 但 repoVersion 为 null → 空串（不知道版本就别喊） */
+testExtra('181 repoVersion 缺失给空串', () => {
+  assert.equal(X.staleVersionText({ version: '1.9.0', repoVersion: null, stale: true }, 'zh'), '');
+  assert.equal(X.staleVersionText({ version: '1.9.0', stale: true }, 'en'), '');
+  assert.equal(X.staleVersionText({ version: null, repoVersion: '1.12.1', stale: true }, 'zh'), '', '缺运行版本也不喊');
+  assert.equal(X.staleVersionText({ version: '  ', repoVersion: '1.12.1', stale: true }, 'zh'), '', '空白版本号不算');
+  assert.equal(X.staleVersionText(null, 'zh'), '');
+  assert.equal(X.staleVersionText([], 'zh'), '');
+  assert.equal(X.staleVersionText('stale', 'zh'), '');
+});
+
+/* 182. 渲染 smoke：stale 为 true → 出现 [data-gt="stale-version"] 且文案含「重启」/ restart */
+testExtra('182 渲染 smoke 出现重启提示条', () => {
+  const cap = smokeResult && smokeResult.staleCapture;
+  assert.ok(cap, 'smoke 未渲染 stale 会话');
+  const el = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'stale-version');
+  assert.ok(el, '缺少 data-gt="stale-version" 提示条');
+  assert.equal(el.props.role, 'status', '提示条应有 role="status"');
+  assert.equal(el.props['data-level'], 'info', '提示条 data-level 应为 info');
+  assert.ok(String(el.props.className).indexOf('gt-apps-notice') >= 0, '应复用 apps-notice 的样式类');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('重启') >= 0 || text.indexOf('restart') >= 0,
+    '文案应含「重启」/restart，实际: ' + text.slice(0, 240));
+  assert.ok(text.indexOf('1.12.1') >= 0 && text.indexOf('1.9.0') >= 0,
+    '文案应含两个版本号，实际: ' + text.slice(0, 240));
+});
+
+/* 183. 渲染 smoke：stale 为 false → 不出现该元素 */
+testExtra('183 渲染 smoke 非 stale 不出现提示条', () => {
+  const cap = smokeResult && smokeResult.noStaleCapture;
+  assert.ok(cap, 'smoke 未渲染非 stale 会话');
+  assert.equal(cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'stale-version').length, 0,
+    'stale=false 时不许渲染提示条');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('重启') < 0, '不该出现重启文案');
+  assert.ok(text.indexOf('1.12.1') < 0, '不该出现磁盘版本号');
+  // 老 Host 的 /health 没有 stale / repoVersion：面板行为必须与升级前完全一致（静默）
+  const legacy = smokeResult && smokeResult.plainCapture;
+  assert.ok(legacy, 'smoke 未渲染普通会话');
+  assert.equal(legacy.nodes.filter((n) => n.props && n.props['data-gt'] === 'stale-version').length, 0,
+    '没有 health 数据时不许渲染提示条');
+});
+
+/* 184. 关闭后的记忆键包含版本号（下次真升级会重新提示） */
+testExtra('184 关闭记忆键带版本号', () => {
+  const key = X.staleDismissKey('1.12.1');
+  assert.ok(key.indexOf('1.12.1') >= 0, '记忆键必须含 repoVersion，实际 ' + key);
+  assert.notEqual(X.staleDismissKey('1.13.0'), key, '不同版本必须是不同键（否则永久静音）');
+  assert.equal(X.staleDismissKey(''), '', '没有版本号时不该产生键');
+  assert.equal(X.staleDismissKey(null), '');
+  assert.equal(X.staleDismissKey(42), '');
+  // 端到端：点掉过这个版本 → 同一份 stale 数据也不再出现
+  const cap = smokeResult && smokeResult.staleDismissedCapture;
+  assert.ok(cap, 'smoke 未渲染「已点掉」会话');
+  assert.equal(cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'stale-version').length, 0,
+    '已点掉的版本不该再提示');
+  // 真写进 localStorage 后读得回来；别的版本不受影响
+  X.writeStaleDismissed('1.12.1');
+  assert.equal(X.readStaleDismissed('1.12.1'), true);
+  assert.equal(X.readStaleDismissed('1.13.0'), false, '别的版本不该被这次点掉影响');
+});
+
+/* 185. lastDiag.staleVersion 在有提示时等于 repo 版本 */
+testExtra('185 lastDiag 暴露 staleVersion', () => {
+  const d = smokeResult && smokeResult.staleDiag;
+  assert.ok(d, 'lastDiag 没被写入（effect 没跑或调试口不可写）');
+  assert.equal(d.staleVersion, '1.12.1', 'staleVersion 应为磁盘版本，实际 ' + d.staleVersion);
+  const off = smokeResult && smokeResult.noStaleDiag;
+  assert.ok(off, '非 stale 会话的 lastDiag 没被写入');
+  assert.equal(off.staleVersion, null, '不提示时 staleVersion 应为 null，实际 ' + off.staleVersion);
+  // 不猜：stale=true 但缺 repoVersion 时也不上屏
+  assert.equal(X.staleVersionText({ version: '1.9.0', repoVersion: null, stale: true }, 'zh'), '');
 });
 
 if (extraFailures.length) {

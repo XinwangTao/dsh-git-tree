@@ -104,6 +104,8 @@
       appsNoticeExample: '当前用的是插件自带的示例配置（没有 apps.json）；复制 apps.example.json 为 apps.json 后改成你自己的',
       appsNoticeError: '工具条配置解析失败：{error}',
       appsNoticeDismiss: '知道了',
+      // 插件已更新但运行中的还是旧版本（/health 的 stale + repoVersion + version）
+      staleVersion: '插件已更新到 {repo}，重启 DSH 后生效（当前 {loaded}）',
       truncOlder: '⋯ 已折叠更早的 {count} 个事件',
       // 压缩可见性 / 大会话降档（historyHint 用）：只陈述事实，让人明白「历史没了」而不是「面板坏了」
       historyCompact: '这个会话已被压缩 {n} 次；压缩前的历史不在会话存储里（DSH 会修剪旧记录），这里只能从当前窗口开始画。',
@@ -322,6 +324,8 @@
       appsNoticeExample: 'Using the bundled example config (no apps.json); copy apps.example.json to apps.json and edit your own',
       appsNoticeError: 'Failed to parse toolbar config: {error}',
       appsNoticeDismiss: 'Dismiss',
+      // plugin updated on disk but the running instance is still the old version
+      staleVersion: 'Plugin updated to {repo}; restart DSH to apply (running {loaded})',
       truncOlder: '⋯ {count} earlier events folded',
       // compaction visibility / heavy-session downgrade (used by historyHint)
       historyCompact: 'This session was compacted {n} times; history before compaction is not in the session store (DSH prunes old records), so the tree can only start from the current window.',
@@ -1546,6 +1550,51 @@
     if (err) return { level: 'warn', text: t(langKey, 'appsNoticeError', { error: oneLine(err, 160) }) };
     if (payload.source === 'example') return { level: 'info', text: t(langKey, 'appsNoticeExample') };
     return null;
+  }
+
+  /* ===== 「插件已更新，但运行中还是旧版本」=====
+   * Host 的 GET /git-tree/health 同时报 version（模块加载时读的那一版）与 repoVersion（磁盘上
+   * package.json 现读的一版），stale 就是两者「都非 null 且不相等」。这是布尔诊断，不是指标。
+   * 面板只消费它：stale === true 且两个版本号都是非空字符串时才提示，其余一律空串
+   * （不知道版本就别喊 —— 老 Host 根本没有这两个字段，行为必须与以前完全一致）。 */
+  const STALE_DISMISS_PREFIX = 'dsh-git-tree:staleDismissed:';
+
+  function staleVersionText(health, lang) {
+    const langKey = isLang(lang) ? lang : 'zh';
+    if (!health || typeof health !== 'object' || Array.isArray(health)) return '';
+    if (health.stale !== true) return '';
+    const repo = typeof health.repoVersion === 'string' ? health.repoVersion.trim() : '';
+    const loaded = typeof health.version === 'string' ? health.version.trim() : '';
+    if (!repo || !loaded) return '';
+    return t(langKey, 'staleVersion', { repo: repo, loaded: loaded });
+  }
+
+  /** 关闭记忆键：键里带版本号。下次真的升级到新版会重新提示，绝不用一个永久键。 */
+  function staleDismissKey(repoVersion) {
+    const v = typeof repoVersion === 'string' ? repoVersion.trim() : '';
+    return v ? STALE_DISMISS_PREFIX + v : '';
+  }
+
+  function readStaleDismissed(repoVersion) {
+    const key = staleDismissKey(repoVersion);
+    if (!key) return false;
+    try {
+      const storage = prefsStorage();
+      return !!(storage && typeof storage.getItem === 'function' && storage.getItem(key) === '1');
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function writeStaleDismissed(repoVersion) {
+    const key = staleDismissKey(repoVersion);
+    if (!key) return;
+    try {
+      const storage = prefsStorage();
+      if (storage && typeof storage.setItem === 'function') storage.setItem(key, '1');
+    } catch (err) {
+      /* 隐私模式写不进去也无所谓 */
+    }
   }
 
   /* ===== 光线层（照 Lancer light-ui 的做法：曲线画入 + 头部亮点 + 落点脉冲，rAF 驱动） =====
@@ -3711,6 +3760,46 @@
           const [appsPayload, setAppsPayload] = React.useState(null);
           // 提示条是否已被用户点掉：只隐藏，不清 payload（刷新页面会再出现）
           const [appsNoticeDismissed, setAppsNoticeDismissed] = React.useState(false);
+          /* 版本诊断（GET /git-tree/health 的 stale / repoVersion / version）：只在挂载时拉一次。
+           * 版本在进程生命周期内不会变，拉一次就够 —— 绝不轮询、不加定时器，失败静默。
+           * props.health 是宿主 / 自测的注入点（真实环境没有这个 prop，走下面的 fetch）。 */
+          const [health, setHealth] = React.useState(function () {
+            return props.health && typeof props.health === 'object' && !Array.isArray(props.health)
+              ? props.health : null;
+          });
+          /* 提示条被点掉后记住：键带 repoVersion（下次真升级会重新提示），只读，不写。
+           * 提前算好文案：lastDiag 的依赖数组在下面更早的位置求值，晚声明会踩 const 的 TDZ。 */
+          const [staleDismissed, setStaleDismissed] = React.useState(function () {
+            return readStaleDismissed(health && typeof health.repoVersion === 'string' ? health.repoVersion : '');
+          });
+          const staleText = staleVersionText(health, lang);
+          const staleRepo = staleText && health && typeof health.repoVersion === 'string'
+            ? health.repoVersion.trim() : null;
+          const showStale = !!staleText && !staleDismissed;
+          React.useEffect(function () {
+            if (typeof fetch !== 'function') return undefined;
+            // 宿主 / 自测已经注入过初始值就不再拉（真实环境没有这个 prop）
+            if (props.health && typeof props.health === 'object' && !Array.isArray(props.health)) return undefined;
+            let cancelled = false;
+            try {
+              fetch('/git-tree/health', { credentials: 'same-origin' })
+                .then(function (r) { return r && r.ok ? r.json() : null; })
+                .then(function (data) {
+                  if (cancelled || !data || typeof data !== 'object' || Array.isArray(data)) return;
+                  // 老 Host 没有 repoVersion / stale：存 null，面板静默（与升级前行为一致）
+                  setHealth({
+                    version: typeof data.version === 'string' ? data.version : null,
+                    repoVersion: typeof data.repoVersion === 'string' ? data.repoVersion : null,
+                    stale: data.stale === true,
+                  });
+                  // 挂载时还不知道版本，拿不到记忆键；拿到 repoVersion 后补读一次，
+                  // 否则「上次已经点掉过这个版本」会在每次刷新后重新冒出来。
+                  setStaleDismissed(readStaleDismissed(typeof data.repoVersion === 'string' ? data.repoVersion : ''));
+                })
+                .catch(function () { /* 没装 Host 路由就静默 */ });
+            } catch (err) { /* 环境没有可用 fetch 就算了 */ }
+            return function () { cancelled = true; };
+          }, []);
           const beamSvgRef = React.useRef(null);
           const beamRef = React.useRef(null);
           React.useEffect(function () {
@@ -4054,10 +4143,13 @@
                 /* 最慢一轮的耗时（毫秒）：真实环境里「底部那条为什么没出现」只能靠它确认
                  * （老 Host / 没配对 → null，与「没数据」同义）。 */
                 slowestTurnMs: slowestMs,
+                /* 磁盘版本 vs 运行中版本不一致时报出的 repo 版本：真实环境里「提示条为什么没出现」
+                 * 只能靠它确认（没数据 / 老 Host / 两边一致 → null，与「不提示」同义）。 */
+                staleVersion: staleRepo,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
-          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs]);
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs, staleRepo]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -5654,6 +5746,28 @@
                   onClick: function () { setAppsNoticeDismissed(true); },
                 }, tt('appsNoticeDismiss')))
               : null,
+            /* 插件已更新但没重启（GET /git-tree/health）：复用 apps-notice 的结构与关闭按钮，
+             * 只换文案与 data-gt。点掉写 localStorage（键带 repoVersion），下次真升级会重新提示。 */
+            showStale
+              ? h('div', {
+                className: 'gt-apps-notice',
+                'data-gt': 'stale-version',
+                'data-level': 'info',
+                role: 'status',
+              },
+                h('span', { className: 'gt-apps-notice-text' }, staleText),
+                h('button', {
+                  className: 'gt-apps-notice-close',
+                  type: 'button',
+                  'data-gt': 'stale-version-dismiss',
+                  'aria-label': tt('appsNoticeDismiss'),
+                  title: tt('appsNoticeDismiss'),
+                  onClick: function () {
+                    setStaleDismissed(true);
+                    writeStaleDismissed(health && typeof health.repoVersion === 'string' ? health.repoVersion : '');
+                  },
+                }, tt('appsNoticeDismiss')))
+              : null,
             // 泳道卡片与「已折叠」都是树视图的东西：会话视图里一律不画
             sessionsOpen || !lanes.length ? null : h('div', { className: 'gt-lanes' }, laneCards),
             // 折叠提示只在没有 history-hint 顶替时出现（重会话降档已有「行数上限」说明，别重复）
@@ -6199,6 +6313,12 @@
       createBeamLayer: createBeamLayer,
       FALLBACK_APPS: FALLBACK_APPS,
       appsNotice: appsNotice,
+      // 版本诊断（/health 的 stale + 两个版本号）：纯函数给自测直接打
+      staleVersionText: staleVersionText,
+      staleDismissKey: staleDismissKey,
+      readStaleDismissed: readStaleDismissed,
+      writeStaleDismissed: writeStaleDismissed,
+      STALE_DISMISS_PREFIX: STALE_DISMISS_PREFIX,
       readCalls: readCalls,
       saveCalls: saveCalls,
       STRINGS: STRINGS,
