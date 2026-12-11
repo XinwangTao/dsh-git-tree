@@ -2,6 +2,45 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.12.1] - 2026-12-11
+
+这一版没有新功能，只有一个修：**测试会覆盖用户的真实配置**。
+
+一个进程正在跑 `test/apps-host.mjs` 时，另一个进程也跑了 `npm test`（里面含同一个测试）。事后 `/health` 报回来的是测试夹具：
+
+```text
+apps 数: 9   ids: github,solidworks,forma,lancer,workspace,terminal,lceda,jlc,badurl
+```
+
+`badurl` 是 v1.12.0 新加的测试夹具，真实配置只有 8 条 —— 一眼就能看出 `apps.json` 被覆盖了。
+
+### Added
+
+- **跨进程锁 `apps.json.lock-hosttest`**：用 `writeFileSync(..., { flag: 'wx' })` 获取。`wx` 是「不存在才创建」，由内核保证原子，两个进程只有一个能成功。零依赖，不需要锁服务。
+- **残留锁的 pid 检测**：锁里写持有者 pid，用 `process.kill(pid, 0)` 探测 —— 返回 `true` 或抛 `EPERM` 视为活着（exit 0）；抛 `ESRCH` 视为死锁残留，警告后删锁并重试一次。
+- **中断路径也释放锁**：除了原有的 `process.on('exit')` 里的 `restoreConfig()`，另挂 `SIGINT` / `SIGTERM`。
+
+### Changed
+
+- **并发跑同一个测试时不再互相竞争，而是「这一次跳过」**：拿不到锁时打印说明并 **exit 0**。并发不是错误，判红只会让并行 CI 分片互相误伤。
+- **`package.json` 从 `1.12.0` 升到 `1.12.1`**。
+- **`docs/ARCHITECTURE.md` 新增第 20 节「测试的并发保护：为什么用一个锁文件」**：事故现象、根因、为什么用 `flag: 'wx'`、为什么 exit 0 不是 exit 1、pid 探测的三种返回，以及那条更重要的教训。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.12.1`；`CHANGELOG.md` 含 `[1.12.1]` 段且位于 `[1.12.0]` 之前；`docs/ARCHITECTURE.md` 含「并发保护」一节。
+- 本节只记录文档与版本号的改动。锁的实现、并发跑两次的实测、以及回退验证都属实现侧，不在本节声明，也没有为它们编造截图。
+
+### 已知限制
+
+- **用户真实的 `apps.json` 可能早就被覆盖过**：全盘搜索只剩两份 `apps.json`，都是夹具内容（含 `tmp-host-fixture` 路径），日期是 12 月 10 日。本次修复防的是未来，**已丢失的配置恢复不回来**。
+- **锁只保护 `test/apps-host.mjs` 这一个文件**：它不阻止别的脚本写 `apps.json`，也不阻止两个进程写同一份 `settings.json` 之类的文件。约定是「同一个可变文件只能有一个写者」，锁只是这条约定的兜底。
+- **死锁重试只做一次**：拿锁的进程如果刚好在探测与重试之间退出，这次仍然会跳过；不做无限重试。
+- **发布流程还差一步**：`npm run changelog` 的 F3 判据要求「CHANGELOG 顶部版本 == `package.json` == 最新 git tag」，本仓库最新 tag 还是 `v1.12.0`，在 `v1.12.1` tag 打上之前这条会红。这是 tag 缺口，不是文档缺口。
+
+---
+
 ## [1.12.0] - 2026-12-11
 
 这一版**没有新功能**。它的起点是一件不太好看的事：连续三个「下一步该做什么」的候选，全被真实数据否决了，一行界面都没写。
