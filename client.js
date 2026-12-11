@@ -264,6 +264,11 @@
       /* 每轮调用数（/stats 顶层 callsPerTurn）：null = 没测出来 → 整条不渲染。
        * 不并进派发那一条：实测 80 个会话里 71 个（89%）从没派发过，并进去等于把这个指标藏掉。 */
       sessionsCallsPerTurn: '每轮 {callsPerTurn} 次调用',
+      /* 重试（/stats 顶层 retries）：total 是次数、kinds 是**失败原因的种类数**。
+       * 3 种以上补一句「多种原因并存」——单种=单一网络问题，3-4 种=网络/服务端/限流同时出事。 */
+      sessionsRetriesCount: '重试 {total} 次',
+      sessionsRetries: '重试 {total} 次 · {kinds} 种原因',
+      sessionsRetriesMixed: '重试 {total} 次 · {kinds} 种原因（多种原因并存）',
       timeJustNow: '刚刚',
       timeMinutes: '{n} 分钟前',
       timeHours: '{n} 小时前',
@@ -481,6 +486,9 @@
       sessionsUncountedNote: '{n} not measured',
       sessionsDispatch: '{count} dispatches · {batches} batches · {parallelism}% parallel · max {maxConcurrency}',
       sessionsCallsPerTurn: '{callsPerTurn} calls/turn',
+      sessionsRetriesCount: '{total} retries',
+      sessionsRetries: '{total} retries · {kinds} reasons',
+      sessionsRetriesMixed: '{total} retries · {kinds} reasons (mixed causes)',
       timeJustNow: 'just now',
       timeMinutes: '{n} min ago',
       timeHours: '{n} h ago',
@@ -1145,6 +1153,36 @@
     let short = callsPerTurn.toFixed(1);
     if (short.slice(-2) === '.0') short = short.slice(0, -2);
     return t(isLang(lang) ? lang : 'zh', 'sessionsCallsPerTurn', { callsPerTurn: short });
+  }
+
+  /** 重试「次数 + 失败原因种类数」（/stats 顶层 retries）的一句话文案。
+   *
+   * 契约：{ total, kinds, byCode }；0 重试是 { total: 0, kinds: 0, byCode: {} }（**有效数据，不是 null**），
+   * 解不出来 / 老 Host 没有这个键 → null / undefined。
+   *
+   * 判空一律 typeof + isFinite，**不写 num(retries.total, 0)**：那会把「没测出来」画成
+   * 「重试 0 次」——伪造 0（同 callsPerTurnText / dispatchSummaryText）。
+   *
+   * 实测的 0 照样上屏：43 个真实会话里 8 个（19%）全程 0 重试，这是「这个会话没被重试拖过」
+   * 的事实；整条抹掉的话，用户分不清「真的一次没重试」和「老 Host 压根没这数据」。
+   * total > 0 且 kinds >= 1 才拼「· N 种原因」，kinds >= 3 再补「（多种原因并存）」：
+   * 实测分布 1种:14 / 2种:11 / 3种:8 / 4种:2，且控制住重试次数后仍分散
+   * （retries>=10，n=23：6/7/8/2）——3-4 种 = 网络/服务端/限流同时出问题，和单一原因
+   * 是不同性质的事故，这才是这个维度要说的那句话。
+   * kinds 缺失 / 坏形状但 total 有效 → 只说次数，绝不补一个「0 种原因」。 */
+  function retrySummaryText(retries, lang) {
+    if (!retries || typeof retries !== 'object' || Array.isArray(retries)) return '';
+    const total = retries.total;
+    if (typeof total !== 'number' || !isFinite(total) || total < 0) return '';
+    const kinds = retries.kinds;
+    const L = isLang(lang) ? lang : 'zh';
+    const totalTxt = String(total);
+    if (total > 0 && typeof kinds === 'number' && isFinite(kinds) && kinds >= 1) {
+      return t(L, kinds >= 3 ? 'sessionsRetriesMixed' : 'sessionsRetries', {
+        total: totalTxt, kinds: String(kinds),
+      });
+    }
+    return t(L, 'sessionsRetriesCount', { total: totalTxt });
   }
 
   /* 火花线几何：每根竖条 x ∝ 这次压缩在窗口里的 seq（铺满 120px），高度 ∝ 这次切掉的 tokens
@@ -3348,6 +3386,7 @@
        两条同时出现时并成一块，不叠两条虚线。 */
     '.gt-sessions-calls { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-label-secondary,#6b7280); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; font-variant-numeric:tabular-nums; }',
     '.gt-sessions-calls + .gt-sessions-dispatch { border-top:0; padding-top:0; }',
+    '.gt-sessions-retries { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-label-secondary,#6b7280); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; font-variant-numeric:tabular-nums; }',
     '.gt-sessions-foot { flex:0 0 auto; padding:4px 10px; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '@media (max-width: 320px) { .gt-session-meta, .gt-session-time { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
@@ -3683,10 +3722,10 @@
           const sessSelState = React.useState(null);
           const sessSel = sessSelState[0];
           const setSessSel = sessSelState[1];
-          /* 一次 /stats 拿到的会话级指标：{ id, dispatch, callsPerTurn } 或 null。带上 id 是为了
+          /* 一次 /stats 拿到的会话级指标：{ id, dispatch, callsPerTurn, retries } 或 null。带上 id 是为了
            * 换行时旧会话的数字不会冒充新会话的（拿到的 id 不一致就整条不显示）。
-           * callsPerTurn 是同一次请求的顶层字段，新老 Host 差别就在这里：老 Host 没有这个键
-           * → undefined → 渲染函数返回空串 → 整条不渲染（不补 0、不占位）。 */
+           * callsPerTurn / retries 都是同一次请求的顶层字段，新老 Host 差别就在这里：老 Host
+           * 没有这些键 → undefined → 渲染函数返回空串 → 整条不渲染（不补 0、不占位）。 */
           const sessDispatchState = React.useState(null);
           const sessDispatch = sessDispatchState[0];
           const setSessDispatch = sessDispatchState[1];
@@ -3965,7 +4004,9 @@
             setSessDispatch(function (prev) {
               return prev && prev.id === sessSel
                 ? prev
-                : { id: sessSel, dispatch: null, callsPerTurn: null };
+                /* 还在拿：四个键都先换成 null（「没拿到」），不是补默认值——
+                 * null 在渲染函数里同样是整条不渲染，和「老 Host 没这个键」区别只在请求是否已回。 */
+                : { id: sessSel, dispatch: null, callsPerTurn: null, retries: null };
             });
             if (typeof fetch !== 'function') return undefined;
             const url = '/git-tree/stats?sessionId=' + encodeURIComponent(sessSel);
@@ -3978,10 +4019,14 @@
                   /* callsPerTurn 原样传给渲染函数，**不在这里补默认值**：null / 缺失 / 坏形状
                    * 由 callsPerTurnText 统一判空（补 0 就是把「没测出来」画成「每轮 0 次」）。 */
                   const cpt = data && typeof data === 'object' ? data.callsPerTurn : undefined;
+                  /* retries 同样原样透传：null / 缺失 / 坏形状由 retrySummaryText 统一判空，
+                   * 这里绝不补 { total: 0 }（补 0 就是把「没测出来」画成「0 次重试」）。 */
+                  const rt = data && typeof data === 'object' ? data.retries : undefined;
                   setSessDispatch({
                     id: sessSel,
                     dispatch: d && typeof d === 'object' ? d : null,
                     callsPerTurn: cpt,
+                    retries: rt,
                   });
                 })
                 .catch(function () { /* 老 Host / 网络错：静默当成没有，不显示 */ });
@@ -5400,6 +5445,14 @@
             ? callsPerTurnText(sessDispatch.callsPerTurn, lang)
             : '';
 
+          /* 重试次数 + 失败原因种类数：同一条 /stats、同一个「数字必须属于这一行」的判据。
+           * retries 为 null / 缺失 / 坏形状时 retrySummaryText 返回空串 → 整条不渲染
+           * （老 Host 没有这个键，就不能凭空占出一行）。 */
+          const sessRetriesText = sessionsOpen
+            && sessDispatch && sessSel && sessDispatch.id === sessSel
+            ? retrySummaryText(sessDispatch.retries, lang)
+            : '';
+
           /* 行统计为 null 时显示「—」（见 sessNum），burn 同理：null = 未统计。
            * 这里不能用 num(s.burn, 0)：那会把「没算出来」画成「0 分，很轻」。 */
           const sessRowEls = sessVisible.map(function (s, i) {
@@ -5533,6 +5586,12 @@
               ? h('div', {
                 className: 'gt-sessions-dispatch', 'data-gt': 'sessions-dispatch',
               }, sessDispatchText)
+              : null,
+            // 重试次数 + 失败原因种类数：没测出来（含老 Host 没这个键）就整条不出现
+            sessRetriesText
+              ? h('div', {
+                className: 'gt-sessions-retries', 'data-gt': 'sessions-retries',
+              }, sessRetriesText)
               : null,
             h('div', { className: 'gt-sessions-foot' }, tt('sessionsFoot')));
 
@@ -6403,6 +6462,8 @@
       subagentDispatchStats: subagentDispatchStats,
       dispatchSummaryText: dispatchSummaryText,
       callsPerTurnText: callsPerTurnText,
+      // 重试次数 + 失败原因种类数（/stats 顶层 retries）：纯函数给自测直接打
+      retrySummaryText: retrySummaryText,
       buildMarkdownExport: buildMarkdownExport,
       buildSvgExport: buildSvgExport,
       buildJsonExport: buildJsonExport,

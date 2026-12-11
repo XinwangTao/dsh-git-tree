@@ -969,7 +969,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 218;
+const EXTRA_TOTAL = 225;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3883,6 +3883,102 @@ testExtra('218 渲染 smoke 无 /stats 时不出现每轮调用数', () => {
   assert.ok(cap, '缺少会话视图渲染捕获');
   const n = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'sessions-calls').length;
   assert.strictEqual(n, 0, '拉不到 callsPerTurn 时不许出现占位行，实际 ' + n);
+});
+
+/* 219 retries 为 null / 缺失 / 坏形状 → 整条空串（不抛、不补 0） */
+testExtra('219 retries 缺失或坏形状 → 空串', () => {
+  const bad = [
+    undefined, null, '35', 35, true, [], [{ total: 35 }], {}, { kinds: 2 },
+    { total: NaN }, { total: Infinity }, { total: '35', kinds: 2 }, { total: -1 },
+  ];
+  bad.forEach((v) => {
+    assert.strictEqual(X.retrySummaryText(v, 'zh'), '', '坏形状不该出文案: ' + JSON.stringify(v));
+    assert.strictEqual(X.retrySummaryText(v, 'en'), '', '坏形状不该出文案(en): ' + JSON.stringify(v));
+  });
+});
+
+/* 220 有效数据 {total:35,kinds:2} → 非空，中英都看得见 35 与 2（只断数字可见） */
+testExtra('220 {total:35,kinds:2} 中英都看得见 35 和 2', () => {
+  const zh = X.retrySummaryText({ total: 35, kinds: 2, byCode: { TRANSPORT: 30, SERVER: 5 } }, 'zh');
+  assert.ok(zh.length > 0, '有效数据不该是空串');
+  assert.ok(zh.indexOf('35') >= 0, '缺少次数 35: ' + zh);
+  assert.ok(zh.indexOf('2') >= 0, '缺少种类数 2: ' + zh);
+  assert.strictEqual(zh.indexOf('多种原因并存'), -1, '2 种不该报「多种原因并存」: ' + zh);
+  const en = X.retrySummaryText({ total: 35, kinds: 2 }, 'en');
+  assert.ok(en.length > 0, 'en 有效数据不该是空串');
+  assert.ok(en.indexOf('35') >= 0, 'en 缺少次数 35: ' + en);
+  assert.ok(en.indexOf('2') >= 0, 'en 缺少种类数 2: ' + en);
+  assert.strictEqual(en.indexOf('mixed causes'), -1, 'en 2 种不该报 mixed causes: ' + en);
+});
+
+/* 221 kinds>=3 才出现「多种原因并存」；kinds 1/2 不出现（中英各跑一次） */
+testExtra('221 kinds>=3 才出现「多种原因并存」', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const note = lang === 'zh' ? '多种原因并存' : 'mixed causes';
+    [3, 4].forEach((k) => {
+      const s = X.retrySummaryText({ total: 35, kinds: k }, lang);
+      assert.ok(s.indexOf(note) >= 0, lang + ' kinds=' + k + ' 缺少提示: ' + s);
+    });
+    [1, 2].forEach((k) => {
+      const s = X.retrySummaryText({ total: 35, kinds: k }, lang);
+      assert.strictEqual(s.indexOf(note), -1, lang + ' kinds=' + k + ' 不该有提示: ' + s);
+      assert.ok(s.indexOf('35') >= 0, lang + ' kinds=' + k + ' 丢了次数: ' + s);
+    });
+  });
+});
+
+/* 222 {total:0,kinds:0,byCode:{}} 是有效数据 → 照样上屏；kinds 缺失但 total 有效 → 只说次数 */
+testExtra('222 0 重试照样上屏，kinds 缺失不补 0 种', () => {
+  const zeroZh = X.retrySummaryText({ total: 0, kinds: 0, byCode: {} }, 'zh');
+  assert.ok(zeroZh.length > 0, '0 重试是有效数据，不该整条消失');
+  assert.ok(zeroZh.indexOf('0') >= 0, '0 重试的文案里没有 0: ' + zeroZh);
+  assert.strictEqual(zeroZh.indexOf('种原因'), -1, '0 重试不该报「0 种原因」: ' + zeroZh);
+  const zeroEn = X.retrySummaryText({ total: 0, kinds: 0, byCode: {} }, 'en');
+  assert.ok(zeroEn.indexOf('0') >= 0, 'en 0 重试丢了数字: ' + zeroEn);
+  assert.ok(zeroEn.indexOf('retries') >= 0, 'en 0 重试丢了 retries: ' + zeroEn);
+  const noKinds = X.retrySummaryText({ total: 12 }, 'zh');
+  assert.ok(noKinds.indexOf('12') >= 0, '缺少次数 12: ' + noKinds);
+  assert.strictEqual(noKinds.indexOf('种原因'), -1, 'kinds 缺失时不许编出种类数: ' + noKinds);
+  const nanKinds = X.retrySummaryText({ total: 12, kinds: NaN }, 'zh');
+  assert.strictEqual(nanKinds.indexOf('种原因'), -1, 'kinds=NaN 时不许编出种类数: ' + nanKinds);
+});
+
+/* 223 三套文案中英都有，且占位符齐全（键集相等由 extra 1 守着） */
+testExtra('223 STRINGS 中英都有 retries 文案与占位符', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    assert.ok(table && typeof table === 'object', lang + ' 文案表缺失');
+    const need = {
+      sessionsRetriesCount: ['{total}'],
+      sessionsRetries: ['{total}', '{kinds}'],
+      sessionsRetriesMixed: ['{total}', '{kinds}'],
+    };
+    Object.keys(need).forEach((key) => {
+      assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+      const raw = table[key];
+      assert.strictEqual(typeof raw, 'string', lang + ' 的 ' + key + ' 不是字符串');
+      need[key].forEach((ph) => {
+        assert.ok(raw.indexOf(ph) >= 0, lang + ' 的 ' + key + ' 没有 ' + ph + ': ' + raw);
+      });
+    });
+  });
+});
+
+/* 224 渲染侧：拿不到 /stats（老 Host / 没有 fetch）时这一行整条不出现 */
+testExtra('224 渲染 smoke 无 /stats 时不出现重试行', () => {
+  const cap = smokeResult && smokeResult.sessionsCapture;
+  assert.ok(cap, '缺少会话视图渲染捕获');
+  const n = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'sessions-retries').length;
+  assert.strictEqual(n, 0, '拉不到 retries 时不许出现占位行，实际 ' + n);
+});
+
+/* 225 纯函数已挂调试口；lang 非法时回落中文 */
+testExtra('225 retrySummaryText 已挂调试口，非法 lang 回落中文', () => {
+  assert.strictEqual(typeof X.retrySummaryText, 'function', '调试口没有 retrySummaryText');
+  const s = X.retrySummaryText({ total: 3, kinds: 1 }, 'xx');
+  assert.ok(s.indexOf('重试') >= 0, '非法 lang 应回落中文: ' + s);
+  const en = X.retrySummaryText({ total: 3, kinds: 1 }, 'en');
+  assert.ok(en.indexOf('retries') >= 0, 'en 文案缺失: ' + en);
 });
 
 if (extraFailures.length) {

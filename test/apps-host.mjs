@@ -2011,6 +2011,106 @@ ok('calls / callsPerTurn 是顶层追加键，session 对象里没有（不污�
   && Object.prototype.hasOwnProperty.call(callMixed.body, 'rhythm'),
   JSON.stringify({ keys: Object.keys(callMixed.body).sort().join(',') }))
 
+/* ===== /git-tree/stats 的重试结构：retries / kinds / byCode =====
+ * 为什么要有：43 个真实会话里「出现过几种不同的失败原因」取值 1/2/3/4 种（14/11/8/2），
+ * 控制重试次数后仍分散 —— 1 种 = 单一网络问题，3-4 种 = 网络/服务端/限流同时出问题。
+ * 口径：total = llm/retry 条数；kinds = 不同 failure.code 的种数；byCode = 按 code 计数。
+ * 冻结值（手算）：
+ *   sess-retry-two     TRANSPORT×2 + SERVER×1        → total=3, kinds=2, byCode 两键都对
+ *   sess-retry-three   TRANSPORT + TIMEOUT + RATE_LIMIT → kinds=3
+ *   sess-retry-new     WEIRD_NEW_CODE×2（未来才有的 code）→ 照样进 byCode，不丢
+ *   sess-retry-nocode  TRANSPORT + 一条没有 failure 的 → total=2, kinds=1（缺 code 不发明 code）
+ *   sess-plain（已有） 0 条 llm/retry                → { total: 0, kinds: 0, byCode: {} }，不是 null
+ *   sess-empty（已有） 空目录                        → retries=null（没量到 ≠ 0 次重试） */
+const RETRY_AT = new Date(NOW + 9000)
+const retryRow = (seq, code) => ({
+  type: 'llm/retry', seq, time: 1000 + seq, data: { retry: 2, failure: { code } },
+})
+writePlainSession(join(SESS_PROJECT, 'sess-retry-two'), [
+  { type: 'session', version: 4 },
+  ...turnRecords([[1, 1000, 100]]),
+  retryRow(10, 'TRANSPORT'), retryRow(11, 'TRANSPORT'), retryRow(12, 'SERVER'),
+], RETRY_AT)
+writePlainSession(join(SESS_PROJECT, 'sess-retry-three'), [
+  { type: 'session', version: 4 },
+  retryRow(10, 'TRANSPORT'), retryRow(11, 'TIMEOUT'), retryRow(12, 'RATE_LIMIT'),
+], RETRY_AT)
+writePlainSession(join(SESS_PROJECT, 'sess-retry-new'), [
+  { type: 'session', version: 4 },
+  retryRow(10, 'WEIRD_NEW_CODE'), retryRow(11, 'WEIRD_NEW_CODE'),
+], RETRY_AT)
+writePlainSession(join(SESS_PROJECT, 'sess-retry-nocode'), [
+  { type: 'session', version: 4 },
+  retryRow(10, 'TRANSPORT'),
+  { type: 'llm/retry', seq: 11, time: 1011, data: { attempt: 3 } },
+], RETRY_AT)
+mod.resetSessionsCache()
+
+const retriesOf = async (id) => {
+  const r = await call('/git-tree/stats?sessionId=' + id)
+  const body = r.body || {}
+  return { status: r.status, retries: body.retries, body }
+}
+
+// R1) /stats 必须带 retries 顶层键且是对象（与 calls / turns / dispatch 并列的追加键）
+const retryTwo = await retriesOf('sess-retry-two')
+ok('stats 响应含 retries 键且是对象',
+  retryTwo.status === 200 && retryTwo.body.ok === true
+  && Object.prototype.hasOwnProperty.call(retryTwo.body, 'retries')
+  && retryTwo.retries !== null && typeof retryTwo.retries === 'object',
+  JSON.stringify({ status: retryTwo.status, retries: retryTwo.retries }))
+
+// R2) 2 种 code：total / kinds / byCode 全对
+ok('两种失败原因：total=3、kinds=2、byCode={TRANSPORT:2,SERVER:1}',
+  retryTwo.retries.total === 3 && retryTwo.retries.kinds === 2
+  && retryTwo.retries.byCode.TRANSPORT === 2 && retryTwo.retries.byCode.SERVER === 1
+  && Object.keys(retryTwo.retries.byCode).length === 2,
+  JSON.stringify(retryTwo.retries))
+
+// R3) 3 种 code → kinds === 3
+const retryThree = await retriesOf('sess-retry-three')
+ok('三种失败原因：kinds=3（TIMEOUT / RATE_LIMIT 都数到）',
+  retryThree.retries && retryThree.retries.total === 3 && retryThree.retries.kinds === 3
+  && retryThree.retries.byCode.TIMEOUT === 1 && retryThree.retries.byCode.RATE_LIMIT === 1,
+  JSON.stringify(retryThree.retries))
+
+// R4) 前向兼容：未知 code（WEIRD_NEW_CODE）照样进 byCode，不能只认写死的 4 个
+const retryNew = await retriesOf('sess-retry-new')
+ok('未知 code（WEIRD_NEW_CODE）照样按实际计数进 byCode（前向兼容）',
+  retryNew.retries && retryNew.retries.total === 2 && retryNew.retries.kinds === 1
+  && retryNew.retries.byCode.WEIRD_NEW_CODE === 2,
+  JSON.stringify(retryNew.retries))
+
+// R5) 缺 failure.code 的重试仍计入 total，但不发明 code
+const retryNoCode = await retriesOf('sess-retry-nocode')
+ok('缺 failure.code 的那条仍计入 total=2，byCode 只有 TRANSPORT:1（不发明 code）',
+  retryNoCode.retries && retryNoCode.retries.total === 2 && retryNoCode.retries.kinds === 1
+  && retryNoCode.retries.byCode.TRANSPORT === 1,
+  JSON.stringify(retryNoCode.retries))
+
+// R6) 量到了但 0 条 llm/retry → 三个零值，不是 null（量到 0 是 0）
+const retryPlain = await retriesOf('sess-plain')
+ok('0 重试的会话：retries={total:0,kinds:0,byCode:{}}（不是 null）',
+  retryPlain.status === 200 && retryPlain.retries !== null
+  && retryPlain.retries.total === 0 && retryPlain.retries.kinds === 0
+  && Object.keys(retryPlain.retries.byCode).length === 0,
+  JSON.stringify({ status: retryPlain.status, retries: retryPlain.retries }))
+
+// R7) 空目录（没量到）→ retries=null（量不到才是 null）
+const retryEmpty = await retriesOf('sess-empty')
+ok('空目录会话：retries=null（没量到 ≠ 0 次重试）',
+  retryEmpty.status === 200 && retryEmpty.retries === null,
+  JSON.stringify({ status: retryEmpty.status, retries: retryEmpty.retries }))
+
+// R8) 不倒退：retries 是顶层追加键，session 对象里没有；calls / turns / dispatch 同响应仍在
+ok('retries 是顶层追加键，session 对象里没有；calls / turns / dispatch 同响应仍在',
+  !Object.prototype.hasOwnProperty.call(retryTwo.body.session || {}, 'retries')
+  && Object.prototype.hasOwnProperty.call(retryTwo.body, 'calls')
+  && Object.prototype.hasOwnProperty.call(retryTwo.body, 'turns')
+  && Object.prototype.hasOwnProperty.call(retryTwo.body, 'dispatch')
+  && Object.prototype.hasOwnProperty.call(retryTwo.body, 'rhythm'),
+  JSON.stringify({ keys: Object.keys(retryTwo.body).sort().join(',') }))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()

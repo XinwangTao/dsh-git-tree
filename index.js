@@ -696,6 +696,9 @@ function makeCounter() {
      * 边扫边算会把「先 end 后 start」的文件拼法算成配对失败。 */
     turnStarts: [],
     turnEnds: [],
+    /* 重试原因的原料：每条 llm/retry 的 data.failure.code（字符串），没有 code 的记 null
+     * （仍计入 total）。不写死枚举 —— 以后新增的 code 照样进 byCode。 */
+    retryCodes: [],
     carry: '',
     line(line) {
       const trimmed = line.trim()
@@ -745,6 +748,17 @@ function makeCounter() {
           if (record && typeof record.time === 'number' && data && typeof data.turn === 'number') {
             if (record.type === 'turn/start') acc.turnStarts.push({ turn: data.turn, time: record.time })
             else if (record.type === 'turn/end') acc.turnEnds.push({ turn: data.turn, time: record.time })
+          }
+        } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
+      }
+      // 重试原因：与 turns 同一次流式扫描、同一趟解析，不为此再读一遍会话文件（大会话 30MB）
+      if (trimmed.includes('llm/retry')) {
+        try {
+          const record = JSON.parse(trimmed)
+          if (record && record.type === 'llm/retry') {
+            const failure = record.data && record.data.failure
+            const code = failure && typeof failure.code === 'string' && failure.code ? failure.code : null
+            acc.retryCodes.push(code)
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
@@ -1287,14 +1301,33 @@ function callsStats(toolCalls, turns) {
   }
 }
 
+/**
+ * 重试结构：total = llm/retry 条数；kinds = 出现过几种不同的 failure.code；
+ * byCode = 按 code 计数。只按实际出现的 code 收 —— **不写死 TRANSPORT/TIMEOUT/SERVER/RATE_LIMIT**，
+ * 未来新增的 code 照样进 byCode（缺 code 的只计入 total，不发明一个 code）。
+ *   · 量到了、确实一次没重试 → { total: 0, kinds: 0, byCode: {} }（量到 0 就是 0）；
+ *   · 整个字段解不出来（空目录 / 本机解不动 zstd / 超预算）由调用方给 null，绝不在这里伪造成 0。
+ */
+function retriesStats(codes) {
+  const byCode = {}
+  let total = 0
+  for (const code of codes) {
+    total += 1
+    if (typeof code === 'string' && code) byCode[code] = (byCode[code] || 0) + 1
+  }
+  return { total, kinds: Object.keys(byCode).length, byCode }
+}
+
 /* rhythm 也必须是 null：空目录 / 本机解不动 zstd 时「不知道」，不是「steady」。
  * effectiveness 同理 —— 没读到记录就不猜成功率与收益。
  * dispatch 同理 —— 没量过就不伪造成 0 次派发 / 0% 并行。
- * turns 同理 —— 没读到记录就不伪造成 0 个回合 / 0 毫秒。 */
+ * turns 同理 —— 没读到记录就不伪造成 0 个回合 / 0 毫秒。
+ * retries 同理 —— 没量到就不伪造成「0 次重试 / 0 种原因」。 */
 const NO_STATS = {
   title: null, records: null, compactions: null, toolCalls: null, rhythm: null, effectiveness: null,
   dispatch: null,
   turns: null,
+  retries: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1347,6 +1380,8 @@ async function measureSession(session, deadline) {
     dispatch: subagentDispatchStats(counter.dispatchCalls, counter.waitCalls),
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns: turnDurationStats(counter.turnStarts, counter.turnEnds),
+    // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
+    retries: retriesStats(counter.retryCodes),
   }
 }
 
@@ -1698,10 +1733,14 @@ export function apply(ctx) {
        * 分母直接复用上面已发布的 turns.count，不新算一个「回合数」。
        * 没量到就是 null —— 不伪造成「0 次调用 / 0.0 次每轮」。 */
       const { calls, callsPerTurn } = callsStats(found.toolCalls, turns)
+      /* 重试结构：同样出自那一条 measureSession（同一份磁盘历史）。
+       * 没量到（空目录 / 本机解不动 zstd / 超预算）就是 null；量到了但一次没重试是
+       * { total: 0, kinds: 0, byCode: {} } —— 量到 0 是 0，量不到才是 null。 */
+      const retries = found.retries === undefined ? null : found.retries
       // burn 与清单同一份分母（都按 value.all 算），点开单会话看到的分不会和列表里不一样
       sendJson(res, 200, {
         ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm, effectiveness, dispatch, turns,
-        calls, callsPerTurn,
+        calls, callsPerTurn, retries,
       })
     },
   }), 'git-tree: GET /git-tree/stats')
