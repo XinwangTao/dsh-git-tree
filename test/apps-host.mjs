@@ -1491,6 +1491,155 @@ ok('dispatch 不影响 rhythm / effectiveness（同一响应里仍是冻结值�
   && dispNoRegress.body.effectiveness && dispNoRegress.body.effectiveness.tokenRatio === 0.9,
   JSON.stringify({ rhythm: dispNoRegress.body.rhythm, eff: dispNoRegress.body.effectiveness }))
 
+/* ===== /git-tree/stats 的回合耗时：turn/start + turn/end 按 turn 号配对 =====
+ * 为什么要有：本机最大的 8 个会话中位回合 10 分钟 → 2.3 小时、最长单轮 3 秒 → 8.3 小时，
+ * 回看一个久远会话时最想知道的就是「哪一轮卡住了」。
+ * 这里每个 fixture 的耗时都是手算好的冻结值：
+ *   turn-pair   100 / 200 / 300        → median 200（奇数取正中）、span = 3300 - 1000 = 2300
+ *   turn-four   100 / 200 / 300 / 400  → median 300（偶数取 arr[2]，偏右，不插值）
+ *   turn-two    5000 / 10000           → median 10000（n=2 取 arr[1]）、comparable=false
+ *   turn-orphan 只有 end 没有 start    → 一个都配不上：count=0、四个数值键全 null
+ * sess-plain（已有 fixture）没有 turn 记录 → 0 个回合，同样不伪造成 0 毫秒
+ * sess-empty（已有 fixture）空目录        → turns=null（不知道 ≠ 0 个回合） */
+const TURN_AT = new Date(NOW + 6000)
+/** 每轮写成 real 形状：turn/start → user/message → turn/end（含 seq，history 才有节点）。 */
+const turnRecords = (spans) => {
+  const rows = [{ type: 'session', version: 4 }]
+  let seq = 1
+  for (const [turn, startAt, durationMs] of spans) {
+    rows.push({ type: 'turn/start', seq: seq++, time: startAt, data: { turn } })
+    rows.push({ type: 'user/message', seq: seq++, time: startAt + 1, data: { content: [{ type: 'text', text: '第 ' + turn + ' 轮' }] } })
+    rows.push({ type: 'turn/end', seq: seq++, time: startAt + durationMs, data: { turn, reason: { kind: 'completed' } } })
+  }
+  return rows
+}
+const TURN_FIXTURES = [
+  ['sess-turn-pair', [[1, 1000, 100], [2, 2000, 200], [3, 3000, 300]]],
+  ['sess-turn-four', [[1, 1000, 100], [2, 2000, 200], [3, 3000, 300], [4, 4000, 400]]],
+  ['sess-turn-two', [[1, 1000, 5000], [2, 20000, 10000]]],
+  // 只有 end 没有 start（turn 9）+ 只有 start 没有 end（turn 10）：两边都配不上
+  ['sess-turn-orphan', null],
+]
+for (const [id, spans] of TURN_FIXTURES) {
+  const records = spans
+    ? turnRecords(spans)
+    : [
+      { type: 'session', version: 4 },
+      { type: 'user/message', seq: 1, time: 3000, data: { content: [{ type: 'text', text: '孤儿回合' }] } },
+      { type: 'turn/end', seq: 2, time: 5000, data: { turn: 9, reason: { kind: 'interrupted' } } },
+      { type: 'turn/start', seq: 3, time: 6000, data: { turn: 10 } },
+    ]
+  writePlainSession(join(SESS_PROJECT, id), records, TURN_AT)
+}
+mod.resetSessionsCache()
+
+const turnsOf = async (id) => {
+  const r = await call('/git-tree/stats?sessionId=' + id)
+  const body = r.body || {}
+  return { status: r.status, turns: body.turns, body }
+}
+
+// T1) /stats 必须带 turns 键（顶层追加键，不改 session 原有字段）
+const turnPair = await turnsOf('sess-turn-pair')
+ok('stats 响应含 turns 键且是对象',
+  turnPair.status === 200 && turnPair.body.ok === true
+  && Object.prototype.hasOwnProperty.call(turnPair.body, 'turns')
+  && turnPair.turns !== null && typeof turnPair.turns === 'object',
+  JSON.stringify({ status: turnPair.status, turns: turnPair.turns }))
+
+// T2) 三个回合 100/200/300：中位取正中、最长/最短/最长轮号/会话跨度全部对得上
+ok('回合耗时：3 轮 100/200/300 → count=3 / median=200 / max=300(turn 3) / min=100 / span=2300 / comparable=true',
+  turnPair.turns && turnPair.turns.count === 3 && turnPair.turns.medianMs === 200
+  && turnPair.turns.maxMs === 300 && turnPair.turns.maxTurn === 3
+  && turnPair.turns.minMs === 100 && turnPair.turns.spanMs === 2300
+  && turnPair.turns.comparable === true,
+  JSON.stringify(turnPair.turns))
+
+// T3) history 的 turn-end 节点带上配对出来的 durationMs（值 = end.time - start.time）
+const turnHist = await call('/git-tree/history?sessionId=sess-turn-pair')
+const turnNodes = (turnHist.body && turnHist.body.nodes) || []
+const turnEnds = turnNodes.filter(n => n.kind === 'turn-end')
+ok('history：3 个 turn-end 节点各带 durationMs=100/200/300（配对值 = 时间差）',
+  turnHist.status === 200 && turnEnds.length === 3
+  && JSON.stringify(turnEnds.map(n => n.durationMs)) === JSON.stringify([100, 200, 300]),
+  JSON.stringify(turnEnds.map(n => ({ seq: n.seq, turn: n.turn, durationMs: n.durationMs }))))
+
+// T4) turn/start 不建节点、也不计入 totalRecords：3 轮只有 3 user + 3 turn-end = 6 行（有 start 节点就会是 9）
+ok('turn/start 不产生独立节点：3 轮只有 6 个节点、totalRecords=6（不是 9）',
+  turnNodes.length === 6 && turnHist.body.totalRecords === 6
+  && turnNodes.every(n => n.kind !== 'turn-start'),
+  JSON.stringify({ nodes: turnNodes.length, totalRecords: turnHist.body.totalRecords, kinds: turnNodes.map(n => n.kind) }))
+
+// T5) durationMs 必须是正整数（时间戳相减不可能是小数/负数/字符串）
+ok('durationMs 是正整数（三个节点都 > 0 且 Number.isInteger）',
+  turnEnds.every(n => Number.isInteger(n.durationMs) && n.durationMs > 0),
+  JSON.stringify(turnEnds.map(n => typeof n.durationMs + ':' + n.durationMs)))
+
+// T6) 配对不到 start 的 turn/end：节点**不带** durationMs 键（不是 0，也不是 null）
+const orphanHist = await call('/git-tree/history?sessionId=sess-turn-orphan')
+const orphanNodes = (orphanHist.body && orphanHist.body.nodes) || []
+const orphanEnd = orphanNodes.find(n => n.kind === 'turn-end') || {}
+ok('配对不到 turn/start 的 turn-end 节点没有 durationMs 键（不是 0、不是 null）',
+  orphanHist.status === 200 && orphanEnd.kind === 'turn-end'
+  && !Object.prototype.hasOwnProperty.call(orphanEnd, 'durationMs'),
+  JSON.stringify(orphanEnd))
+
+// T7) 一个回合都配不上 → count=0 且四个数值键全 null（绝不伪造成 0 毫秒）
+const orphanTurns = await turnsOf('sess-turn-orphan')
+ok('0 个可配对回合 → count=0 / medianMs=maxMs=minMs=spanMs=null / comparable=false（不伪造 0）',
+  orphanTurns.turns && orphanTurns.turns.count === 0
+  && orphanTurns.turns.medianMs === null && orphanTurns.turns.maxMs === null
+  && orphanTurns.turns.minMs === null && orphanTurns.turns.spanMs === null
+  && orphanTurns.turns.maxTurn === null && orphanTurns.turns.comparable === false,
+  JSON.stringify(orphanTurns.turns))
+
+// T8) 偶数个回合：4 轮 100/200/300/400 → arr[floor(4/2)] = arr[2] = 300（偏右，不插值）
+const turnFour = await turnsOf('sess-turn-four')
+ok('偶数回合：4 轮 100/200/300/400 → medianMs=300（arr[floor(4/2)]=arr[2]，口径偏右、不插值）',
+  turnFour.turns && turnFour.turns.count === 4 && turnFour.turns.medianMs === 300,
+  JSON.stringify(turnFour.turns))
+
+// T9) maxMs 与 maxTurn 必须指向最长那一轮；span 是「最后一个 end - 第一个 start」
+ok('maxMs=400 且 maxTurn=4（最长那一轮）/ minMs=100 / spanMs=3400（4400-1000）',
+  turnFour.turns && turnFour.turns.maxMs === 400 && turnFour.turns.maxTurn === 4
+  && turnFour.turns.minMs === 100 && turnFour.turns.spanMs === 3400,
+  JSON.stringify(turnFour.turns))
+
+// T10) count < 3 不硬判，但中位数照样是数字（2 轮 → arr[1]）
+const turnTwo = await turnsOf('sess-turn-two')
+ok('count<3：2 轮 5000/10000 → comparable=false，但 medianMs=10000 仍是数字（不下判断，不丢数）',
+  turnTwo.turns && turnTwo.turns.count === 2 && turnTwo.turns.comparable === false
+  && turnTwo.turns.medianMs === 10000,
+  JSON.stringify(turnTwo.turns))
+
+// T11) 有文件但 0 个回合 ≠ null：统计到了，确实没有 turn 记录
+const plainTurns = (await turnsOf('sess-plain')).turns
+ok('0 个回合的会话 turns.count=0 且数值全 null（与「没统计到」的 null 分开）',
+  plainTurns && plainTurns.count === 0 && plainTurns.medianMs === null
+  && plainTurns.comparable === false,
+  JSON.stringify(plainTurns))
+
+// T12) 空目录 → turns=null（不知道，不是「0 个回合」）
+const emptyTurns = await turnsOf('sess-empty')
+ok('空目录会话 turns=null（不伪造）',
+  emptyTurns.status === 200 && emptyTurns.turns === null,
+  JSON.stringify({ status: emptyTurns.status, turns: emptyTurns.turns }))
+
+// T13) 只发结论对象：恰好 7 个约定键，不回传原始 start/end 数组
+const turnKeys = Object.keys(turnPair.turns || {}).sort().join(',')
+ok('turns 只带 7 个约定键（comparable/count/maxMs/maxTurn/medianMs/minMs/spanMs），不回传原始数组',
+  turnKeys === 'comparable,count,maxMs,maxTurn,medianMs,minMs,spanMs', turnKeys)
+
+// T14) 不倒退：turns 是顶层追加键，session 对象里没有 turns；同响应里 rhythm/effectiveness/dispatch 仍在
+ok('turns 是顶层追加键，session 对象里没有 turns；rhythm/effectiveness/dispatch 同响应仍在',
+  !Object.prototype.hasOwnProperty.call(turnPair.body.session || {}, 'turns')
+  && (turnPair.body.session || {}).id === 'sess-turn-pair'
+  && Object.prototype.hasOwnProperty.call(turnPair.body, 'rhythm')
+  && Object.prototype.hasOwnProperty.call(turnPair.body, 'effectiveness')
+  && Object.prototype.hasOwnProperty.call(turnPair.body, 'dispatch'),
+  JSON.stringify({ sessionId: (turnPair.body.session || {}).id,
+    keys: Object.keys(turnPair.body).sort().join(',') }))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()

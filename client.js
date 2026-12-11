@@ -171,6 +171,14 @@
       rowTurnInterrupted: '本轮中断',
       rowTurnAborted: '本轮中止',
       rowTurnErrored: '本轮出错',
+      /* 回合耗时（Host 的 turn-end.durationMs）：一轮收尾才说得清「这轮花了多久」。
+       * 老 Host 不带 durationMs —— 那时的文案必须逐字退回（completed 不落行、异常行不加后缀）。 */
+      turnDurationRow: '第 {turn} 轮 · 耗时 {duration}',
+      turnDurationSuffix: ' · 耗时 {duration}',
+      // 底部「最慢一轮」：点它滚到那一行并高亮
+      slowestTurn: '最慢一轮：第 {turn} 轮，{duration}',
+      slowestTurnBare: '最慢一轮：{duration}',
+      slowestTurnAria: '跳到最慢的一轮',
       legendCompacted: '压缩共切掉 {tokens} tokens',
       // 压缩节奏：单次代价之外，「在加速还是稳定」才是上下文失控的早期信号
       compactRhythmAccelerating: '压缩在加速（间隔 {first} → {second} 条）',
@@ -379,6 +387,12 @@
       rowTurnInterrupted: 'Turn interrupted',
       rowTurnAborted: 'Turn aborted',
       rowTurnErrored: 'Turn errored',
+      // turn duration (Host turn-end.durationMs); old Host omits it and must render the old text verbatim
+      turnDurationRow: 'turn {turn} · {duration}',
+      turnDurationSuffix: ' · {duration}',
+      slowestTurn: 'slowest: turn {turn}, {duration}',
+      slowestTurnBare: 'slowest: {duration}',
+      slowestTurnAria: 'jump to slowest turn',
       legendCompacted: '{tokens} tokens compacted',
       // compaction rhythm: a single cost snapshot cannot show whether it is speeding up
       compactRhythmAccelerating: 'compaction accelerating ({first} → {second})',
@@ -1921,6 +1935,30 @@
     return Math.floor(m / 60) + 'h' + (m % 60) + 'm';
   }
 
+  /** 毫秒 → 人话耗时（回合耗时用）：zh「14 秒 / 19 分钟 / 2.8 小时」，en「14s / 19m / 2.8h」。
+   * 非数字 / 负数 / null / NaN / 0 一律空串 —— 0 毫秒不是「瞬时完成」，是「没测到」，
+   * 调用方据此整条不显示（与 formatTokens 对 0 的口径一致）。
+   * 注意与上面的 fmtDuration 区分：那个给「合并行」用，格式是 2m14s，被既有断言钉死了。 */
+  function formatDuration(ms, lang) {
+    if (typeof ms !== 'number' || !isFinite(ms) || ms <= 0) return '';
+    const en = lang === 'en';
+    const sec = ms / 1000;
+    let value;
+    let unit;
+    if (sec < 60) {
+      value = String(Math.max(1, Math.round(sec))); // 400ms 也说「1 秒」，绝不显示 0 秒
+      unit = en ? 's' : ' 秒';
+    } else if (sec < 3600) {
+      value = String(Math.max(1, Math.round(sec / 60)));
+      unit = en ? 'm' : ' 分钟';
+    } else {
+      // 一位小数；整数小时不带 .0（「2 小时」不是「2.0 小时」）
+      value = String(Math.round((sec / 3600) * 10) / 10).replace(/\.0$/, '');
+      unit = en ? 'h' : ' 小时';
+    }
+    return value + unit;
+  }
+
   function laneX(i) {
     return LANE_X0 + i * LANE_W;
   }
@@ -2305,15 +2343,35 @@
          * interrupted / aborted 复用错误行：glyph + isError 双打，错误导航（navRows 取并集）
          * 于是能直接跳到「这一轮是在哪被打断的」。 */
         const endReason = typeof node.reason === 'string' ? node.reason : '';
-        /* completed 每个 turn 都有一条，落成行就是一屏噪声 —— 只留异常收尾。
-         * 除了 interrupted / aborted，真实数据里还有 reason:'error'（本机实测 3 条），
-         * 早期只判前两者会把它**静默丢掉** —— 错误被吞掉正是这插件一直要防的事。 */
-        if (endReason !== 'interrupted' && endReason !== 'aborted' && endReason !== 'error') return;
+        /* 除了 interrupted / aborted，真实数据里还有 reason:'error'（本机实测 3 条），
+         * 早期只判前两者会把它**静默丢掉** —— 错误被吞掉正是这插件一直要防的事。
+         * 回合耗时（Host 配对 turn/start 后给的新键）：配对不到时**这个键根本不存在**，
+         * 不是 0 也不是 null。所以只看「有没有正数」，绝不把缺省当 0 秒。 */
+        const durMs = num(node.durationMs, 0);
+        const durText = durMs > 0 ? formatDuration(durMs, langKey) : '';
+        const isAbnormal = endReason === 'interrupted' || endReason === 'aborted' || endReason === 'error';
+        if (!isAbnormal) {
+          /* completed 收尾：老 Host 没有 durationMs → 照旧不落行（一屏全是噪声，行为一个字不变）。
+           * 新 Host 带耗时才有信息量：落一条「第 N 轮 · 耗时 X」当作回合分隔行 ——
+           * 底部「最慢一轮」点过来要落在这一行上，所以它必须是真实存在的一行。 */
+          if (!durText) return;
+          const sep = base;
+          sep.glyph = 'start';
+          sep.name = 'turn-end';
+          sep.title = node.turn == null
+            ? durText
+            : tr('turnDurationRow', { turn: node.turn, duration: durText });
+          sep.detail = '';
+          add(sep);
+          return;
+        }
         const row = base;
         row.glyph = 'error';
         row.isError = true;
-        row.title = endReason === 'aborted' ? tr('rowTurnAborted')
-          : (endReason === 'error' ? tr('rowTurnErrored') : tr('rowTurnInterrupted'));
+        row.name = 'turn-end';
+        row.title = (endReason === 'aborted' ? tr('rowTurnAborted')
+          : (endReason === 'error' ? tr('rowTurnErrored') : tr('rowTurnInterrupted')))
+          + (durText ? tr('turnDurationSuffix', { duration: durText }) : '');
         row.detail = oneLine(node.message || '', 160);
         add(row);
         return;
@@ -2737,12 +2795,31 @@
       lane.endMs = hi === -Infinity ? null : hi;
     });
 
+    /* ---- 11) 窗口内最慢的一轮（纯新增字段，rows / lanes 一律不动）----
+     * 只看真的配到 turn/start 的 turn-end（老 Host 没有 durationMs → 一个都不算 → null）。
+     * 并列时留先遇到的那条（seq 升序），结果稳定、可复现。 */
+    let slowestTurn = null;
+    nodeList.forEach(function (n) {
+      if (!n || n.kind !== 'turn-end') return;
+      const ms = num(n.durationMs, 0);
+      if (!(ms > 0)) return;
+      if (slowestTurn && ms <= slowestTurn.ms) return;
+      slowestTurn = {
+        seq: typeof n.seq === 'number' && isFinite(n.seq) ? n.seq : null,
+        turn: typeof n.turn === 'number' && isFinite(n.turn) ? n.turn : null,
+        ms: ms,
+      };
+    });
+
     return {
       rows: out, lanes: lanes, truncated: truncated, compactions: compactions,
       compactTokens: compactTokens, history: history,
       /* 压缩节奏的两个数据源（纯新增键，rows / lanes 结构不动）：
        * compactionSeqs 给算法（升序 seq）；compactionMarks 给火花线（seq + 该次切掉的 tokens）。 */
       compactionSeqs: compactionSeqs, compactionMarks: compactionMarks,
+      /* 最慢的一轮：底部那条「最慢一轮：…」与点击跳转都用它；slowestSeq 是同一 seq 的
+       * 直取别名（行定位按 seq 找「回合分隔行」），没有数据时两者都是 null。 */
+      slowestTurn: slowestTurn, slowestSeq: slowestTurn ? slowestTurn.seq : null,
     };
   }
 
@@ -3876,6 +3953,17 @@
           const effect = compactionEffectiveness(tree.compactionSeqs, effectTokens, rhythm);
           const effectText = compactionEffectText(effect, lang);
           const showEffect = effectText !== '';
+          /* 最慢的一轮：底部一条「最慢一轮：第 N 轮，X」+ 点了滚到那一行并高亮。
+           * 数据来自树本身（窗口内 durationMs 最大的 turn-end）；老 Host 没有 durationMs
+           * → slowest 为 null → 整条不渲染（绝不显示「最慢一轮：—」这种占位）。 */
+          const slowest = tree.slowestTurn || null;
+          const slowestMs = slowest ? num(slowest.ms, 0) : null;
+          const slowestDurText = slowestMs ? formatDuration(slowestMs, lang) : '';
+          const slowestText = slowestDurText
+            ? (slowest.turn == null
+              ? tt('slowestTurnBare', { duration: slowestDurText })
+              : tt('slowestTurn', { turn: slowest.turn, duration: slowestDurText }))
+            : '';
           const history = tree.history || null;
           /* 压缩 / 降档说明条：和「已折叠更早的 N 个事件」「加载更早的子代理」分工见 historyHint 注释 */
           const hint = historyHint({
@@ -3936,10 +4024,13 @@
                 /* 压缩有效性：真实环境里「底部那行为什么这么写」只能靠它确认
                  * （样本不足 / 老 Host 不带 tokens 时是 unknown，与「没数据」同义）。 */
                 compactVerdict: effect.verdict,
+                /* 最慢一轮的耗时（毫秒）：真实环境里「底部那条为什么没出现」只能靠它确认
+                 * （老 Host / 没配对 → null，与「没数据」同义）。 */
+                slowestTurnMs: slowestMs,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
-          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict]);
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -4865,6 +4956,20 @@
             flashRow(row.id);
           };
 
+          /* 底部「最慢一轮」点击：滚到那一行并高亮 —— 复用 jumpToRow（选中 + 滚对话 + 滚树 + 闪），
+           * 不另造一套定位。目标行按 seq 认（回合分隔行 = name 'turn-end' 且 seq === slowest.seq）；
+           * 找不到（行被行数上限截断 / 被搜索过滤掉）就什么都不做，绝不假装跳过去了。 */
+          const jumpToSlowest = function () {
+            if (!slowest) return;
+            for (let i = 0; i < visibleRows.length; i += 1) {
+              const r = visibleRows[i];
+              if (r && r.name === 'turn-end' && r.seq === slowest.seq) {
+                jumpToRow(r);
+                return;
+              }
+            }
+          };
+
           /* 在某个类别的候选行之间前后跳（n/N 键与底部控件共用）。
            * dir=1 下一个、dir=-1 上一个；两端循环，空列表直接不动。 */
           const gotoNav = function (kind, dir) {
@@ -5715,6 +5820,18 @@
                   'data-verdict': effect.verdict,
                 }, effectText)
                 : null,
+              /* 最慢的一轮：整条就是一个按钮 —— 点它 = 滚到那一行并高亮（jumpToRow）。
+               * 没有 durationMs 的老 Host 不渲染这一条（slowestText 为空）。 */
+              slowestText
+                ? h('button', {
+                  className: 'gt-btn gt-legend-hint gt-slowest',
+                  type: 'button',
+                  'data-gt': 'slowest-turn',
+                  'aria-label': tt('slowestTurnAria'),
+                  title: tt('slowestTurnAria'),
+                  onClick: jumpToSlowest,
+                }, slowestText)
+                : null,
               // 长会话只加载了尾部一页时，早先的子代理不在窗口里：给一个明确的「往前翻」入口
               lanes.length <= 1 && catalogList.length > 0
                 ? h('button', {
@@ -6051,6 +6168,8 @@
       computeStats: computeStats,
       formatSpan: formatSpan,
       formatTokens: formatTokens,
+      // 回合耗时（turn-end.durationMs）：纯函数给自测直接打，两种语言都可传
+      formatDuration: formatDuration,
       compactRangeText: compactRangeText,
       compactionRhythm: compactionRhythm,
       compactionRhythmText: compactionRhythmText,

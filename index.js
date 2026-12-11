@@ -653,6 +653,11 @@ function makeCounter() {
     dispatchCalls: [],
     // wait_agent 只数次数：它不产生 tool/result，「空转率」不可测，别去配对。
     waitCalls: 0,
+    /* 回合耗时的原料：turn/start 与 turn/end 的 {turn, time}。
+     * 收成两个数组、到扫描末尾再配对 —— 多文件拼接时行顺序不保证等于 seq 顺序，
+     * 边扫边算会把「先 end 后 start」的文件拼法算成配对失败。 */
+    turnStarts: [],
+    turnEnds: [],
     carry: '',
     line(line) {
       const trimmed = line.trim()
@@ -693,6 +698,17 @@ function makeCounter() {
             }
           }
         } catch { /* 同上 */ }
+      }
+      // turn/ 一次子串判断同时覆盖 start 与 end（turn/error 也会进来，靠 type 判断挡掉）
+      if (trimmed.includes('turn/')) {
+        try {
+          const record = JSON.parse(trimmed)
+          const data = record && record.data
+          if (record && typeof record.time === 'number' && data && typeof data.turn === 'number') {
+            if (record.type === 'turn/start') acc.turnStarts.push({ turn: data.turn, time: record.time })
+            else if (record.type === 'turn/end') acc.turnEnds.push({ turn: data.turn, time: record.time })
+          }
+        } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
       if (acc.title === null && trimmed.includes('user/message')) {
         try {
@@ -891,6 +907,10 @@ function mapRecords(lines) {
    * 为什么必须配对：实测 134 个 start + 124 个 summary，各自建节点会翻倍成 258 行，
    * 面板上一半是空的重复圆点。summary 只负责把 tokens/区间补进 start 的节点。 */
   const compactions = new Map()
+  /* 回合耗时的配对表：turn 号 -> turn/start 的 time。
+   * 只用来给同 turn 的 turn/end 补 durationMs，**不 push 节点** ——
+   * 每个回合多一行圆点纯粹是噪声；面板要的是「这一轮花了多久」。 */
+  const turnStarts = new Map()
   let totalRecords = 0
 
   const push = (node) => {
@@ -901,7 +921,7 @@ function mapRecords(lines) {
     const trimmed = line.trim()
     if (!trimmed) continue
     // 便宜的子串预筛：3 万行里每行都 JSON.parse 太亏
-    if (!/"(user\/message|assistant\/message|tool\/call|tool\/result|compaction\/start|compaction\/summary|compaction\/prune|llm\/retry|turn\/error|turn\/end|command)"/.test(trimmed)) {
+    if (!/"(user\/message|assistant\/message|tool\/call|tool\/result|compaction\/start|compaction\/summary|compaction\/prune|llm\/retry|turn\/error|turn\/end|turn\/start|command)"/.test(trimmed)) {
       continue
     }
     let record
@@ -1034,6 +1054,17 @@ function mapRecords(lines) {
       continue
     }
 
+    if (type === 'turn/start') {
+      /* 只为配对：不 push、也不计 totalRecords（与 compaction/summary 同一口径 —— 不产节点的记录不计数）。
+       * 同一 turn 出现多次 start（多文件拼接 / 重放）时留最早的那个，别把时长压小。 */
+      const data = record.data || {}
+      if (time !== null && typeof data.turn === 'number') {
+        const known = turnStarts.get(data.turn)
+        if (known === undefined || time < known) turnStarts.set(data.turn, time)
+      }
+      continue
+    }
+
     if (type === 'turn/end') {
       /* 一轮对话怎么结束的：reason.kind 原样取（实测 completed 64 / interrupted 1 / aborted 1）。
        * 这才是 turn-error 的真正数据来源；turn/error 分支保留，但别指望它出数据。 */
@@ -1045,6 +1076,15 @@ function mapRecords(lines) {
         ? data.reason.kind
         : (typeof data.reason === 'string' ? data.reason : null)
       if (reason) node.reason = reason
+      /* 回合耗时 = turn/end.time - turn/start.time。**只在配对成功且差值为正时写这个键**：
+       * 配对不到就不写（不是 0、不是 null）—— 0 会把「不知道」伪造成「瞬时完成」。 */
+      if (time !== null && typeof data.turn === 'number') {
+        const startedAt = turnStarts.get(data.turn)
+        if (typeof startedAt === 'number') {
+          const durationMs = Math.round(time - startedAt)
+          if (durationMs > 0) node.durationMs = durationMs
+        }
+      }
       totalRecords += 1
       push(node)
       continue
@@ -1138,12 +1178,68 @@ async function readSessionLines(files, deadline) {
   return { lines, timedOut: false }
 }
 
+/**
+ * 回合耗时：turn/start 与 turn/end 按 turn 号配对（顺序无关，多文件拼接/乱序都不怕）。
+ * 口径一次写清，免得客户端再猜一遍：
+ *   · count 只数**配到耗时**的回合；只有 end、只有 start、差值 <= 0 都不计入，也不伪造 0；
+ *   · medianMs = 排序后 arr[floor(n/2)] —— 奇数取正中，偶数取偏右那个（4 个 → arr[2]），不插值；
+ *   · maxTurn = 最长那一轮是第几轮；并列时取扫描时先遇到的那个；
+ *   · spanMs = 最后一个 turn/end - 第一个 turn/start（从第一轮开始到最后一轮结束）；
+ *   · 一个都没配上 → 四个数值键全 null + count 0 + comparable false（不伪造成 0 毫秒）。
+ * 输入：starts / ends 每项 { turn, time }（来自扫描时收的原始记录）。
+ */
+function turnDurationStats(starts, ends) {
+  const startList = Array.isArray(starts) ? starts : []
+  const endList = Array.isArray(ends) ? ends : []
+  const empty = {
+    count: 0, medianMs: null, maxMs: null, maxTurn: null, minMs: null, spanMs: null, comparable: false,
+  }
+  if (!startList.length || !endList.length) return empty
+  const startByTurn = new Map()
+  let firstStart = null
+  for (const entry of startList) {
+    const known = startByTurn.get(entry.turn)
+    if (known === undefined || entry.time < known) startByTurn.set(entry.turn, entry.time)
+    if (firstStart === null || entry.time < firstStart) firstStart = entry.time
+  }
+  let lastEnd = null
+  const durations = []
+  for (const entry of endList) {
+    if (lastEnd === null || entry.time > lastEnd) lastEnd = entry.time
+    const startedAt = startByTurn.get(entry.turn)
+    if (startedAt === undefined) continue
+    const durationMs = Math.round(entry.time - startedAt)
+    if (durationMs > 0) durations.push({ turn: entry.turn, durationMs })
+  }
+  if (!durations.length) return empty
+  const sorted = durations.map((item) => item.durationMs).sort((left, right) => left - right)
+  let maxMs = durations[0].durationMs
+  let maxTurn = durations[0].turn
+  for (const item of durations) {
+    if (item.durationMs > maxMs) {
+      maxMs = item.durationMs
+      maxTurn = item.turn
+    }
+  }
+  return {
+    count: durations.length,
+    medianMs: sorted[Math.floor(sorted.length / 2)],
+    maxMs,
+    maxTurn,
+    minMs: sorted[0],
+    spanMs: lastEnd !== null && firstStart !== null && lastEnd - firstStart > 0 ? lastEnd - firstStart : null,
+    comparable: durations.length >= 3,
+  }
+}
+
 /* rhythm 也必须是 null：空目录 / 本机解不动 zstd 时「不知道」，不是「steady」。
  * effectiveness 同理 —— 没读到记录就不猜成功率与收益。
- * dispatch 同理 —— 没量过就不伪造成 0 次派发 / 0% 并行。 */
+ * dispatch 同理 —— 没量过就不伪造成 0 次派发 / 0% 并行。
+ * turns 同理 —— 没读到记录就不伪造成 0 个回合 / 0 毫秒。 */
 const NO_STATS = {
   title: null, records: null, compactions: null, toolCalls: null, rhythm: null, effectiveness: null,
   dispatch: null,
+  turns: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1194,6 +1290,8 @@ async function measureSession(session, deadline) {
     effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
     // 派发结构：与 toolCalls 同一次流式扫描里收齐，不额外读盘
     dispatch: subagentDispatchStats(counter.dispatchCalls, counter.waitCalls),
+    // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
+    turns: turnDurationStats(counter.turnStarts, counter.turnEnds),
   }
 }
 
@@ -1526,9 +1624,12 @@ export function apply(ctx) {
       /* 派发结构：与 rhythm / effectiveness 同一条 measureSession 算出来（同一份磁盘历史）。
        * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null —— 不伪造成「0 次派发 / 0% 并行」。 */
       const dispatch = found.dispatch === undefined ? null : found.dispatch
+      /* 回合耗时：同样出自那一条 measureSession（同一份磁盘历史）。
+       * 没量过就是 null —— 不伪造成「0 个回合 / 0 毫秒」。 */
+      const turns = found.turns === undefined ? null : found.turns
       // burn 与清单同一份分母（都按 value.all 算），点开单会话看到的分不会和列表里不一样
       sendJson(res, 200, {
-        ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm, effectiveness, dispatch,
+        ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm, effectiveness, dispatch, turns,
       })
     },
   }), 'git-tree: GET /git-tree/stats')

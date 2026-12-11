@@ -703,6 +703,81 @@ function fakeRuntimeSmoke() {
   }));
   const effectFewCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (r) 回合耗时（Host turn-end.durationMs 配对成功才有这个键）：
+   *     带 durationMs → 回合分隔行要报出「第 3 轮 · 耗时 19 分钟」，底部还要有「最慢一轮」；
+   *     不带 durationMs（老 Host）→ 逐字退回旧文案：completed 不落行、interrupted 就是「本轮中断」。 */
+  store.set('dsh-git-tree:view.v1', 'tree');
+  store.set('dsh-git-tree:prefs', JSON.stringify({ lang: 'zh' }));
+  const turnDurNodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'turn-end', seq: 2, time: 2000, turn: 3, reason: 'completed', durationMs: 1140000 },
+  ];
+  effects.length = 0;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-turn-dur',
+    useChat: (selector) => selector({ legacy: { nodes: turnDurNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const turnDurCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const turnDurDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  const turnNoDurNodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'turn-end', seq: 2, time: 2000, turn: 3, reason: 'completed' },
+    { kind: 'turn-end', seq: 3, time: 3000, turn: 4, reason: 'interrupted' },
+  ];
+  effects.length = 0;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-turn-nodur',
+    useChat: (selector) => selector({ legacy: { nodes: turnNoDurNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const turnNoDurCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const turnNoDurDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  /* (s) 最慢一轮：两轮带耗时（1 分钟 / 2.8 小时）→ 底部出现可点的那一条；
+   *     同数据去掉 durationMs → 整条不渲染（绝不显示「最慢一轮：—」占位）。 */
+  const slowestNodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'turn-end', seq: 2, time: 2000, turn: 4, reason: 'completed', durationMs: 60000 },
+    { kind: 'turn-end', seq: 3, time: 3000, turn: 5, reason: 'completed', durationMs: 10080000 },
+  ];
+  effects.length = 0;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-slowest',
+    useChat: (selector) => selector({ legacy: { nodes: slowestNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const slowestCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const slowestDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  const noSlowestNodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'turn-end', seq: 2, time: 2000, turn: 4, reason: 'completed' },
+    { kind: 'turn-end', seq: 3, time: 3000, turn: 5, reason: 'interrupted' },
+  ];
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-no-slowest',
+    useChat: (selector) => selector({ legacy: { nodes: noSlowestNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const noSlowestCapture = { nodes: captured.nodes, text: captured.text };
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -718,6 +793,9 @@ function fakeRuntimeSmoke() {
     effectGoodCapture: effectGoodCapture, effectGoodDiag: effectGoodDiag,
     effectFewCapture: effectFewCapture,
     effectHalfFailCapture: effectHalfFailCapture, effectHalfFailDiag: effectHalfFailDiag,
+    turnDurCapture: turnDurCapture, turnDurDiag: turnDurDiag,
+    turnNoDurCapture: turnNoDurCapture, turnNoDurDiag: turnNoDurDiag,
+    slowestCapture: slowestCapture, slowestDiag: slowestDiag, noSlowestCapture: noSlowestCapture,
   };
 }
 
@@ -800,7 +878,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 158;
+const EXTRA_TOTAL = 169;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -2857,6 +2935,147 @@ testExtra('dispatchSummaryText 不可比 / null 一律空串', () => {
   assert.ok(cap, '缺少会话视图渲染捕获');
   const n = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'sessions-dispatch').length;
   assert.equal(n, 0, '拉不到 dispatch 时不许出现占位行，实际 ' + n);
+});
+
+/* ============ 回合耗时（turn-end.durationMs）：159–169 ============
+ * Host 只在配对到 turn/start 且差值为正时写这个键 —— 配对不到时**键不存在**（不是 0、不是 null）。
+ * 所以这里既钉死正常值，也钉死「没有这个键」时逐字退回旧文案。
+ */
+
+/* 159. 秒级：14000ms → 「14 秒」 */
+testExtra('159 formatDuration 秒级 zh', () => {
+  assert.equal(X.formatDuration(14000, 'zh'), '14 秒');
+});
+
+/* 160. 秒级 en + 语言参数必须真的可传 */
+testExtra('160 formatDuration 秒级 en', () => {
+  assert.equal(X.formatDuration(14000, 'en'), '14s');
+  assert.equal(X.formatDuration(14000), '14 秒', 'lang 缺省按 zh');
+  assert.equal(X.formatDuration(14000, 'fr'), '14 秒', '未知语言按 zh（与其他文案一致）');
+});
+
+/* 161. 分钟级：1140000ms → 19 分钟 / 19m */
+testExtra('161 formatDuration 分钟级', () => {
+  assert.equal(X.formatDuration(1140000, 'zh'), '19 分钟');
+  assert.equal(X.formatDuration(1140000, 'en'), '19m');
+  assert.equal(X.formatDuration(300000, 'zh'), '5 分钟');
+});
+
+/* 162. 小时级：10080000ms → 2.8 小时 / 2.8h；整数小时不带 .0 */
+testExtra('162 formatDuration 小时级', () => {
+  assert.equal(X.formatDuration(10080000, 'zh'), '2.8 小时');
+  assert.equal(X.formatDuration(10080000, 'en'), '2.8h');
+  assert.equal(X.formatDuration(7200000, 'zh'), '2 小时', '整数小时不许写成 2.0 小时');
+});
+
+/* 163. 无效值一律空串（调用方据此整条不显示，绝不显示「0 秒」） */
+testExtra('163 formatDuration 无效值一律空串', () => {
+  [0, null, undefined, '', NaN, '-5', -5, Infinity, {}].forEach((v) => {
+    assert.equal(X.formatDuration(v, 'zh'), '', '无效值应给空串，实际 ' + String(v) + ' → ' + X.formatDuration(v, 'zh'));
+  });
+});
+
+/* 164. 渲染 smoke：turn-end 带 durationMs → 该行文本含耗时 */
+testExtra('164 渲染 smoke turn-end 带 durationMs → 行文本含耗时', () => {
+  const cap = smokeResult && smokeResult.turnDurCapture;
+  assert.ok(cap, '缺少回合耗时渲染捕获');
+  const joined = cap.text.join('\n');
+  assert.ok(joined.indexOf('19 分钟') >= 0, '该行文本应含「19 分钟」，实际：' + joined.slice(0, 400));
+  assert.ok(joined.indexOf('第 3 轮') >= 0, '该行文本应含轮次「第 3 轮」，实际：' + joined.slice(0, 400));
+  assert.ok(cap.text.every((s) => s !== '耗时' && s !== '· 耗时'), '不许出现空的「耗时」占位');
+  const d = smokeResult.turnDurDiag;
+  assert.ok(d, 'lastDiag 未写入');
+  assert.equal(d.slowestTurnMs, 1140000, 'lastDiag.slowestTurnMs 实际 ' + (d && d.slowestTurnMs));
+});
+
+/* 165. 渲染 smoke：turn-end 不带 durationMs → 不崩、不显示耗时、逐字退回旧文案 */
+testExtra('165 渲染 smoke 无 durationMs → 逐字退回旧文案', () => {
+  const cap = smokeResult && smokeResult.turnNoDurCapture;
+  assert.ok(cap, '缺少无耗时渲染捕获');
+  const joined = cap.text.join('\n');
+  assert.ok(joined.indexOf('耗时') < 0, '没有 durationMs 时不许出现「耗时」，实际：' + joined.slice(0, 400));
+  // 行口径：completed 不落行，interrupted 落一行且标题逐字等于旧文案
+  const nodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'turn-end', seq: 2, time: 2000, turn: 3, reason: 'completed' },
+    { kind: 'turn-end', seq: 3, time: 3000, turn: 4, reason: 'interrupted' },
+  ];
+  const tree = X.buildRelayTree(nodes, [], []);
+  assert.equal(tree.rows.length, 2, 'completed 不落行、interrupted 落 1 行（总 2 行）');
+  const ends = tree.rows.filter((r) => r.name === 'turn-end');
+  assert.equal(ends.length, 1, 'turn-end 行数实际 ' + ends.length);
+  assert.equal(ends[0].title, '本轮中断', '无 durationMs 时标题必须逐字等于旧文案');
+  assert.equal(ends[0].isError, true, 'interrupted 仍按错误行渲染');
+});
+
+/* 166. buildRelayTree 返回 slowestTurn，指向窗口内 durationMs 最大的那一轮 */
+testExtra('166 slowestTurn 指向窗口内最慢的一轮', () => {
+  const nodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'turn-end', seq: 2, time: 2000, turn: 1, reason: 'completed', durationMs: 14000 },
+    { kind: 'turn-end', seq: 3, time: 3000, turn: 2, reason: 'completed', durationMs: 10080000 },
+    { kind: 'turn-end', seq: 4, time: 4000, turn: 3, reason: 'interrupted', durationMs: 1140000 },
+  ];
+  const tree = X.buildRelayTree(nodes, [], []);
+  assert.deepEqual(tree.slowestTurn, { seq: 3, turn: 2, ms: 10080000 },
+    'slowestTurn 实际 ' + JSON.stringify(tree.slowestTurn));
+  assert.equal(tree.slowestSeq, 3);
+  // 最慢那一轮必须真的有可跳转的那一行
+  const row = tree.rows.filter((r) => r.name === 'turn-end' && r.seq === 3)[0];
+  assert.ok(row, '最慢一轮没有可跳转的行');
+  assert.equal(row.title, '第 2 轮 · 耗时 2.8 小时');
+  assert.equal(row.isError, false);
+  // 英文侧同一行也要换语言（lang 透传到行标题，不是只会写中文）
+  const enTree = X.buildRelayTree(nodes, [], [], null, [], 'en');
+  const enRow = enTree.rows.filter((r) => r.name === 'turn-end' && r.seq === 3)[0];
+  assert.ok(enRow, '英文树里最慢一轮也该有行');
+  assert.equal(enRow.title, 'turn 2 · 2.8h');
+  // 纯新增：rows / lanes 仍是数组，行结构没动
+  assert.ok(Array.isArray(tree.rows) && Array.isArray(tree.lanes));
+});
+
+/* 167. 没有 durationMs（或 0 / null）→ slowestTurn === null，绝不伪造 */
+testExtra('167 无 durationMs → slowestTurn === null', () => {
+  const nodes = [
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'turn-end', seq: 2, time: 2000, turn: 1, reason: 'completed' },
+    { kind: 'turn-end', seq: 3, time: 3000, turn: 2, reason: 'interrupted' },
+    { kind: 'turn-end', seq: 4, time: 4000, turn: 3, reason: 'completed', durationMs: 0 },
+    { kind: 'turn-end', seq: 5, time: 5000, turn: 4, reason: 'completed', durationMs: null },
+  ];
+  const tree = X.buildRelayTree(nodes, [], []);
+  assert.strictEqual(tree.slowestTurn, null);
+  assert.strictEqual(tree.slowestSeq, null);
+  assert.strictEqual(X.buildRelayTree([], [], []).slowestTurn, null, '空树不许伪造最慢一轮');
+});
+
+/* 168. 渲染 smoke：有慢回合 → 底部出现 [data-gt="slowest-turn"]，含轮次与耗时且可点击 */
+testExtra('168 渲染 smoke 有慢回合 → 底部出现最慢一轮', () => {
+  const cap = smokeResult && smokeResult.slowestCapture;
+  assert.ok(cap, '缺少最慢一轮渲染捕获');
+  const els = cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'slowest-turn');
+  assert.equal(els.length, 1, '底部应恰好一条「最慢一轮」，实际 ' + els.length);
+  const el = els[0];
+  assert.equal(el.type, 'button', '必须可点击（button）');
+  assert.equal(typeof el.props.onClick, 'function', '必须挂了点击处理器');
+  assert.equal(el.props['aria-label'], '跳到最慢的一轮');
+  assert.equal(el.props.children, '最慢一轮：第 5 轮，2.8 小时');
+  // 点击处理器在没有 DOM 的假环境里也不许抛（跳转靠既有 jumpToRow，找不到就什么都不做）
+  assert.doesNotThrow(() => el.props.onClick(), '点击最慢一轮不许抛');
+  const d = smokeResult.slowestDiag;
+  assert.ok(d, 'lastDiag 未写入');
+  assert.equal(d.slowestTurnMs, 10080000, 'lastDiag.slowestTurnMs 实际 ' + (d && d.slowestTurnMs));
+});
+
+/* 169. 渲染 smoke：没有慢回合 → 底部整条不渲染 */
+testExtra('169 渲染 smoke 无慢回合 → 底部不出现最慢一轮', () => {
+  const cap = smokeResult && smokeResult.noSlowestCapture;
+  assert.ok(cap, '缺少无慢回合渲染捕获');
+  const n = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'slowest-turn').length;
+  assert.equal(n, 0, '没有 durationMs 时不许出现占位行，实际 ' + n);
+  const d = smokeResult.turnNoDurDiag;
+  assert.ok(d, 'lastDiag 未写入');
+  assert.strictEqual(d.slowestTurnMs, null, '没有 durationMs 时 lastDiag.slowestTurnMs 应为 null');
 });
 
 if (extraFailures.length) {
