@@ -1083,7 +1083,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 294;
+const EXTRA_TOTAL = 300;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -5425,6 +5425,100 @@ testExtra('294 趋势格窄面板（<=480px）隐藏，不撑破会话行', () =
     '趋势格必须 flex:0 0 auto（不参与伸缩，宽度由标题让出）。现有规则: ' + bodies.join(' | '));
   const media = /@media \(max-width: 480px\) \{ \.gt-session-trend \{ display:\s*none; \} \}/.exec(src);
   assert.ok(media, '缺 (max-width: 480px) 下隐藏 .gt-session-trend 的媒体查询：459px 固定宽在窄面板会裁掉右侧');
+});
+
+/* ===== 窄侧栏溢出（容器查询，v1.38.0）=====
+ * 背景：会话行的降级规则原来只有 @media（看视口宽），但侧栏宽是用户拖的 ——
+ * 实测侧栏拖到 400px、视口仍 1680px 时四格 computed display 全是 block，
+ * 行宽 399 而固定格之和 466，溢出 16 个元素、.gt-sessions-list 横向 +133px。
+ * 修法：把 .gt-sessions-list 变成查询容器，按容器宽（≈行宽）阶梯隐藏格子。
+ * 这些是静态 CSS 契约（同 238 / 294 的判据思路）：布局事实在 vm 沙箱里量不出来，
+ * 所以只咬住源码里的字面量 + 实测出来的阈值下限。
+ */
+
+/* 295 容器本体：没有 container-type 就没有容器查询，窄侧栏照旧溢出。 */
+testExtra('295 会话列表是容器查询的容器（container-type:inline-size）', () => {
+  const bodies = cssRuleBodies('.gt-sessions-list');
+  assert.ok(bodies.length >= 1, '找不到 .gt-sessions-list 规则块，断言不能空转');
+  assert.ok(bodies.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
+    '.gt-sessions-list 缺 container-type:inline-size —— 拖窄侧栏时没有东西按本容器宽度降级。现有规则: '
+    + bodies.join(' | '));
+});
+
+/* 296 至少两档，且宽档在前（先撤宽的格，再撤窄的格）。 */
+testExtra('296 存在 @container 且至少两档不同宽度，从宽到窄阶梯降级', () => {
+  const re = /@container\s*\(max-width:\s*(\d+)px\)/g;
+  const found = [];
+  let m;
+  while ((m = re.exec(src))) found.push(Number(m[1]));
+  const uniq = Array.from(new Set(found));
+  assert.ok(uniq.length >= 2,
+    '@container 宽度档少于 2 个（拖窄侧栏没有阶梯降级）。现有: ' + JSON.stringify(found));
+  const firstIdx = uniq.map((w) => found.indexOf(w));
+  assert.deepEqual(firstIdx, firstIdx.slice().sort((a, b) => a - b),
+    '宽度档必须从大到小排列（宽档在前，窄档在后）。现有: ' + JSON.stringify(found));
+});
+
+/* 297 两格必须都被 @container 覆盖：趋势 60px、均匀度 51px，是最先要撤的两格。 */
+testExtra('297 @container 里隐藏趋势格与均匀度格，且趋势先撤', () => {
+  const grab = (sel) => {
+    const re = new RegExp('@container\\s*\\(max-width:\\s*(\\d+)px\\)\\s*\\{\\s*' + sel
+      + '\\s*\\{\\s*display\\s*:\\s*none\\s*;?\\s*\\}\\s*\\}');
+    const m = re.exec(src);
+    return m ? Number(m[1]) : null;
+  };
+  const tTrend = grab('\\.gt-session-trend');
+  const tEven = grab('\\.gt-session-evenness');
+  assert.ok(tTrend !== null, '@container 里没有隐藏 .gt-session-trend —— 窄侧栏仍会被它撑破（60px）');
+  assert.ok(tEven !== null, '@container 里没有隐藏 .gt-session-evenness（51px）');
+  assert.ok(tTrend > tEven,
+    '趋势必须先于均匀度隐藏（趋势更宽：60px vs 51px）。趋势档 ' + tTrend + 'px / 均匀度档 ' + tEven + 'px');
+});
+
+/* 298 阈值不许凭感觉往下调：低于实测「整行装得下的最小行宽」就还会溢出。
+ * 实测（真实面板 + 本文件行 CSS + 13px 基准字号，最坏文案）：
+ *   含趋势 466 固定格 + 56 间隙 + 20 内边距 = 542px
+ *   撤趋势 406 + 48 + 20 = 474px
+ *   撤均匀度 355 + 40 + 20 = 415px
+ * 隐藏点必须 >= 该档需要宽，否则「已降级」的那一段仍然溢出（就是这次的 bug）。 */
+testExtra('298 容器查询阈值不低于实测「整行装得下的最小行宽」', () => {
+  const NEED = { trend: 542, evenness: 474, meta: 415 };
+  const grab = (sel) => {
+    const re = new RegExp('@container\\s*\\(max-width:\\s*(\\d+)px\\)\\s*\\{\\s*' + sel);
+    const m = re.exec(src);
+    return m ? Number(m[1]) : null;
+  };
+  const tTrend = grab('\\.gt-session-trend');
+  const tEven = grab('\\.gt-session-evenness');
+  const tMeta = grab('\\.gt-session-meta');
+  assert.ok(tTrend >= NEED.trend,
+    '趋势格隐藏点 ' + tTrend + 'px 低于实测需要 ' + NEED.trend + 'px：' + tTrend + '~' + NEED.trend
+    + 'px 这段仍会溢出右侧');
+  assert.ok(tEven >= NEED.evenness,
+    '均匀度隐藏点 ' + tEven + 'px 低于实测需要 ' + NEED.evenness + 'px');
+  assert.ok(tMeta >= NEED.meta,
+    'meta/时间隐藏点 ' + tMeta + 'px 低于实测需要 ' + NEED.meta + 'px');
+});
+
+/* 299 原来的 @media 不许删：窗口真的很窄时仍然有用，也是回归保护。 */
+testExtra('299 原有 @media 降级规则保留（窗口确实很窄时仍用）', () => {
+  const medias = [
+    '@media (max-width: 480px) { .gt-session-trend { display:none; } }',
+    '@media (max-width: 320px) { .gt-session-meta, .gt-session-evenness, .gt-session-time { display:none; } }',
+  ];
+  medias.forEach((m) => assert.ok(src.includes(m),
+    '原有媒体查询被删/被改写（窗口真窄时仍要靠它，且 294 的哨兵也依赖原文）：' + m));
+});
+
+/* 300 v1.27.0 的修法不许回退：标题必须能收缩到 0（flex:1 1 auto + min-width:0）。 */
+testExtra('300 .gt-session-title 仍能收缩（flex:1 1 auto + min-width:0）', () => {
+  const bodies = cssRuleBodies('.gt-session-title');
+  assert.ok(bodies.length >= 1, '找不到 .gt-session-title 规则块，断言不能空转');
+  assert.ok(bodies.some((b) => /(?:^|;|\s)min-width\s*:\s*0(?:px)?\s*(?:;|$)/.test(b)),
+    '.gt-session-title 丢了 min-width:0 —— 标题会把整行撑宽（v1.27.0 修过的那半）。现有规则: '
+    + bodies.join(' | '));
+  assert.ok(bodies.some((b) => /flex\s*:\s*1\s+1\s+auto/.test(b)),
+    '.gt-session-title 不再是 flex:1 1 auto —— 宽度不再由标题让出。现有规则: ' + bodies.join(' | '));
 });
 
 if (extraFailures.length) {

@@ -3909,7 +3909,11 @@
     '.gt-sessions-sort { flex:0 0 auto; max-width:144px; padding:1px 4px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); background: var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06)); color: inherit; font: inherit; font-size:11px; }',
     '.gt-sessions-sort:disabled { opacity:.55; }',
     '.gt-sessions-count { margin-left:auto; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
-    '.gt-sessions-list { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; padding:2px 0; }',
+    /* container-type:inline-size：侧栏宽是用户拖的，不是视口宽 —— 降级规则必须按「本容器有多宽」判断，
+       只有 @media 时把侧栏拖到 400px（视口还是 1680）不会有任何降级，整行溢出 143px（v1.27.0 没修完的那半）。
+       它的内容宽 = 会话行的行宽（列表无左右内边距），所以下面的 @container 阈值可以直接对行宽。
+       contain 的副作用只作用于本元素内部：行内只有普通文本 span，没有绝对/固定定位后代。 */
+    '.gt-sessions-list { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; padding:2px 0; container-type:inline-size; }',
     /* 「加载更早的会话」：列表之后、说明条之前的一条页脚，flex:0 0 auto 不抢列表高度 */
     '.gt-sessions-more { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:6px 10px; border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-session { display:flex; align-items:center; gap:8px; padding:4px 10px; border-radius:6px; min-width:0; cursor:pointer; }',
@@ -3935,7 +3939,8 @@
        最长的 meta 文案「记录 1,000 · 压缩 3 · 工具 100」）：这一行所有 flex:0 0 auto 的格子
        meta 135.3 + 均匀 64.1 + 趋势 56.6 + 压力 47.2 + 时间 52 + 色条 46 + 6 个 8px gap + 左右 20px 内边距
        = 459px（不含趋势是 402px）。所以宽度 >=480px 时整行刚好放得下（480 时标题还剩 11px），
-       **低于 480px 只会挤掉标题/溢出，不会自己收窄** —— 见下面 480px 那条媒体查询。 */
+       **低于 480px 只会挤掉标题/溢出，不会自己收窄** —— 见下面 480px 那条媒体查询。
+       （v1.38.0 起窄侧栏由 @container 620/560/500 三档接手：侧栏宽 ≠ 视口宽时 @media 不生效。） */
     '.gt-session-trend { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     /* 未统计（burn=null）：灰色虚线占位，不画彩色分色条，也不写 0 分 */
     '.gt-session-bar[data-level="none"] { box-sizing:border-box; background:transparent; border:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.22)); }',
@@ -3969,6 +3974,26 @@
     /* 极窄时继续退让（原有规则，未改）：连参考信息一起收掉，只留标题与色条 ——
        它们才真正回答「哪个会话最烧」。 */
     '@media (max-width: 320px) { .gt-session-meta, .gt-session-evenness, .gt-session-time { display:none; } }',
+    /* 容器查询降级（v1.38.0）：上面两条 @media 看的是**窗口**，拖窄侧栏时永远不触发
+       （实测侧栏拖到 300px、视口仍 1680px，四格 computed display 全是 block）。
+       这两条保留：窗口真的很窄时仍然有用 / 是回归保护，但降级不能只靠它们。
+
+       阈值不是拍的，是本机最坏文案（headless Chromium 1680 视口、13px 基准字号、
+       meta「记录 999999 · 压缩 9999 · 工具 99999」= 182px、时间「900 天前」= 52px、
+       趋势「加速 +500%」= 60px、均匀度「工具均匀 1」= 51px、压力 50px、色条 46、分 25）实测：
+         「整行装得下的最小行宽」= 固定格 + 间隙 + 内边距（标题可压到 0 也不许溢出）
+         含趋势        466 + 56 + 20 = 542px；再加「当前」徽章 ~38px → 580px
+         撤趋势后      406 + 48 + 20 = 474px；+徽章 → 512px
+         撤均匀度后    355 + 40 + 20 = 415px；+徽章 → 453px
+         再撤 meta/时间 121 + 24 + 20 = 165px（侧栏最窄 300 也装得下）
+       阈值在「需要宽 + 40px 标题余量」上下取整：620 / 560 / 500。
+       余量留着是有用的：不同系统 CJK 字体、meta 多一位数、时间到五位数都会多几个像素，
+       40px 余量实测下带「当前」徽章最紧的一档还剩 41px（真实面板拖拽实测）。
+       查询宽 = .gt-sessions-list 内容宽 ≈ .gt-session 的 clientWidth，阈值直接对得上。
+       默认侧栏 756px 全部高于 620，所以默认外观一个像素都不变。 */
+    '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
+    '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
+    '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
     '.gt-tab-title { font-weight:600; }',
   ].join('\n');
