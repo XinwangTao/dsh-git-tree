@@ -2,6 +2,42 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.16.0] - 2026-12-11
+
+这一版修的是**验证脚本跟不上功能**：两个随源码发布的验证脚本还躺在仓库里，断言却停在旧契约上。
+
+实测：`npm run verify:history` 输出「全部通过（10 passed, 0 failed）」，可 v1.10.0–v1.15.0 加的字段 —— `turns` / `pressure` / `dispatch` / `durationMs` / `repoVersion` / `stale` —— 两个脚本里**一条都没有**。它们只证明「脚本还在跑」，没证明「当前功能还对不对」。
+
+这是 v1.14.0、v1.15.0 同一个错误的**第三次**：拿「存在」当「有效」。前两次是拿 `apps.json` 与 `index.js` 的**存在**当有效性证明，这次是拿**脚本的存在**当「它验证了当前功能」。
+
+### Added
+
+- **`scripts/verify-history-real.mjs` 补上 v1.9–v1.13 的契约断言**：`durationMs` 是正整数、`turn/start` 不产生节点、`turns` 七键与中位数自洽、`dispatch` 八键、`pressure` / `pressureHeavy` 与阈值自洽、`sort=pressure` 时 `null` 排末尾、`repoVersion` 与 `stale` 关系自洽。它在进程内 `import()` 当前 `index.js` 并直接调路由，不需要跑着的 DSH，因此永远验证当前代码。
+- **`scripts/verify-live.mjs` 改为三态**：字段存在且正确 → PASS；存在但形状错 → FAIL；字段整体不存在 → SKIP，并报出运行实例的版本号与「需要重启到 >= 1.13」。**SKIP 不影响退出码，只有 FAIL 才 exit 1。**
+- **`docs/ARCHITECTURE.md` 新增第 24 节「验证脚本也会过时」**：现象、同上错误模式的第三次、两个脚本的定位差异（进程内 vs 连运行实例）、为什么用三态、端口为什么不能写死。
+
+### Changed
+
+- **`verify-live` 的端口取值不再只有硬编码默认值**：优先 `--url`、其次 `DSH_URL`、最后 fallback；连不上时明确提示「DSH 端口每次重启都会变，请用 `--url` 传当前的」，而不是让新用户以为插件坏了。
+- **`docs/APPS.md` 未改**：本版没有 HTTP 接口或 `apps.json` 字段变化，无可写内容，不为对齐版本号而凑改动。
+- **`package.json` 从 `1.15.0` 升到 `1.16.0`**（只动 `version`，别的键一个没动）。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.16.0`。
+- 文档自检：`CHANGELOG.md` 含 `[1.16.0]` 段且位于 `[1.15.0]` 之前；`docs/ARCHITECTURE.md` 含「验证脚本也会过时」一节。
+- 文档自检：`git diff -- package.json` 只有 `version` 一行改动，别的键一个没动。
+- 本节只记录文档与版本号的改动。两个验证脚本的实现与新增断言属实现侧，不在本节声明，也没有为它们编造运行结果。
+
+### 已知限制
+
+- **`verify-live` 在旧 Host 上会 SKIP 新字段的检查，跳过不等于通过**：它证明的是「运行中的实例没被新契约弄坏」，不是「当前代码的新契约都对」；后者只能靠 `verify-history-real` 兜住。
+- **`verify-history-real` 依赖本机有真实会话文件**：会话根默认取 `~/.dsh/sessions`（可用 `--root` 覆盖），空机器上样本不足只能报「测不了」（退出码 2），**不该被读成「功能没问题」**。
+- **打 tag 之前 `scripts/check-changelog-completeness.mjs` 的 F3 必然是红的**：它要求「CHANGELOG 顶部版本 == `package.json` 版本 == 最新 tag」，而本仓库最新 tag 仍是 `v1.15.0`。这不是回归，打完 `v1.16.0` tag 后该判据才成立。
+
+---
+
 ## [1.15.0] - 2026-12-11
 
 这一版修的是**装上了却用不了**：v1.14.0 让全新 clone 能装上，但装出来的插件可能根本加载不了。
