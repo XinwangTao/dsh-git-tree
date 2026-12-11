@@ -1867,8 +1867,12 @@ export function apply(ctx) {
         const picked = value.all.filter(session => matchesQuery(session, q))
         picked.sort(compareSessions(sort, order, scores))
         /* 分页：offset 超出 picked.length 时 slice 给出空数组（200，不报错）。
-         * hasMore 由「发出去之后还剩多少」算，用实发条数而不是 limit ——
-         * 最后一页不足 limit 时 limit 会把 hasMore 算成 true，等于骗客户端还有下一页。 */
+         * hasMore 由「发出去之后还剩多少」算，用**实发条数**而不是 limit —— 语义上直接
+         * 对应「已经发出去几条」，不依赖 slice 的截断行为：将来 page 的来源换成别的
+         * （比如先过滤再截、或按预算截断），这个表达式仍然成立。
+         * 这是**防御性写法，不是修复某个已知 bug** —— 当前 page 就是 slice 出来的，
+         * page.length = min(limit, total-offset)，offset + page.length 与 offset + limit
+         * 在现有实现里恒等，不存在「limit 会把 hasMore 算成 true」这回事。 */
         const page = picked.slice(offset, offset + limit)
         sendJson(res, 200, {
           ok: true,

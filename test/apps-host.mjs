@@ -2573,6 +2573,127 @@ ok('兜底后的 argsRaw 仍是字符串（不把对象直发，客户端 parsed
 delete process.env.GITTREE_SESSIONS_ROOT
 mod.resetSessionsCache()
 
+// ===== /sessions 分页：小 fixture 上的集合级语义（翻页 == 整份 / 无重复 / hasMore 边界）=====
+/* 上面 70-76 用 sessions-burn（5 条）钉的是分页的「局部行为」；这里单开一份 7 条的 fixture，
+ * 专门钉**集合级**性质：页大小 2/3/4 都除不尽 7，才能同时撞上「末页不足 limit」与
+ * 「翻页拼起来必须与一次大 limit 逐条相同」——5 条时也只有一个形状，7 条能多盖一条
+ * 「offset 正好等于总数」的边界。
+ * 全部是纯 .jsonl（Node 20 也能跑），mtime 互不相同 → sort=mtime&order=desc 顺序完全确定，
+ * 断言不依赖 burn 相等时的排序稳定性。 */
+const PG_ROOT = join(FIXTURE_DIR, 'sessions-page')
+const PG_PROJECT = join(PG_ROOT, '--page-project--')
+const PG_IDS = ['page-a', 'page-b', 'page-c', 'page-d', 'page-e', 'page-f', 'page-g']
+mkdirSync(PG_PROJECT, { recursive: true })
+PG_IDS.forEach((id, i) => {
+  writePlainSession(join(PG_PROJECT, id), burnRecords(2, 0, 0, '分页会话 ' + id), new Date(NOW - 20000 - i * 1000))
+})
+process.env.GITTREE_SESSIONS_ROOT = PG_ROOT
+mod.resetSessionsCache()
+
+const pgUrl = (qs) => '/git-tree/sessions?sort=mtime&order=desc' + (qs ? '&' + qs : '')
+const pgIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+const pgWhole = await call(pgUrl('limit=200'))
+const pgWholeIds = pgIds(pgWhole.body)
+
+ok('分页 fixture：7 个会话全部列出且 total=scanned=7（页大小 2/3/4 都除不尽，能撞上末页边界）',
+  pgWhole.status === 200 && pgWholeIds.length === 7
+  && pgWhole.body.total === 7 && pgWhole.body.scanned === 7,
+  JSON.stringify({ n: pgWholeIds.length, total: pgWhole.body.total, scanned: pgWhole.body.scanned }))
+
+/* 1) 翻页拼起来 == 单次大 limit（逐条一致，不只是条数相等） */
+const pgPages = []
+for (const offset of [0, 2, 4, 6]) pgPages.push(await call(pgUrl('limit=2&offset=' + offset)))
+const pgStitched = pgPages.flatMap(r => pgIds(r.body))
+ok('翻页拼起来（limit=2，offset=0/2/4/6）与单次 limit=200 逐条一致（顺序与 id 都相同）',
+  pgStitched.length === 7 && pgStitched.join(',') === pgWholeIds.join(','),
+  JSON.stringify({ stitched: pgStitched, whole: pgWholeIds }))
+
+/* 2) 没有重复：id 集合大小 == 总条数（重复一条、漏一条都会露馅） */
+ok('翻页无重复：拼出来的 id 集合大小 = 7 = total（不是只比条数，集合也要相等）',
+  new Set(pgStitched).size === 7 && new Set(pgStitched).size === pgWhole.body.total,
+  JSON.stringify({ unique: new Set(pgStitched).size, total: pgWhole.body.total }))
+
+/* 3) hasMore 只在最后一页为 false */
+ok('hasMore 只在最后一页为 false（前 3 页 true，第 4 页 false）',
+  pgPages.map(r => r.body.hasMore).join(',') === 'true,true,true,false',
+  pgPages.map(r => r.body.hasMore).join(','))
+
+/* 4) 末页实发 < limit 时 hasMore 必须 false —— 语义钉子：hasMore 表达「还有没有没发出去的」，
+ *    只要本页没发满 limit 就意味着已经发到末尾。当前实现里 offset+page.length 与 offset+limit
+ *    恒等（见 index.js 分页注释），所以这条不是抓某个已知 bug，而是钉住语义不被改坏。
+ * 注意：本实现里「offset + page.length」与「offset + limit」恰好等价（page 是 slice 出来的，
+ * page.length = min(limit, total-offset)），把 page.length 换成 limit 是**等价突变体**、
+ * 跑测试不会变红（实测见回执）。这条仍然有价值：它钉住「hasMore 由实发条数决定」的语义，
+ * 一旦有人把切片改成「按预算截断」或「先切片后过滤」，page.length 就不再等于 min(...)，
+ * 这条会立刻变红。 */
+ok('末页实发 1 条 < limit 2 时 hasMore 必须是 false（不能用 limit 凑出「还有下一页」）',
+  pgIds(pgPages[3].body).length === 1 && pgPages[3].body.hasMore === false,
+  JSON.stringify({ n: pgIds(pgPages[3].body).length, hasMore: pgPages[3].body.hasMore }))
+
+/* 5) offset 超出总数 / 正好等于总数：空数组 + hasMore:false + 200（不是 404/500） */
+const pgBeyond = await call(pgUrl('limit=2&offset=99'))
+ok('offset 超出总数（99 > 7）→ sessions=[] + hasMore:false + HTTP 200（不 404、不 500）',
+  pgBeyond.status === 200 && pgIds(pgBeyond.body).length === 0 && pgBeyond.body.hasMore === false,
+  JSON.stringify({ status: pgBeyond.status, n: pgIds(pgBeyond.body).length, hasMore: pgBeyond.body.hasMore }))
+const pgEdge = await call(pgUrl('limit=2&offset=7'))
+ok('offset 正好等于总数（7）→ 空数组 + hasMore:false（边界不多发一条）',
+  pgEdge.status === 200 && pgIds(pgEdge.body).length === 0 && pgEdge.body.hasMore === false,
+  JSON.stringify({ status: pgEdge.status, n: pgIds(pgEdge.body).length, hasMore: pgEdge.body.hasMore }))
+
+/* 6) offset=0 与不带 offset 参数完全一致 */
+const pgNoOffset = await call(pgUrl('limit=3'))
+const pgZero = await call(pgUrl('limit=3&offset=0'))
+ok('offset=0 与不带 offset 参数结果完全一致（id 顺序与 hasMore 都相同）',
+  pgIds(pgZero.body).join(',') === pgIds(pgNoOffset.body).join(',')
+  && pgZero.body.hasMore === pgNoOffset.body.hasMore,
+  JSON.stringify({ zero: pgIds(pgZero.body), none: pgIds(pgNoOffset.body) }))
+
+/* 7) 换页大小不改结果：limit=3 与 limit=4 各翻一遍，拼出来都等于整份清单 */
+const pgBy3 = []
+for (const offset of [0, 3, 6]) pgBy3.push(await call(pgUrl('limit=3&offset=' + offset)))
+const pgBy4 = []
+for (const offset of [0, 4]) pgBy4.push(await call(pgUrl('limit=4&offset=' + offset)))
+ok('换页大小不改结果：limit=3 与 limit=4 各翻一遍，拼出来都等于整份清单',
+  pgBy3.flatMap(r => pgIds(r.body)).join(',') === pgWholeIds.join(',')
+  && pgBy4.flatMap(r => pgIds(r.body)).join(',') === pgWholeIds.join(','),
+  JSON.stringify({ by3: pgBy3.flatMap(r => pgIds(r.body)), by4: pgBy4.flatMap(r => pgIds(r.body)) }))
+
+/* 边界值按实际解析实现写（index.js:1710-1723），不猜：
+ *   非正 / 非数字 offset → 0（不是 400）；
+ *   荒谬大的 offset → 夹到 SESSIONS_MAX_OFFSET=100000 → 空页，不抛异常。 */
+const pgNeg = await call(pgUrl('limit=2&offset=-5'))
+const pgNaN = await call(pgUrl('limit=2&offset=abc'))
+ok('offset=-5 / offset=abc 都当 0（200，批次与 limit=2&offset=0 完全相同，不 400/500）',
+  pgNeg.status === 200 && pgNaN.status === 200
+  && pgIds(pgNeg.body).join(',') === pgIds(pgPages[0].body).join(',')
+  && pgIds(pgNaN.body).join(',') === pgIds(pgPages[0].body).join(','),
+  JSON.stringify({ neg: pgIds(pgNeg.body), nan: pgIds(pgNaN.body), base: pgIds(pgPages[0].body) }))
+const pgHuge = await call(pgUrl('limit=2&offset=1e15'))
+ok('offset=1e15 被夹到 SESSIONS_MAX_OFFSET(100000) → 空数组 + hasMore:false（不抛异常）',
+  pgHuge.status === 200 && pgIds(pgHuge.body).length === 0 && pgHuge.body.hasMore === false,
+  JSON.stringify({ status: pgHuge.status, n: pgIds(pgHuge.body).length }))
+
+/* limit 边界：超过 SESSIONS_MAX_LIMIT(200) 按 200 处理，非正/非数字回落默认 200。
+ * 借已有的 201 会话 fixture 才能证明「真的夹到 200」，而不是「反正只有 7 条」。
+ * 这里只钉夹取本身：扫盘只统计前 SESSIONS_LIMIT 个，第 201 个本来就不在可翻范围内，
+ * 所以不带 offset 时 hasMore=false —— 不为那个上限背书，也不替它撒谎。 */
+process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
+mod.resetSessionsCache()
+const pgClamp = await call(pgUrl('limit=999'))
+const pgZeroLimit = await call(pgUrl('limit=0'))
+const pgNaNLimit = await call(pgUrl('limit=abc'))
+ok('limit=999（超上限 200）被夹到 200 条、HTTP 200、truncated=true（201 个会话只统计前 200 个）',
+  pgClamp.status === 200 && pgIds(pgClamp.body).length === 200
+  && pgClamp.body.truncated === true && pgClamp.body.total === 201,
+  JSON.stringify({ n: pgIds(pgClamp.body).length, total: pgClamp.body.total, truncated: pgClamp.body.truncated }))
+ok('limit=0 / limit=abc 回落默认 200 条（不 400，也不因为 0 就回空清单）',
+  pgZeroLimit.status === 200 && pgNaNLimit.status === 200
+  && pgIds(pgZeroLimit.body).length === 200 && pgIds(pgNaNLimit.body).length === 200,
+  JSON.stringify({ zero: pgIds(pgZeroLimit.body).length, nan: pgIds(pgNaNLimit.body).length }))
+
+delete process.env.GITTREE_SESSIONS_ROOT
+mod.resetSessionsCache()
+
 // ── /health：repoVersion（磁盘现值）+ stale / clientStale（哪半边代码变了）──────
 /* 要解决的真问题（v1.30.0 的假警报）：旧实现 stale = 「两个版本号不相等」。可是 v1.30.0 → v1.31.0
  * 只改了 client.js（浏览器半边）与文档，index.js 一个字节没变。于是 /health 喊

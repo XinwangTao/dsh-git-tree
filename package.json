@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-git-tree",
-  "version": "1.47.0",
+  "version": "1.48.0",
   "private": true,
   "type": "module",
   "description": "Lancer-style GitTree event graph in the DSH right sidebar: colored swim lanes, subagent fork beams, per-event glyphs, a launchable app toolbar, keyboard error navigation, and JSON export of the captured events.",
