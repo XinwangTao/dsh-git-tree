@@ -867,6 +867,30 @@ function fakeRuntimeSmoke() {
   }));
   const sessionsTrendCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (k4d) 会话体积（Host 契约：publicSession.bytes，扫盘时就有、永不 null）。
+   *      32.2MB / 566KB / 900B 三行各长出一格；第四行 bytes=null → **整格不渲染**
+   *      （不是 0B：0B 是文件真的空的，null 是没拿到）。
+   *      这条是端到端看门狗：把 client.js 里 bytesText 的判空改成 String(bytes) 或画 0B，
+   *      纯函数断言仍然是绿的，只有渲染能拦住「null 行凭空长出一格 / 空值被画成 0B」。 */
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-bytes-32mb', project: 'p1', title: '32.2MB 的超大会话', mtime: 3000, bytes: 32.2 * 1024 * 1024, records: 16860, compactions: 30, toolCalls: 900, burn: 100 },
+      { id: 'sess-bytes-566kb', project: 'p1', title: '566KB 的会话', mtime: 2000, bytes: 566 * 1024, records: 900, compactions: 3, toolCalls: 120, burn: 80 },
+      { id: 'sess-bytes-900b', project: 'p1', title: '900B 的会话', mtime: 1500, bytes: 900, records: 8, compactions: 0, toolCalls: 2, burn: 60 },
+      { id: 'sess-bytes-null', project: 'p1', title: 'bytes 为 null 的会话', mtime: 1000, bytes: null, records: null, compactions: null, toolCalls: null, burn: null },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-bytes',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsBytesCapture = { nodes: captured.nodes, text: captured.text };
+
   /* (k5) 插件已更新但没重启（GET /git-tree/health 的 stale / repoVersion / version）：
    *      磁盘 1.12.1、运行中 1.9.0 → 提示条出现且两个版本号都在；同一份数据 stale=false →
    *      整条不渲染（老 Host 没有这两个字段时行为与升级前一致）。health 走 props 注入：
@@ -995,6 +1019,7 @@ function fakeRuntimeSmoke() {
     sessionsPressureCapture: sessionsPressureCapture, sessionsNoPressureCapture: sessionsNoPressureCapture,
     sessionsEvennessCapture: sessionsEvennessCapture,
     sessionsTrendCapture: sessionsTrendCapture,
+    sessionsBytesCapture: sessionsBytesCapture,
     staleCapture: staleCapture, staleDiag: staleDiag,
     noStaleCapture: noStaleCapture, noStaleDiag: noStaleDiag,
     staleDismissedCapture: staleDismissedCapture,
@@ -1083,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 304;
+const EXTRA_TOTAL = 311;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -5603,6 +5628,143 @@ testExtra('304 回归保护：@container 三条降级规则逐字仍在', () => 
     '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
   ];
   rules.forEach((r) => assert.ok(src.includes(r), 'v1.38.0 的容器查询被删/被改写：' + r));
+});
+
+/* ===== 会话体积（bytes，v1.41.0）=========================================
+ * 背景：bytes 是 /sessions 的字段、也是 9 个排序键之一，却从来没有渲染过。
+ * 按体积排序时最该被看见的超大会话，records / compactions / toolCalls 全是 null
+ * （超出解压预算，Host 诚实地说「没算出来」），bytes 是那些行**唯一能显示的东西**。
+ * 这里守四件事：格式化（量级 / 进位）、null 与坏形状不伪造 0B、渲染接线、
+ * 以及这一格不许把会话行撑破（新增固定格 = 布局风险，同 294/297/298 的判据思路）。
+ */
+
+/* 305 三个真实量级：32.2MB / 566KB / 900B。 */
+testExtra('305 体积格格式化：32.2MB / 566KB / 900B', () => {
+  assert.strictEqual(X.formatBytesText(32.2 * 1024 * 1024), '32.2MB');
+  assert.strictEqual(X.formatBytesText(566 * 1024), '566KB');
+  assert.strictEqual(X.formatBytesText(900), '900B');
+  // 1 位小数且不补零：566.0KB 那种写法等于凭空多报一位精度
+  assert.strictEqual(/\.0[A-Z]/.test(X.formatBytesText(566 * 1024)), false,
+    '整数 KB 被写成 566.0KB：' + X.formatBytesText(566 * 1024));
+  assert.strictEqual(/\.0[A-Z]/.test(X.formatBytesText(900)), false, '整数 B 被写成 900.0B');
+});
+
+/* 306 进位只进不退：四舍五入后到 1024 就再进一级，绝不出现「1024KB」这种读数。 */
+testExtra('306 体积格进位：1024→1KB、1536→1.5KB、1048575→1MB（无 1024KB）', () => {
+  assert.strictEqual(X.formatBytesText(1024), '1KB');
+  assert.strictEqual(X.formatBytesText(1536), '1.5KB');
+  assert.strictEqual(X.formatBytesText(1023), '1023B');
+  assert.strictEqual(X.formatBytesText(1048575), '1MB', '1023.999KB 必须进位成 1MB');
+  assert.strictEqual(X.formatBytesText(1023.96 * 1024), '1MB', '四舍五入后才满 1024 的也要进位');
+  assert.strictEqual(X.formatBytesText(1.5 * 1024 * 1024 * 1024), '1.5GB');
+  [1048575, 1023.96 * 1024, 1023.999 * 1024 * 1024].forEach((v) => {
+    assert.strictEqual(/^1024/.test(X.formatBytesText(v)), false,
+      '出现了 1024 前缀的读数（该进位了）: ' + X.formatBytesText(v));
+  });
+  // 0 字节是「文件真的是空的」，如实写 0B —— 它和 null（没拿到）不是一回事
+  assert.strictEqual(X.formatBytesText(0), '0B');
+});
+
+/* 307 null / 缺失键 / 坏形状一律空串且不抛：调用方据此整格不渲染。
+ *     绝不许画成 0B —— 0B 是「空会话」，null 是「没拿到」，混成一个数就是编数据。 */
+testExtra('307 体积格 null / 坏形状：空串、不抛、绝不画 0B', () => {
+  assert.strictEqual(X.formatBytesText(null), '', 'null 必须空串');
+  assert.strictEqual(X.formatBytesText(undefined), '', 'undefined 必须空串');
+  const oldHostRow = { id: 'sess-old-host' };
+  assert.strictEqual(X.formatBytesText(oldHostRow.bytes), '', '老 Host 缺 bytes 键必须空串');
+  const bad = ['32', 'x', '', NaN, Infinity, -Infinity, -1, -0.5, true, false, {}, [], function () {}, Symbol('b')];
+  bad.forEach((v) => {
+    assert.doesNotThrow(() => X.formatBytesText(v), '坏形状抛错了: ' + String(v));
+    assert.strictEqual(X.formatBytesText(v), '', '坏形状必须空串: ' + String(v));
+  });
+  assert.notStrictEqual(X.formatBytesText(null), '0B', 'null 被画成了 0B');
+});
+
+/* 308 渲染：三条有值的行各长出一格，bytes=null 那一行整段不存在。 */
+testExtra('308 渲染：有值的行显示体积，bytes=null 整段不渲染', () => {
+  const cap = smokeResult && smokeResult.sessionsBytesCapture;
+  assert.ok(cap, '缺少体积渲染捕获');
+  const cells = cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'session-bytes');
+  assert.strictEqual(cells.length, 3, '只有三行有值，null 行必须整段不渲染，实际 ' + cells.length);
+  const texts = cells.map((n) => String(n.props.children));
+  ['32.2MB', '566KB', '900B'].forEach((want) => {
+    assert.ok(texts.indexOf(want) >= 0, want + ' 没上屏: ' + texts.join(' | '));
+  });
+  texts.forEach((t) => {
+    assert.strictEqual(t.indexOf('—'), -1, '空白不许用 — 占位: ' + t);
+    assert.notStrictEqual(t, '0B', 'null 行不该出现 0B');
+  });
+  cells.forEach((n) => {
+    assert.ok(typeof n.props.title === 'string' && n.props.title.trim().length > 0,
+      '每一格都要带说明（单独一个 32.2MB，用户不知道是什么）');
+  });
+  const rows = cap.nodes.filter((n) => n.props && typeof n.props.className === 'string'
+    && n.props.className.indexOf('gt-session') >= 0 && n.props['data-session']);
+  assert.strictEqual(rows.length, 4, '四个会话应都在（加一格不许挤掉行），实际 ' + rows.length);
+});
+
+/* 309 新格子必须纳入 @container 降级，且阈值不低于实测「整行装得下」的最小行宽。
+ *     实测（headless Chromium / 1680 视口 / 本文件行 CSS / 13px 基准字号）：
+ *     · 该格 900B=25 / 566KB=32 / 32.2MB=38px，最宽合法形态「999.9MB」≈46px
+ *     · 756 档：标题 253→207（正好 −46 = 38+8），evenness/trend/pressure/time/bar/score 的 x 不动
+ *     · 最坏文案固定格之和 512 + 8 个间隙 64 + 内边距 20 = 596px（+「当前」徽章 38 = 634）
+ *     隐藏点 >= 596 才叫「已降级」；再要求它比趋势那一档更宽（它更靠左，先挤标题）。 */
+testExtra('309 体积格纳入 @container 降级，阈值不低于实测 596px 且先于趋势撤', () => {
+  const grab = (sel) => {
+    const re = new RegExp('@container\\s*\\(max-width:\\s*(\\d+)px\\)\\s*\\{\\s*' + sel
+      + '\\s*\\{\\s*display\\s*:\\s*none\\s*;?\\s*\\}\\s*\\}');
+    const m = re.exec(src);
+    return m ? Number(m[1]) : null;
+  };
+  const tBytes = grab('\\.gt-session-bytes');
+  assert.ok(tBytes !== null,
+    '@container 里没有隐藏 .gt-session-bytes —— 窄侧栏里这一格会挤掉标题并撑破行');
+  assert.ok(tBytes >= 596,
+    '体积格隐藏点 ' + tBytes + 'px 低于实测「整行装得下」的 596px：'
+    + tBytes + '~596px 这段仍会溢出右侧');
+  const tTrend = grab('\\.gt-session-trend');
+  assert.ok(tTrend !== null, '@container 里没有隐藏 .gt-session-trend');
+  assert.ok(tBytes > tTrend,
+    '体积格必须先于趋势撤掉（它排在 meta 之后、更靠左）。体积 ' + tBytes + 'px / 趋势 ' + tTrend + 'px');
+});
+
+/* 310 回归保护：v1.38.0 的三条 @container 与 .gt-sessions-list 的 container-type 逐字仍在。
+ *     加新格子最危险的不是新代码，是把旧的降级规则顺手改掉（改了就整段窄档失效）。 */
+testExtra('310 回归保护：v1.38.0 三条 @container 与 container-type 仍在', () => {
+  const rules = [
+    '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
+    '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
+    '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
+  ];
+  rules.forEach((r) => assert.ok(src.includes(r), 'v1.38.0 的容器查询被删/被改写：' + r));
+  const list = cssRuleBodies('.gt-sessions-list');
+  assert.ok(list.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
+    '.gt-sessions-list 丢了 container-type:inline-size —— 新格子的降级规则永远不触发');
+  const bar = cssRuleBodies('.gt-sessions-bar');
+  assert.ok(bar.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
+    '.gt-sessions-bar 的 container-type 被波及（302 的窄档兜底会静默失效）');
+});
+
+/* 311 文案中英齐备、只描述大小不判好坏；该格自己的几何契约（nowrap + 不参与伸缩）。 */
+testExtra('311 体积文案中英齐备、不判好坏，该格 nowrap 且不参与伸缩', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    const key = 'sessionsBytesNote';
+    assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+    assert.strictEqual(typeof table[key], 'string', lang + ' 的 ' + key + ' 不是字符串');
+    assert.ok(table[key].trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+  });
+  const zhText = [X.STRINGS.zh.sessionsBytesNote, X.formatBytesText(32.2 * 1024 * 1024)].join(' ');
+  assert.strictEqual(/[好差优劣]/.test(zhText), false, 'zh 体积文案出现了价值判断: ' + zhText);
+  const enText = [X.STRINGS.en.sessionsBytesNote, X.formatBytesText(32.2 * 1024 * 1024)].join(' ');
+  assert.strictEqual(/\b(good|bad|better|worse|best|worst|poor|great|excellent)\b/i.test(enText), false,
+    'en 体积文案出现了价值判断: ' + enText);
+  const bodies = cssRuleBodies('.gt-session-bytes');
+  assert.ok(bodies.length >= 1, '找不到 .gt-session-bytes 规则块，断言不能空转');
+  assert.ok(bodies.some((b) => /white-space\s*:\s*nowrap/.test(b)),
+    '体积格必须 nowrap：换行会把整行撑高、与相邻行错位。现有规则: ' + bodies.join(' | '));
+  assert.ok(bodies.some((b) => /flex\s*:\s*0\s+0\s+auto/.test(b)),
+    '体积格必须 flex:0 0 auto（宽度由标题让出，不参与伸缩）。现有规则: ' + bodies.join(' | '));
 });
 
 if (extraFailures.length) {

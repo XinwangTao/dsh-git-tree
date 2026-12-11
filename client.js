@@ -270,6 +270,9 @@
        * 标签用「均匀」而不是「得分」：数值越大越均摊，0.44 / 0.83 谁更偏一眼能看出来。
        * null（工具 0 次 / 不同工具名 < 2 / 算不出来）时整段不渲染 —— 74% 的会话有值，
        * 给剩下 26% 画「—」会让四分之一的行看着像坏了。 */
+      /* 体积格的说明（悬停 title）。只描述大小，不出现「大/小/好/差」这类评价 ——
+       * 32.2MB 的超大会话往往是记录最多的那个，说它「坏」等于给数据贴道德标签。 */
+      sessionsBytesNote: '会话文件总体积（磁盘上的实际大小；只描述大小，不作评价）',
       sessionsToolEvenness: '工具均匀 {value}',
       sessionsToolEvennessNote: '工具调用分布的均匀度（0–1，越大越均摊；只描述分布，不作评价）',
       /* 工具密度趋势（Host：callDensityTrend，2 位小数）= 后半程每事件的工具调用数 ÷ 前半程。
@@ -567,6 +570,8 @@
       sessionsMeta: '{records} records · {compactions} compactions · {toolCalls} tool calls',
       sessionsPressure: '{value} /1k',
       // Tool-call evenness: spread only, no verdict (a narrow toolset is not a defect).
+      // Same caliber as the zh table: size only, never a verdict.
+      sessionsBytesNote: 'total size of the session files on disk (describes size only, not quality)',
       sessionsToolEvenness: 'tool evenness {value}',
       sessionsToolEvennessNote: 'how evenly tool calls are spread (0–1; higher is more even; describes spread, not quality)',
       /* Same reasoning as the zh table: exactly 1 is "unchanged", and half of real sessions are
@@ -1167,6 +1172,33 @@
     let short = pressure.toFixed(1);
     if (short.slice(-2) === '.0') short = short.slice(0, -2);
     return t(langKey, 'sessionsPressure', { value: short });
+  }
+
+  /* 会话体积 → 会话行里那一格（Host /sessions 的 bytes = 该会话目录下所有文件大小之和）。
+   *
+   * 为什么单列一格：bytes 是 /sessions 的字段、也是 9 个排序键之一，但界面上从来没有出现过。
+   * 按体积排序时最该被看见的恰恰是超出解压预算的超大会话 —— 那些行的 records / compactions /
+   * toolCalls 全是 null（Host 诚实地说「没算出来」），而 bytes 扫盘时就有、永不 null
+   * （index.js 的 sortValue 注释），**是那些行唯一能显示的东西**。
+   *
+   * 显示规则（同 formatPressure / toolEvennessText）：null / undefined / 非数字 / NaN /
+   * ±Infinity / 负数一律返回空串 —— 调用方据此整格不渲染。**绝不画成 0B**：
+   * 0B 是「这个会话文件真的是空的」，null 是「没拿到」，两者不能混成同一个数。
+   *
+   * 单位与精度：1024 进制，最多 1 位小数且不补零（566KB、32.2MB、1KB 而不是 566.0KB）。
+   * 进位只进不退：四舍五入后到 1024 就再进一级，绝不出现「1024KB」这种读数。
+   * 只描述大小：大不代表差，所以这里不带任何方向词（文案里也没有「大/小」）。 */
+  function formatBytesText(bytes) {
+    if (typeof bytes !== 'number' || !isFinite(bytes) || bytes < 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    let v = bytes;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+    let r = Math.round(v * 10) / 10;
+    while (r >= 1024 && i < units.length - 1) { v /= 1024; i += 1; r = Math.round(v * 10) / 10; }
+    let short = r.toFixed(1);
+    if (short.slice(-2) === '.0') short = short.slice(0, -2);
+    return short + units[i];
   }
 
   /* 工具分布均匀度 → 会话行里那一格（0–1 的纯数：h / log2(不同工具名数)）。
@@ -3933,6 +3965,10 @@
     '.gt-session-title { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
     '.gt-session-cur { flex:0 0 auto; padding:0 4px; border-radius:4px; font-size:9.5px; line-height:1.5; color: var(--dsw-alias-brand-primary,#3B82F6); border:1px solid currentColor; }',
     '.gt-session-meta { flex:0 0 auto; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
+    /* 会话体积（bytes）：中性色，只描述大小 —— 「32.2MB」不是坏消息也不是好消息，
+       所以没有 data-level 变体。与均匀度/趋势同一套中性样式；nowrap 是硬要求：
+       换行会把整行撑高、与相邻行错位。 */
+    '.gt-session-bytes { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-session-time { flex:0 0 auto; min-width:52px; text-align:right; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
     '.gt-session-bar { flex:0 0 46px; height:4px; border-radius:2px; overflow:hidden; background: var(--dsw-alias-bg-layer-2,rgba(127,127,127,.16)); }',
     '.gt-session-bar-fill { display:block; height:100%; border-radius:2px; }',
@@ -4001,6 +4037,20 @@
        40px 余量实测下带「当前」徽章最紧的一档还剩 41px（真实面板拖拽实测）。
        查询宽 = .gt-sessions-list 内容宽 ≈ .gt-session 的 clientWidth，阈值直接对得上。
        默认侧栏 756px 全部高于 620，所以默认外观一个像素都不变。 */
+    /* 体积格（新增）自己的降级点，**比趋势那档更宽**：它排在 meta 之后，是整行里
+       最靠左的固定格 —— 它一出现，最先被挤的是标题。
+       数字来自真实测量（headless Chromium / 1680 视口 / 本文件行 CSS / 13px 基准字号）：
+         · 该格实测宽：900B=25px、566KB=32px、32.2MB=38px；最宽合法形态「999.9MB」≈46px
+         · 加一个 8px 间隙 = 54px；756 档实测：标题 253→207（正好 −46 = 38+8），
+           meta.x 左移 46，而其中有值之后的所有格子（evenness/trend/pressure/time/bar/score）
+           的 x 一像素没动 —— 宽度全由标题让出，没有挤坏右侧任何一格
+         · 最坏文案下固定格之和（沿用上面 620/560/500 那套最坏值）：
+           meta 182 + 体积 46 + 均匀 51 + 趋势 60 + 压力 50 + 时间 52 + 色条 46 + 分 25 = 512
+           加 8 个间隙 64 + 左右内边距 20 = 596px（含「当前」徽章 +38 → 634px）
+         · 阈值 = 634 + 40px 标题余量 = 674 → 取整 680（同 620/560/500 的取整口径）
+       621~680 这一段：体积撤掉、趋势还在 —— 该段最坏需要 466+56+20+38 = 580px，
+       620 及以下交给下面原有的三档，所以窄档几何与加这一格之前完全一致。 */
+    '@container (max-width: 680px) { .gt-session-bytes { display:none; } }',
     '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
     '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
     '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
@@ -6518,6 +6568,10 @@
             /* 工具分布均匀度（Host：toolEvenness，0–1 一位小数）。老 Host 没有这个键 →
              * 空串 → 这一格整段不渲染（不画「—」占位：74% 的会话有值，给剩下 26% 画占位符
              * 会让四分之一的行看着像坏了）。见 toolEvennessText 的「绝不显示成 0」。 */
+            /* 会话体积（Host：bytes，扫盘时就有、永不 null）。老 Host 没有这个键 / 值坏形状 →
+             * 空串 → 这一格整段不渲染（不画「0B」：0B 是空会话，null 是没拿到）。
+             * 位置在 meta 之后、均匀度之前：体积 → 记录/压缩/工具 → 均匀度，从粗到细。 */
+            const bytesText = formatBytesText(s ? s.bytes : null);
             const evenText = toolEvennessText(s ? s.toolEvenness : null, lang);
             /* 工具密度趋势（Host：callDensityTrend，2 位小数）：老 Host 没有这个键 →
              * 空串 → 这一格整段不渲染（不画「—」占位：95.8% 的会话有值，给剩下的画占位
@@ -6544,6 +6598,14 @@
                 compactions: sessNum(s && s.compactions),
                 toolCalls: sessNum(s && s.toolCalls),
               })),
+              // 会话体积：中性色、只描述事实（大不代表差），所以同样没有 data-level 变体
+              bytesText
+                ? h('span', {
+                  className: 'gt-session-bytes',
+                  'data-gt': 'session-bytes',
+                  title: tt('sessionsBytesNote'),
+                }, bytesText)
+                : null,
               // 工具分布均匀度：只描述分布，没有「好/差」档位，所以是中性色
               evenText
                 ? h('span', {
@@ -7674,6 +7736,7 @@
       previewPageNoteText: previewPageNoteText,
       burnLevel: burnLevel,
       formatPressure: formatPressure,
+      formatBytesText: formatBytesText,
       toolEvennessText: toolEvennessText,
       callDensityTrendText: callDensityTrendText,
       relativeTime: relativeTime,
