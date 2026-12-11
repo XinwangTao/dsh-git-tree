@@ -255,6 +255,10 @@
       /* 也只描述、不评价：token 多不代表坏（可能正是在读长文档），所以不带「上下文密度」
        * 「成本」「开销」这类判断词。单位就在名字里（输入 token ÷ 事件）。 */
       sessionsSortTokenInputPerEvent: '每事件输入 token',
+      /* 同样只描述、不评价：输出 ÷ 输入只说明「读得多还是写得多」。
+       * 比值低不代表坏（读完长文档写一句结论，可能正是对的），所以绝不用
+       * 「话多」「啰嗦」「高效」「产出比」这类带方向的词。 */
+      sessionsSortOutputInputRatio: '输出/输入 token',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
       sessionsEmpty: '没有会话',
@@ -569,6 +573,8 @@
       sessionsSortEventsPerCall: 'Events per call',
       // Same caliber as zh: descriptive only, the unit is in the name (input tokens ÷ events).
       sessionsSortTokenInputPerEvent: 'input tokens per event',
+      // Same caliber as zh: descriptive only (output ÷ input), no verdict.
+      sessionsSortOutputInputRatio: 'output / input tokens',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
       sessionsEmpty: 'No sessions',
@@ -795,7 +801,7 @@
   /* eventsPerCall 也必须在这份表里：Host 的 SESSION_SORT_KEYS（index.js）把它列进去、
    * sortValue 里有显式分支（null 排末尾），客户端少一条 = 行上有数字、下拉框不给入口。
    * 两份表必须逐字一致（test/logic.mjs 278 号断言逐项 deepEqual）。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent'];
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -816,6 +822,10 @@
     /* 每个事件的输入 token：同样只描述、不判好坏 —— token 多可能是在读长文档，不代表烧。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
     tokenInputPerEvent: 'sessionsSortTokenInputPerEvent',
+    /* 输出/输入 token（3 位小数）：同样只描述、不评价 —— 比值低可能正是因为读完长文档
+     * 只写了一句结论，不代表会话「啰嗦」或「低效」。
+     * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
+    outputInputRatio: 'sessionsSortOutputInputRatio',
   };
   /* 燃烧分色条：复用现有泳道色板（绿 = 正常 / 蓝 = 偏高 / 粉 = 烧得最凶），不新造颜色 */
   const BURN_COLORS = { low: LANE_COLORS[2], mid: LANE_COLORS[0], high: LANE_COLORS[3] };

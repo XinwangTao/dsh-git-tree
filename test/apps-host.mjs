@@ -1616,6 +1616,154 @@ ok('stats 的 session 里也有 tokenInputPerEvent=100（与清单同一份投�
   tokStats.status === 200 && (tokStats.body.session || {}).tokenInputPerEvent === 100,
   JSON.stringify((tokStats.body || {}).session))
 
+// ===== 输出/输入 token 比 outputInputRatio = 输出 token 总数 ÷ 输入 token 总数 =====
+/* 为什么单独造一组：已发布的比值都在描述「怎么分布」（pressure / toolEvenness /
+ * callDensityTrend / eventsPerCall / tokenInputPerEvent），没有一条回答「这个会话是在读还是在写」。
+ * 同样是 5 万输入 token，有的只回 373 个输出（几乎只在读），有的回 5.6 万（写得比读的还多）。
+ * **比值低不代表坏**（读完长文档写一句结论，可能正是对的），所以测试只钉公式与 null 边界，不判好坏。
+ * ⚠️ token 字段同样在 data.usage.*（本机实测 1026 个真实会话里 usage.inputTokens 与
+ *    outputTokens 成对出现，取值 0.0056 ~ 1.14）；data.inputTokens 一个都没有。
+ * 全部纯 .jsonl（不依赖 zstd，Node 20 上也能跑），把公式与 null 边界钉死：
+ *   ratio-fixed    10 条事件 / in 合计 1000 / out 合计  500 → 0.5
+ *   ratio-round     3 条事件 / in 合计    3 / out 合计    1 → 0.333（3 位小数，不是 0.33 / 0）
+ *   ratio-high      1 条事件 / in 合计 1000 / out 合计 1140 → 1.14（写得比读的多）
+ *   ratio-noinput   1 条事件 / in 合计    0              → null（分母为 0，不是 0、不是 Infinity）
+ *   ratio-nooutput  1 条事件 / out 合计   0              → null（没有输出就没有这个比值，不当 0）
+ *   ratio-nousage  10 条事件 / 整份没有 usage             → null（不是 0） */
+const RATIO_ROOT = join(FIXTURE_DIR, 'sessions-outputinput')
+const RATIO_PROJECT = join(RATIO_ROOT, '--outputinput-project--')
+/** 带 usage 的 assistant/message：输入与输出 token 都挂在 data.usage 下。 */
+const usageBoth = (inputTokens, outputTokens) => ({ type: 'assistant/message', data: { usage: { inputTokens, outputTokens } } })
+const RATIO_SESSIONS = [
+  // 10 条事件 = 2 条 usage(400/200 + 600/300) + 4 次 tool/call + 4 条占位：records=10、toolCalls=4
+  ['ratio-fixed', [usageBoth(400, 200), usageBoth(600, 300), ...tokCalls(4), ...Array.from({ length: 4 }, stepRecord)], 6000],
+  // 1 / 3 = 0.3333… → 0.333（2 位会压成 0.33，整数会压成 0）
+  ['ratio-round', [usageBoth(3, 1), stepRecord(), stepRecord()], 5000],
+  // 真实最大值量级：写得比读的多
+  ['ratio-high', [usageBoth(1000, 1140)], 4000],
+  // 分母为 0：绝不能是 0 或 Infinity
+  ['ratio-noinput', [usageBoth(0, 10)], 3000],
+  // 分子为 0：没有输出就没有这个比值，不当 0
+  ['ratio-nooutput', [usageBoth(100, 0)], 2000],
+  ['ratio-nousage', Array.from({ length: 10 }, stepRecord), 1000],
+]
+mkdirSync(RATIO_PROJECT, { recursive: true })
+for (const [id, records, ago] of RATIO_SESSIONS) {
+  writePlainSession(join(RATIO_PROJECT, id), records, new Date(NOW - ago))
+}
+process.env.GITTREE_SESSIONS_ROOT = RATIO_ROOT
+mod.resetSessionsCache()
+
+const ratioRes = await call('/git-tree/sessions')
+const ratioRows = (ratioRes.body || {}).sessions || []
+const ratioById = Object.fromEntries(ratioRows.map(s => [s.id, s]))
+const ratioIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// 127) 字段契约：6 行都**有**这个键（不是缺省 undefined），类型只允许 number|null，且都是 3 位小数
+ok('每行都有 outputInputRatio(number|null) 键，数值都只有 3 位小数',
+  ratioRows.length === 6
+  && ratioRows.every(s => Object.prototype.hasOwnProperty.call(s, 'outputInputRatio')
+    && (s.outputInputRatio === null || typeof s.outputInputRatio === 'number'))
+  && ratioRows.every(s => s.outputInputRatio === null
+    || Math.round(s.outputInputRatio * 1000) / 1000 === s.outputInputRatio),
+  JSON.stringify(ratioRows.map(s => s.id + ':' + s.outputInputRatio)))
+
+// 128) 公式 + 字段路径：out 合计 500 / in 合计 1000 = 0.5
+//      （分子读错路径 / 忘了累加 outputTokens 的话这里会是 null）
+const ratioFixed = ratioById['ratio-fixed'] || {}
+ok('out 合计 500 / in 合计 1000 → outputInputRatio === 0.5（字段取自 data.usage.outputTokens）',
+  ratioFixed.records === 10
+  && ratioFixed.outputInputRatio === 0.5,
+  JSON.stringify(ratioFixed))
+
+// 129) 3 位小数（不是 2 位）：1 / 3 = 0.3333… → 0.333。
+//      为什么必须 3 位：实测最小值 0.006，2 位会把它压成 0.01，近 200 倍的跨度被压掉一截。
+ok('1 / 3 → outputInputRatio === 0.333（3 位小数，不是 0.33 / 0）',
+  (ratioById['ratio-round'] || {}).outputInputRatio === 0.333,
+  JSON.stringify(ratioById['ratio-round']))
+
+// 130) 上边界：写得比读的多（1140 / 1000 = 1.14），比值允许 > 1，不能被夹到 1
+ok('1140 / 1000 → outputInputRatio === 1.14（比值 > 1 是允许的，不被夹到 1）',
+  (ratioById['ratio-high'] || {}).outputInputRatio === 1.14,
+  JSON.stringify(ratioById['ratio-high']))
+
+// 131) 关键边界：inputTokens === 0 → null。绝不能是 0（读起来是「一个字都没写」）、也不能是 Infinity
+const ratioNoInput = (ratioById['ratio-noinput'] || {}).outputInputRatio
+ok('inputTokens=0 → outputInputRatio === null（不是 0、不是 Infinity）',
+  ratioNoInput === null
+  && ratioNoInput !== 0
+  && !Object.is(ratioNoInput, Number.POSITIVE_INFINITY),
+  String(ratioNoInput))
+
+// 132) 关键边界：outputTokens === 0 → null（没有输出就没有这个比值，不当 0）
+const ratioNoOutput = (ratioById['ratio-nooutput'] || {}).outputInputRatio
+ok('outputTokens=0 → outputInputRatio === null（不当 0）',
+  ratioNoOutput === null
+  && ratioNoOutput !== 0
+  && !Object.is(ratioNoOutput, Number.POSITIVE_INFINITY),
+  String(ratioNoOutput))
+
+// 133) 整份会话没有任何 usage → null（「没量到」不是「零输出」）
+const ratioNoUsage = (ratioById['ratio-nousage'] || {}).outputInputRatio
+ok('没有任何 usage → outputInputRatio === null（不是 0、不是 Infinity）',
+  (ratioById['ratio-nousage'] || {}).records === 10
+  && ratioNoUsage === null
+  && ratioNoUsage !== 0
+  && !Object.is(ratioNoUsage, Number.POSITIVE_INFINITY),
+  String(ratioNoUsage))
+
+/* 134) 公式直测 + Infinity 陷阱。
+ * 为什么必须直测返回值：JSON.stringify(Infinity) 是 'null'，所以「HTTP 响应里是 null」
+ * 分不清是「null」还是「漏出去的 Infinity」。这里直接拿函数返回值判 Object.is。 */
+const ratioInf = mod.outputInputRatioOf(500, 0)
+ok('outputInputRatioOf：500/1000=0.5 / 1/3=0.333 / 1140/1000=1.14 / 分母 0=null / 分子 0=null / NaN=null / 字符串=null，且返回值不是 Infinity',
+  mod.outputInputRatioOf(500, 1000) === 0.5
+  && mod.outputInputRatioOf(1, 3) === 0.333
+  && mod.outputInputRatioOf(1140, 1000) === 1.14
+  && mod.outputInputRatioOf(6, 1000) === 0.006
+  && ratioInf === null
+  && !Object.is(ratioInf, Number.POSITIVE_INFINITY)
+  && mod.outputInputRatioOf(10, 0) === null
+  && mod.outputInputRatioOf(0, 1000) === null
+  && mod.outputInputRatioOf(NaN, 1000) === null
+  && mod.outputInputRatioOf('500', 1000) === null
+  && mod.outputInputRatioOf(Number.POSITIVE_INFINITY, 1000) === null,
+  JSON.stringify([mod.outputInputRatioOf(500, 1000), mod.outputInputRatioOf(1, 3),
+    mod.outputInputRatioOf(6, 1000), ratioInf, mod.outputInputRatioOf('500', 1000)]))
+
+// 135) 排序键真的生效：降序 1.14 → 0.5 → 0.333，三个 null 在末尾（sort 不报错、不 400）
+const ratioDesc = await call('/git-tree/sessions?sort=outputInputRatio&order=desc')
+const ratioDescIds = ratioIds(ratioDesc.body)
+ok('sort=outputInputRatio&order=desc：1.14 → 0.5 → 0.333，三个 null 在末尾',
+  ratioDesc.status === 200
+  && ratioDescIds.slice(0, 3).join(',') === 'ratio-high,ratio-fixed,ratio-round'
+  && new Set(ratioDescIds.slice(3)).size === 3
+  && ratioDescIds.slice(3).every(id => (ratioById[id] || {}).outputInputRatio === null),
+  ratioDescIds.join(','))
+
+// 136) 关键反例：升序时 null 仍然在末尾（不能被当成最小值排到最前冒充「一个字没写」）
+const ratioAsc = await call('/git-tree/sessions?sort=outputInputRatio&order=asc')
+const ratioAscIds = ratioIds(ratioAsc.body)
+ok('sort=outputInputRatio&order=asc：0.333 → 0.5 → 1.14，null 仍在末尾',
+  ratioAsc.status === 200
+  && ratioAscIds.slice(0, 3).join(',') === 'ratio-round,ratio-fixed,ratio-high'
+  && ratioAscIds.slice(3).every(id => (ratioById[id] || {}).outputInputRatio === null),
+  ratioAscIds.join(','))
+
+// 137) 三个新字段共存：新指标不能挤掉前两版字段
+//      ratio-fixed：10 条事件 / 4 次调用 → eventsPerCall 2.5；in 1000 / 10 事件 → tokenInputPerEvent 100
+ok('eventsPerCall / tokenInputPerEvent / outputInputRatio 同时出现在同一份投影里（2.5 / 100 / 0.5）',
+  ratioFixed.eventsPerCall === 2.5
+  && ratioFixed.tokenInputPerEvent === 100
+  && ratioFixed.outputInputRatio === 0.5,
+  JSON.stringify({ eventsPerCall: ratioFixed.eventsPerCall, tokenInputPerEvent: ratioFixed.tokenInputPerEvent, outputInputRatio: ratioFixed.outputInputRatio }))
+
+// 138) /stats 与清单走同一份投影（publicSession），字段不会只在一处出现
+const ratioStats = await call('/git-tree/stats?sessionId=ratio-fixed')
+ok('stats 的 session 里也有 outputInputRatio=0.5（与清单同一份投影）',
+  ratioStats.status === 200 && (ratioStats.body.session || {}).outputInputRatio === 0.5,
+  JSON.stringify((ratioStats.body || {}).session))
+
 // ===== limit 上限 = 200（与扫盘统计上限 SESSIONS_LIMIT 一致） =====
 // 205 个会话：前 3 个有真实统计（mtime 最新，必进前 200），其余 202 个是空目录。
 const CAP_ROOT = join(FIXTURE_DIR, 'sessions-cap')
