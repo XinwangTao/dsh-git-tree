@@ -999,7 +999,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 237;
+const EXTRA_TOTAL = 239;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4309,6 +4309,29 @@ testExtra('237 foldedCount：折叠行等于原始 run 长度，未折叠行为 
   // 只有 2 个只读工具时不该折叠（< 3 条），每条各自成行
   const two = X.buildRelayTree(nodes.slice(0, 2), [], [], null, [], 'zh', { maxRows: 100 });
   assert.deepEqual(two.rows.map((row) => row.foldedCount), [1, 1], '不足 3 条不该折叠');
+});
+
+/* 238 CSS 契约：会话总览列必须 min-width:0。
+ * 为什么断 CSS 而不是量布局：vm 沙箱里算不出 getBoundingClientRect，布局断言只能造假。
+ * 这条规则的语义是硬事实 —— 父级 .gt-body 是 display:flex，flex 项默认 min-width:auto
+ * 不收缩到内容宽度以下，本列因此被内容撑到容器的 145%（实测 1100px / 755px），
+ * 右侧每行被裁 345px。删掉 min-width:0 时没有任何渲染用例会红，所以由这条兜住。 */
+testExtra('238 CSS .gt-sessions 必须 min-width:0', () => {
+  const bodies = cssRuleBodies('.gt-sessions');
+  assert.ok(bodies.length >= 1, '找不到 .gt-sessions 规则块，断言不能空转');
+  const hit = bodies.filter((b) => /(?:^|;|\s)min-width\s*:\s*0(?:px)?\s*(?:;|$)/.test(b));
+  assert.ok(hit.length >= 1,
+    '.gt-sessions 丢了 min-width:0 —— flex 项会按内容撑宽（右侧被裁 345px）。现有规则: ' + bodies.join(' | '));
+});
+
+/* 239 树视图的横向滚动不能被「顺手」改成收缩：gt-canvas 的内联 minWidth: canvasW 是故意的，
+ * 树宽超过面板时要横向滚动；改成 min-width:0 / 去掉它会把画布压窄、连线与节点错位。 */
+testExtra('239 树视图 .gt-canvas 仍保留内联 minWidth: canvasW', () => {
+  const m = /className: 'gt-canvas',[\s\S]{0,300}?style:\s*\{[^}]{0,200}?minWidth:\s*canvasW/.exec(src);
+  assert.ok(m, 'gt-canvas 的内联 minWidth: canvasW 不见了（树视图横向滚动会坏）');
+  const bodies = cssRuleBodies('.gt-canvas');
+  bodies.forEach((b) => assert.ok(!/min-width\s*:\s*0/.test(b),
+    '.gt-canvas 的 CSS 里出现了 min-width:0，会压窄画布: ' + b.trim()));
 });
 
 if (extraFailures.length) {

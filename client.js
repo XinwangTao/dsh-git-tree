@@ -3368,7 +3368,10 @@
     '.gt-tip-e { margin-top:3px; color:#ef4444; }',
     /* 兜底 */
     /* 会话总览（GET /git-tree/sessions）：按燃烧分排的会话列表，色条复用泳道色板 */
-    '.gt-sessions { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; }',
+    /* min-width:0 不是可删的装饰：.gt-body 是 display:flex，而 flex 项默认 min-width:auto，
+       不会收缩到内容宽度以下 —— 缺这一条时本列被内容撑到 1100px、右侧被裁 345px（v1.4.0~v1.26.0 一直是坏的）。
+       删掉它布局会静默坏掉，没有任何渲染测试会变红；test/logic.mjs 238 就是这条的哨兵。 */
+    '.gt-sessions { flex:1 1 auto; min-width:0; min-height:0; display:flex; flex-direction:column; }',
     '.gt-sessions-bar { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:5px 10px; border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-sessions-head { font-weight:600; font-size:11.5px; }',
     '.gt-sessions-sort-label { color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; }',
