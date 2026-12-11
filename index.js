@@ -578,6 +578,63 @@ function compactionEffectiveness(startList, tokenList, rhythm) {
   }
 }
 
+/** 子 Agent 派发工具名：同一助手步里出现多个 = 并行派发，一个 = 串行。 */
+const DISPATCH_TOOL_NAMES = new Set(['team_dispatch', 'subagent', 'subagent_fork'])
+/** 阻塞等待工具：它不产生 tool/result，只能数调用次数（「空转率」不可测，这是替代口径）。 */
+const WAIT_TOOL_NAME = 'wait_agent'
+
+/**
+ * 子 Agent 派发结构：回答「是并行派发还是串行派发」，只报客观事实，不做优劣判断。
+ *
+ * 关键洞察：同一助手步（turn:step）里的多个 dispatch = **并行派发**；一个 step 只派一个 = 串行。
+ * 所以结构指标全部可测：派发总数、批次数、>1 的批次数（并行批次）、最大单批并发数、wait_agent 调用数。
+ * 冻结口径（客户端读同一份，改公式等于两边打架）：
+ *   parallelism = round(parallelBatches / batches × 100) 整数；count < 3 时仍照算，
+ *   只是另给 comparable=false 说明样本不足（不自己把数字隐去）。
+ *
+ * 参数：dispatches 每项 { turn, step, name }（来自 tool/call 的 data）；
+ *       waitCalls 是 wait_agent 的调用次数（由计数器传入，缺省 0）。
+ * 缺 turn/step 的派发用 '?' 参与分组，**不丢弃**（count 仍要算上）。
+ */
+function subagentDispatchStats(dispatches, waitCalls = 0) {
+  const list = Array.isArray(dispatches) ? dispatches : []
+  const batches = new Map()
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue
+    const turn = entry.turn === undefined || entry.turn === null || entry.turn === '' ? '?' : String(entry.turn)
+    const step = entry.step === undefined || entry.step === null || entry.step === '' ? '?' : String(entry.step)
+    const key = turn + ':' + step
+    batches.set(key, (batches.get(key) || 0) + 1)
+  }
+  const count = Array.from(batches.values()).reduce((sum, size) => sum + size, 0)
+  const waitCount = Number.isFinite(waitCalls) && waitCalls > 0 ? Math.floor(waitCalls) : 0
+  // 0 次派发：比率是「不知道」，不是 0 —— 与 rhythm / effectiveness 同一条口径
+  if (count === 0) {
+    return {
+      count: 0, batches: 0, parallelBatches: 0, parallelism: null, maxConcurrency: null,
+      waitCalls: waitCount, waitPerDispatch: null, comparable: false,
+    }
+  }
+  let parallelBatches = 0
+  let maxConcurrency = 0
+  for (const size of batches.values()) {
+    if (size > 1) parallelBatches += 1
+    if (size > maxConcurrency) maxConcurrency = size
+  }
+  return {
+    count,
+    batches: batches.size,
+    parallelBatches,
+    // 整数百分比：两位不同长度的会话直接比也好读
+    parallelism: Math.round(parallelBatches / batches.size * 100),
+    maxConcurrency,
+    waitCalls: waitCount,
+    // 1 位小数：不把 0.8333333 这种长浮点尾巴甩给界面
+    waitPerDispatch: Math.round(waitCount / count * 10) / 10,
+    comparable: count >= 3,
+  }
+}
+
 /** 逐行数记录：条数、tool/call、compaction/start，并抓第一条 user/message 当标题。 */
 function makeCounter() {
   const acc = {
@@ -591,6 +648,11 @@ function makeCounter() {
     // 压缩有效性的原料：每次压缩真正切掉的 tokens（compaction/summary 的 shadowedTokenCount）。
     // 连 seq 一起收：多文件拼接/乱序时行顺序不保证等于 seq 顺序，到 measureSession 末尾再排序。
     compactTokens: [],
+    // 派发结构的原料：team_dispatch / subagent / subagent_fork 的 {turn, step, name}。
+    // 到 measureSession 末尾才折算成 dispatch —— /sessions 的 200 条清单不需要这些原始数组。
+    dispatchCalls: [],
+    // wait_agent 只数次数：它不产生 tool/result，「空转率」不可测，别去配对。
+    waitCalls: 0,
     carry: '',
     line(line) {
       const trimmed = line.trim()
@@ -599,7 +661,18 @@ function makeCounter() {
       // 先做便宜的子串判断，只有可能命中才 JSON.parse：巨型会话里 3 万行不能每行都解析
       if (trimmed.includes('tool/call')) {
         try {
-          if (JSON.parse(trimmed).type === 'tool/call') acc.toolCalls += 1
+          const record = JSON.parse(trimmed)
+          if (record.type === 'tool/call') {
+            acc.toolCalls += 1
+            // 派发结构与 toolCalls 共用同一次解析：多解析一遍等于把 3 万行再走一次
+            const data = record.data
+            const toolName = data && typeof data.name === 'string' ? data.name : ''
+            if (DISPATCH_TOOL_NAMES.has(toolName)) {
+              acc.dispatchCalls.push({ turn: data.turn, step: data.step, name: toolName })
+            } else if (toolName === WAIT_TOOL_NAME) {
+              acc.waitCalls += 1
+            }
+          }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
       // 一次子串判断同时覆盖 start 与 summary（都是 compaction/ 前缀），命中才解析
@@ -1066,9 +1139,11 @@ async function readSessionLines(files, deadline) {
 }
 
 /* rhythm 也必须是 null：空目录 / 本机解不动 zstd 时「不知道」，不是「steady」。
- * effectiveness 同理 —— 没读到记录就不猜成功率与收益。 */
+ * effectiveness 同理 —— 没读到记录就不猜成功率与收益。
+ * dispatch 同理 —— 没量过就不伪造成 0 次派发 / 0% 并行。 */
 const NO_STATS = {
   title: null, records: null, compactions: null, toolCalls: null, rhythm: null, effectiveness: null,
+  dispatch: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1117,6 +1192,8 @@ async function measureSession(session, deadline) {
     toolCalls: counter.toolCalls,
     rhythm,
     effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
+    // 派发结构：与 toolCalls 同一次流式扫描里收齐，不额外读盘
+    dispatch: subagentDispatchStats(counter.dispatchCalls, counter.waitCalls),
   }
 }
 
@@ -1446,9 +1523,12 @@ export function apply(ctx) {
       /* 压缩有效性：与 rhythm 同一条 measureSession 算出来（同一份磁盘历史）。
        * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null，不伪造成 unknown。 */
       const effectiveness = found.effectiveness === undefined ? null : found.effectiveness
+      /* 派发结构：与 rhythm / effectiveness 同一条 measureSession 算出来（同一份磁盘历史）。
+       * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null —— 不伪造成「0 次派发 / 0% 并行」。 */
+      const dispatch = found.dispatch === undefined ? null : found.dispatch
       // burn 与清单同一份分母（都按 value.all 算），点开单会话看到的分不会和列表里不一样
       sendJson(res, 200, {
-        ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm, effectiveness,
+        ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm, effectiveness, dispatch,
       })
     },
   }), 'git-tree: GET /git-tree/stats')

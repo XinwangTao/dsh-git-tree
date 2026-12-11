@@ -800,7 +800,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 148;
+const EXTRA_TOTAL = 158;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -2700,6 +2700,163 @@ testExtra('面板 successRate 不能恒为 1（半数压缩没产出）', () => 
   const text = cap.text.join(' ');
   assert.ok(text.indexOf('失败') >= 0 || text.indexOf('failing') >= 0,
     '文案必须说出失败，实际: ' + text.slice(-200));
+});
+
+
+/* ================= 派发结构（并行度）=================
+ * 与 Host 侧 task-47 的 dispatch 同一套口径：批次 = (turn, step) 组合；
+ * parallelism = round(parallelBatches / batches * 100)，**批次口径**。
+ * 这一组同时是对口径清单：Host 与客户端算错任何一个数都会红。
+ */
+
+/** 造派发记录（Host 侧字段形状 { turn, step, name }）：batches 是「每批几个」。 */
+function dispatchFixture(batches) {
+  const out = [];
+  (batches || []).forEach((size, bi) => {
+    for (let i = 0; i < size; i += 1) out.push({ turn: bi + 1, step: 1, name: 'team_dispatch' });
+  });
+  return out;
+}
+
+/* 149. 空输入：count 0，parallelism / maxConcurrency 都是 null（不伪造 0%） */
+testExtra('subagentDispatchStats 空输入不伪造 0', () => {
+  const s = X.subagentDispatchStats([]);
+  assert.equal(s.count, 0);
+  assert.equal(s.batches, 0);
+  assert.equal(s.parallelBatches, 0);
+  assert.strictEqual(s.parallelism, null, '没有批次就没有并行度可言，给 null 不给 0');
+  assert.strictEqual(s.maxConcurrency, null, '没有派发就没有最大并发，给 null 不给 0');
+  assert.equal(s.waitCalls, 0);
+  assert.strictEqual(s.waitPerDispatch, null);
+  assert.equal(s.comparable, false);
+  // null / undefined 也得安静
+  assert.equal(X.subagentDispatchStats(null).count, 0);
+  assert.strictEqual(X.subagentDispatchStats(undefined).parallelism, null);
+});
+
+/* 150. 6 个派发分 3 批（3+2+1）→ batches 3 / parallelBatches 2 / maxConcurrency 3 / parallelism 67 */
+testExtra('subagentDispatchStats 6 派发 3 批（3+2+1）', () => {
+  const s = X.subagentDispatchStats(dispatchFixture([3, 2, 1]));
+  assert.equal(s.count, 6);
+  assert.equal(s.batches, 3);
+  assert.equal(s.parallelBatches, 2, '3+2+1 里有 2 批是并行批');
+  assert.equal(s.maxConcurrency, 3);
+  assert.equal(s.parallelism, 67, 'round(2/3*100) = 67');
+  assert.equal(s.comparable, true);
+});
+
+/* 151. 只有 1 个并行批（3+1+1）→ parallelism 33 = round(1/3*100) */
+testExtra('subagentDispatchStats 1 个并行批 → 33', () => {
+  const s = X.subagentDispatchStats(dispatchFixture([3, 1, 1]));
+  assert.equal(s.count, 5);
+  assert.equal(s.batches, 3);
+  assert.equal(s.parallelBatches, 1);
+  assert.equal(s.maxConcurrency, 3);
+  assert.equal(s.parallelism, 33, 'round(1/3*100) = 33');
+});
+
+/* 152. 全串行（每批 1 个）→ parallelism 0（算出来的 0，不是 null） */
+testExtra('subagentDispatchStats 全串行 → 0', () => {
+  const s = X.subagentDispatchStats(dispatchFixture([1, 1, 1, 1]));
+  assert.equal(s.count, 4);
+  assert.equal(s.batches, 4);
+  assert.equal(s.parallelBatches, 0);
+  assert.equal(s.maxConcurrency, 1);
+  assert.equal(s.parallelism, 0);
+  assert.notStrictEqual(s.parallelism, null, '串行是 0，不是「没算出来」');
+});
+
+/* 153. 全并行（同一批 4 个）→ parallelism 100 且 maxConcurrency 4 */
+testExtra('subagentDispatchStats 同批 4 个 → 100', () => {
+  const s = X.subagentDispatchStats(dispatchFixture([4]));
+  assert.equal(s.count, 4);
+  assert.equal(s.batches, 1);
+  assert.equal(s.parallelBatches, 1);
+  assert.equal(s.parallelism, 100);
+  assert.equal(s.maxConcurrency, 4);
+});
+
+/* 154. 样本不足（count < 3）→ comparable false，但 parallelism 仍是数字（UI 决定显不显示） */
+testExtra('subagentDispatchStats 样本不足仍给数字', () => {
+  const s = X.subagentDispatchStats(dispatchFixture([2]));
+  assert.equal(s.count, 2);
+  assert.equal(s.comparable, false);
+  assert.equal(s.parallelism, 100, '样本不足不改变算出来的数');
+  assert.equal(typeof s.parallelism, 'number');
+  assert.equal(X.subagentDispatchStats(dispatchFixture([1, 1])).parallelism, 0);
+  assert.equal(X.subagentDispatchStats(dispatchFixture([1, 1])).comparable, false);
+});
+
+/* 155. waitPerDispatch 只留 1 位小数；并钉死 parallelism 的口径（批次口径，不是派发口径） */
+testExtra('subagentDispatchStats waitPerDispatch 一位小数 / parallelism 是批次口径', () => {
+  const s = X.subagentDispatchStats(dispatchFixture([3, 2, 1]), 5);
+  assert.equal(s.waitCalls, 5);
+  assert.equal(s.waitPerDispatch, 0.8, 'round(5/6*10)/10 = 0.8，不能是 0.8333333');
+  assert.equal(String(s.waitPerDispatch), '0.8', '不能带长浮点尾巴');
+  // count 为 0 时不可算，但 waitCalls 是实际发生的次数，不因没有派发就清零
+  assert.strictEqual(X.subagentDispatchStats([], 3).waitPerDispatch, null);
+  assert.equal(X.subagentDispatchStats([], 3).waitCalls, 3);
+
+  /* 口径断言：批大小 3+2+1 = 6 个派发、3 批、2 批并行
+   *   批次口径 = 2/3 = 67%      ← 本函数用这个
+   *   派发口径 = (3+2)/6 = 83%  ← 不是这个
+   * 以后谁把实现改成「并行发出的派发占比」，这里立刻红：那不是无改动重构。 */
+  const byBatch = X.subagentDispatchStats(dispatchFixture([3, 2, 1])).parallelism;
+  const byDispatch = Math.round(((3 + 2) / 6) * 100);
+  assert.equal(byBatch, 67);
+  assert.equal(byDispatch, 83);
+  assert.notEqual(byBatch, byDispatch, 'parallelism 必须是批次口径 67，不是派发口径 83');
+});
+
+/* 156. turn/step 缺失的派发不被丢弃（count 仍算上，用 ? 分组） */
+testExtra('subagentDispatchStats 缺 turn/step 不丢派发', () => {
+  const s = X.subagentDispatchStats([
+    { name: 'subagent' }, // turn / step 都缺 → ?:?
+    { name: 'subagent_fork', turn: 2 }, // 缺 step → 2:?
+    { turn: 3, step: 5, name: 'team_dispatch' }, // 3:5
+    { turn: 3, step: 5, name: 'subagent' }, // 与上一条同批
+  ]);
+  assert.equal(s.count, 4, '缺字段的派发必须计入 count');
+  assert.equal(s.batches, 3, '?:? / 2:? / 3:5 共 3 批');
+  assert.equal(s.parallelBatches, 1, '只有 3:5 这一批是并行批');
+  assert.equal(s.maxConcurrency, 2);
+  // 非对象项与 Host 一致：跳过、不虚增 count（null 不是「缺字段的派发」）
+  assert.equal(X.subagentDispatchStats([null, null]).count, 0);
+  assert.equal(X.subagentDispatchStats([null, { turn: 1, step: 1 }]).count, 1);
+});
+
+/* 157. dispatchSummaryText 的四个数都在（zh / en 各一句，键集相等由上面的断言守着） */
+testExtra('dispatchSummaryText 四个数都在', () => {
+  const d = {
+    count: 89, batches: 79, parallelBatches: 8, parallelism: 10, maxConcurrency: 4,
+    waitCalls: 74, waitPerDispatch: 0.8, comparable: true,
+  };
+  const zh = X.dispatchSummaryText(d, 'zh');
+  assert.equal(zh, '派发 89 次 · 79 批 · 并行 10% · 最大并发 4', 'zh 文案不合契约: ' + zh);
+  const en = X.dispatchSummaryText(d, 'en');
+  assert.equal(en, '89 dispatches · 79 batches · 10% parallel · max 4', 'en 文案不合契约: ' + en);
+  ['89', '79', '10', '4'].forEach((n) => assert.ok(zh.indexOf(n) >= 0, 'zh 缺数字 ' + n + ': ' + zh));
+  // 语言缺失按 zh（与其他文案的 t() 一致）
+  assert.equal(X.dispatchSummaryText(d, null), zh);
+  assert.equal(X.dispatchSummaryText(d, 'fr'), zh);
+});
+
+/* 158. comparable 不为 true 或 dispatch 为 null → 空串（不猜、不占位） */
+testExtra('dispatchSummaryText 不可比 / null 一律空串', () => {
+  assert.equal(X.dispatchSummaryText(null, 'zh'), '');
+  assert.equal(X.dispatchSummaryText(undefined, 'en'), '');
+  assert.equal(X.dispatchSummaryText({
+    count: 2, batches: 1, parallelBatches: 1, parallelism: 100, maxConcurrency: 2, comparable: false,
+  }, 'zh'), '', '样本不足不猜');
+  // 老 Host 没有 comparable 字段：同样不显示
+  assert.equal(X.dispatchSummaryText({ count: 89, batches: 79, parallelism: 10, maxConcurrency: 4 }, 'zh'), '');
+  // comparable true 但数字缺失：不许打印 NaN / undefined
+  assert.equal(X.dispatchSummaryText({ comparable: true }, 'zh'), '');
+  // 渲染侧对照：没有 fetch 的环境（老 Host / 假运行时）下，会话视图不许出现派发那一行
+  const cap = smokeResult && smokeResult.sessionsCapture;
+  assert.ok(cap, '缺少会话视图渲染捕获');
+  const n = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'sessions-dispatch').length;
+  assert.equal(n, 0, '拉不到 dispatch 时不许出现占位行，实际 ' + n);
 });
 
 if (extraFailures.length) {

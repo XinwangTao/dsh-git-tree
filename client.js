@@ -240,6 +240,8 @@
       // burn=null = Host 三项统计都没算出来（不是 0 分），必须显式说「未统计」
       sessionsUncounted: '未统计',
       sessionsUncountedNote: '其中 {n} 个未统计',
+      // 派发结构（/git-tree/stats 的 dispatch）：只在样本够（comparable）时上屏，不猜
+      sessionsDispatch: '派发 {count} 次 · {batches} 批 · 并行 {parallelism}% · 最大并发 {maxConcurrency}',
       timeJustNow: '刚刚',
       timeMinutes: '{n} 分钟前',
       timeHours: '{n} 小时前',
@@ -445,6 +447,7 @@
       sessionsNoTitle: '(untitled)',
       sessionsUncounted: 'not measured',
       sessionsUncountedNote: '{n} not measured',
+      sessionsDispatch: '{count} dispatches · {batches} batches · {parallelism}% parallel · max {maxConcurrency}',
       timeJustNow: 'just now',
       timeMinutes: '{n} min ago',
       timeHours: '{n} h ago',
@@ -1000,6 +1003,79 @@
     }
     if (effect.verdict === 'steady') return t(langKey, 'compactEffectSteady');
     return '';
+  }
+
+  /* ===== 子 Agent 派发结构：并行度 =====
+   * 为什么做「结构」不做「质量」：用本机 10 个真实会话普查过 —— 派发失败率 0–7%（7 个是 0%，
+   * 区分度太差）、wait_agent 空转不可测（阻塞工具不留 tool/result 记录）、catalog.mode 恒为
+   * continuable（恒定值）。唯一有区分度、又完全客观的是结构：**同一助手步（turn:step）里派了
+   * 几个**。实测并行度从 0% 到 100% 十个档位，能直接读出「89 次派发只有 10% 并行」这种事实。
+   * 这不是好坏评分：并行还是串行取决于任务，本函数只把结构算清楚。
+   * 算法冻结（Host 侧 /stats 的 dispatch 用同一套口径，两边不许各自发挥）：
+   *   批次 key = turn + ':' + step；turn/step 缺失用 '?' 参与分组（**这条派发仍然算进 count**）
+   *   batches = 不同 key 的数量；parallelBatches = 批大小 > 1 的批次数
+   *   parallelism = round(parallelBatches / batches * 100)，batches === 0 → null
+   *     **口径：批次口径，不是派发口径。** 分母是批总数、分子是并行批次数；绝不是「并行发出的
+   *     派发数 / 派发总数」。两者确实不同：批大小 3+2+1（3 批、2 批并行）批次口径 67%，
+   *     而派发口径是 (3+2)/6 = 83%。改成派发口径不是无改动重构，test/logic.mjs 有断言盯着。
+   *   maxConcurrency = 最大单批派发数，count === 0 → null
+   *   waitPerDispatch = round(waitCalls / count * 10) / 10，count === 0 → null
+   *   comparable = count >= 3（样本够不够由调用方决定显不显示，函数不替它隐去数字）
+   * waitCalls 由 Host 的计数器另带进来（派发与等待是两类记录），不塞进 dispatches。 */
+  function subagentDispatchStats(dispatches, waitCalls) {
+    const list = Array.isArray(dispatches) ? dispatches : EMPTY;
+    /* 用 '$' 前缀的普通对象分组：批 key 是外部数据，加前缀才不会撞上 constructor / __proto__ */
+    const groups = {};
+    let count = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      const d = list[i];
+      /* 与 Host 同一条口径：非对象项不是派发记录，跳过（不虚增 count）。
+       * 缺 turn/step 的**对象**才是「字段缺失」，那种用 '?' 参与分组且照样计数。 */
+      if (!d || typeof d !== 'object') continue;
+      const turn = d.turn != null && d.turn !== '' ? String(d.turn) : '?';
+      const step = d.step != null && d.step !== '' ? String(d.step) : '?';
+      const key = '$' + turn + ':' + step;
+      groups[key] = (Object.prototype.hasOwnProperty.call(groups, key) ? groups[key] : 0) + 1;
+      count += 1;
+    }
+    let batches = 0;
+    let parallelBatches = 0;
+    let maxConcurrency = 0;
+    for (const key in groups) {
+      if (!Object.prototype.hasOwnProperty.call(groups, key)) continue;
+      const size = groups[key];
+      batches += 1;
+      if (size > 1) parallelBatches += 1;
+      if (size > maxConcurrency) maxConcurrency = size;
+    }
+    const waits = typeof waitCalls === 'number' && isFinite(waitCalls) && waitCalls > 0
+      ? Math.floor(waitCalls)
+      : 0;
+    return {
+      count: count,
+      batches: batches,
+      parallelBatches: parallelBatches,
+      // batches 为 0 时无分母：给 null（不伪造 0%），调用方据 comparable / null 决定显不显示
+      parallelism: batches > 0 ? Math.round((parallelBatches / batches) * 100) : null,
+      maxConcurrency: count > 0 ? maxConcurrency : null,
+      waitCalls: waits,
+      waitPerDispatch: count > 0 ? Math.round((waits / count) * 10) / 10 : null,
+      comparable: count >= 3,
+    };
+  }
+
+  /** 派发结构的一句话文案；dispatch 缺失 / comparable 不为 true / 四个数不齐一律返回空串
+   *  （调用方据此整条不渲染：样本不足不猜，老 Host 没有这个字段也不占位）。 */
+  function dispatchSummaryText(dispatch, lang) {
+    if (!dispatch || typeof dispatch !== 'object' || dispatch.comparable !== true) return '';
+    const count = num(dispatch.count, NaN);
+    const batches = num(dispatch.batches, NaN);
+    const parallelism = num(dispatch.parallelism, NaN);
+    const maxConcurrency = num(dispatch.maxConcurrency, NaN);
+    if (!isFinite(count) || !isFinite(batches) || !isFinite(parallelism) || !isFinite(maxConcurrency)) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsDispatch', {
+      count: count, batches: batches, parallelism: parallelism, maxConcurrency: maxConcurrency,
+    });
   }
 
   /* 火花线几何：每根竖条 x ∝ 这次压缩在窗口里的 seq（铺满 120px），高度 ∝ 这次切掉的 tokens
@@ -3087,6 +3163,7 @@
     '.gt-sessions-state { flex:1 1 auto; display:flex; align-items:center; justify-content:center; padding:12px 16px; text-align:center; font-size:11.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
     '.gt-sessions-state[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
     '.gt-sessions-note { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-state-warn-label,#f59e0b); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
+    '.gt-sessions-dispatch { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-label-secondary,#6b7280); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
     '.gt-sessions-foot { flex:0 0 auto; padding:4px 10px; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '@media (max-width: 320px) { .gt-session-meta, .gt-session-time { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
@@ -3422,6 +3499,11 @@
           const sessSelState = React.useState(null);
           const sessSel = sessSelState[0];
           const setSessSel = sessSelState[1];
+          /* 派发结构（/stats 的 dispatch）：{ id, dispatch } 或 null。带上 id 是为了换行时
+           * 旧会话的数字不会冒充新会话的（拿到的 id 不一致就整条不显示）。 */
+          const sessDispatchState = React.useState(null);
+          const sessDispatch = sessDispatchState[0];
+          const setSessDispatch = sessDispatchState[1];
           /* 搜索框 → Host 的 q：输入停顿 300ms 才换参数（不逐键打请求，也不在前端过滤） */
           const sessQueryState = React.useState('');
           const sessQuery = sessQueryState[0];
@@ -3641,6 +3723,36 @@
             }
             return function () { cancelled = true; };
           }, [sessionsOpen, sessSort, sessQuery, sessNonce]);
+
+          /* 派发结构的唯一请求入口：会话视图打开**且选中了某一行**才发；换行 / 刷新按钮才重发。
+           * 没有轮询、关掉就停 —— 和会话列表同一条「不给会话加压」的规矩。
+           * 失败一律静默：老 Host 没有 dispatch 字段、路由不存在、网络错，都是**正常**的
+           * （旧版本本来就没有这个功能）：不抛、不刷 console、不留占位。 */
+          React.useEffect(function () {
+            if (!sessionsOpen || !sessSel) {
+              // 关视图 / 取消选中：清掉，避免下次打开时先闪一下上一个会话的数字
+              setSessDispatch(null);
+              return undefined;
+            }
+            let cancelled = false;
+            // 换行瞬间先把旧数字换成「还在拿」的空位（同 id 不重设，避免无谓重渲染）
+            setSessDispatch(function (prev) {
+              return prev && prev.id === sessSel ? prev : { id: sessSel, dispatch: null };
+            });
+            if (typeof fetch !== 'function') return undefined;
+            const url = '/git-tree/stats?sessionId=' + encodeURIComponent(sessSel);
+            try {
+              fetch(url, { credentials: 'same-origin' })
+                .then(function (res) { return res && res.ok === true ? res.json() : null; })
+                .then(function (data) {
+                  if (cancelled) return;
+                  const d = data && typeof data === 'object' ? data.dispatch : null;
+                  setSessDispatch({ id: sessSel, dispatch: d && typeof d === 'object' ? d : null });
+                })
+                .catch(function () { /* 老 Host / 网络错：静默当成没有，不显示 */ });
+            } catch (err) { /* fetch 同步抛错也不许穿透到渲染 */ }
+            return function () { cancelled = true; };
+          }, [sessionsOpen, sessSel, sessNonce]);
 
           // 这几个 prop 要么一直在、要么一直没有，所以条件调用是安全的（见 SPEC 三）
           const chatNodes = useChat ? useChat(SEL_NODES) : EMPTY;
@@ -4999,6 +5111,13 @@
             return typeof v === 'number' && isFinite(v) ? String(v) : '—';
           };
 
+          /* 派发结构一句话：必须同时满足「选中的就是这一行」「拿到的 dispatch 属于它」
+           * 且 comparable（样本够）才显示；其余一律空串 → 整条不渲染，不猜、不占位。 */
+          const sessDispatchText = sessionsOpen
+            && sessDispatch && sessSel && sessDispatch.id === sessSel
+            ? dispatchSummaryText(sessDispatch.dispatch, lang)
+            : '';
+
           /* 行统计为 null 时显示「—」（见 sessNum），burn 同理：null = 未统计。
            * 这里不能用 num(s.burn, 0)：那会把「没算出来」画成「0 分，很轻」。 */
           const sessRowEls = sessVisible.map(function (s, i) {
@@ -5108,6 +5227,12 @@
               ? h('div', {
                 className: 'gt-sessions-note', 'data-gt': 'sessions-missing',
               }, tt('sessionsMissing', { n: sessInfo.missing }))
+              : null,
+            // 派发结构（并行度）：只描述事实，不判好坏
+            sessDispatchText
+              ? h('div', {
+                className: 'gt-sessions-dispatch', 'data-gt': 'sessions-dispatch',
+              }, sessDispatchText)
               : null,
             h('div', { className: 'gt-sessions-foot' }, tt('sessionsFoot')));
 
@@ -5932,6 +6057,9 @@
       rhythmBars: rhythmBars,
       compactionEffectiveness: compactionEffectiveness,
       compactionEffectText: compactionEffectText,
+      // 派发结构（Host /stats 的 dispatch 同口径）：纯函数给自测直接打
+      subagentDispatchStats: subagentDispatchStats,
+      dispatchSummaryText: dispatchSummaryText,
       buildMarkdownExport: buildMarkdownExport,
       buildSvgExport: buildSvgExport,
       buildJsonExport: buildJsonExport,

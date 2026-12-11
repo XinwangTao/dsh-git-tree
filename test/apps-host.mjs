@@ -1343,6 +1343,154 @@ ok('effectiveness 不影响 rhythm（同一响应里 rhythm 仍是冻结值）',
   effSteady.rhythm && effSteady.rhythm.count === 6 && effSteady.rhythm.trend === 'steady',
   JSON.stringify(effSteady.rhythm))
 
+/* ===== /git-tree/stats 的子 Agent 派发结构：并行度 / 批次 / 最大并发 =====
+ * 判据只看 tool/call 的 data.name ∈ {team_dispatch, subagent, subagent_fork}，外加 wait_agent 的次数。
+ * 同一助手步（turn:step）里的多个派发 = 一批；批大小 > 1 才算并行批次。
+ * 注：brief 示例写「6 个派发 / 3 批 / 其中 1 批 3 个 / parallelBatches=1」在算术上不成立
+ * （3 + x + y = 6 且 x,y >= 1 时必有一批也 > 1）—— 这里按冻结契约的定义造 5 个派发（3+1+1），
+ * 让 batches=3 / parallelBatches=1 / parallelism=33 三条断言同时成立。 */
+const DISPATCH_AT = new Date(NOW + 5000)
+const CALL = (turn, step, name) => ({
+  type: 'tool/call',
+  data: { turn, step, callId: [turn, step, name].join('-'), name, arguments: '{}' },
+})
+const dispatchSession = (id, records) => writePlainSession(
+  join(SESS_PROJECT, id), [{ type: 'session', version: 1 }, ...records], DISPATCH_AT,
+)
+
+dispatchSession('sess-disp-mixed', [
+  CALL(1, 1, 'team_dispatch'), CALL(1, 1, 'team_dispatch'), CALL(1, 1, 'team_dispatch'),
+  CALL(1, 2, 'subagent'),
+  CALL(1, 3, 'subagent_fork'),
+])
+dispatchSession('sess-disp-serial', [
+  CALL(1, 1, 'team_dispatch'), CALL(1, 2, 'team_dispatch'), CALL(1, 3, 'team_dispatch'),
+])
+dispatchSession('sess-disp-parallel', [
+  CALL(2, 1, 'team_dispatch'), CALL(2, 1, 'team_dispatch'), CALL(2, 1, 'team_dispatch'), CALL(2, 1, 'team_dispatch'),
+])
+dispatchSession('sess-disp-none', [
+  { type: 'user/message', data: { content: [{ type: 'text', text: '这个会话没有派发' }] } },
+  { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'ops_bash', arguments: '{}' } },
+])
+dispatchSession('sess-disp-few', [
+  CALL(1, 1, 'team_dispatch'), CALL(1, 2, 'team_dispatch'),
+])
+dispatchSession('sess-disp-wait', [
+  CALL(1, 1, 'team_dispatch'), CALL(1, 2, 'subagent'), CALL(1, 3, 'subagent_fork'),
+  CALL(2, 1, 'team_dispatch'), CALL(2, 2, 'team_dispatch'),
+  CALL(1, 4, 'wait_agent'), CALL(1, 4, 'wait_agent'),
+  CALL(2, 3, 'wait_agent'), CALL(2, 4, 'wait_agent'),
+])
+dispatchSession('sess-disp-missing', [
+  { type: 'tool/call', data: { callId: 'c1', name: 'team_dispatch', arguments: '{}' } },
+  { type: 'tool/call', data: { callId: 'c2', name: 'team_dispatch', arguments: '{}' } },
+])
+mod.resetSessionsCache()
+
+const dispatchOf = async (id) => {
+  const r = await call('/git-tree/stats?sessionId=' + id)
+  const body = r.body || {}
+  return { status: r.status, dispatch: body.dispatch, body }
+}
+
+// D1) /stats 必须带 dispatch 键（与 rhythm / effectiveness 并列的追加键）
+const dispMixed = await dispatchOf('sess-disp-mixed')
+ok('stats 响应含 dispatch 键且是对象',
+  dispMixed.status === 200 && dispMixed.body.ok === true
+  && Object.prototype.hasOwnProperty.call(dispMixed.body, 'dispatch')
+  && dispMixed.dispatch !== null && typeof dispMixed.dispatch === 'object',
+  JSON.stringify({ status: dispMixed.status, dispatch: dispMixed.dispatch }))
+
+// D2) 3 批（3+1+1）：批次数 3、并行批次 1、最大并发 3
+ok('派发结构：batches=3 / parallelBatches=1 / maxConcurrency=3',
+  dispMixed.dispatch.batches === 3 && dispMixed.dispatch.parallelBatches === 1
+  && dispMixed.dispatch.maxConcurrency === 3, JSON.stringify(dispMixed.dispatch))
+
+// D3) parallelism = round(1/3*100) = 33（整数）
+ok('派发结构：parallelism=33（round(1/3*100) 的整数）',
+  dispMixed.dispatch.parallelism === 33 && Number.isInteger(dispMixed.dispatch.parallelism),
+  JSON.stringify(dispMixed.dispatch))
+
+// D4) 三种派发工具名都算上（team_dispatch / subagent / subagent_fork），count=5
+ok('派发结构：count=5（team_dispatch / subagent / subagent_fork 都算）',
+  dispMixed.dispatch.count === 5 && dispMixed.dispatch.waitCalls === 0
+  && dispMixed.dispatch.waitPerDispatch === 0 && dispMixed.dispatch.comparable === true,
+  JSON.stringify(dispMixed.dispatch))
+
+// D5) 全串行（每个 step 只派 1 个）→ 并行度 0
+const dispSerial = await dispatchOf('sess-disp-serial')
+ok('派发结构：全串行 → parallelism=0 / parallelBatches=0 / maxConcurrency=1',
+  dispSerial.dispatch.parallelism === 0 && dispSerial.dispatch.parallelBatches === 0
+  && dispSerial.dispatch.maxConcurrency === 1 && dispSerial.dispatch.batches === 3,
+  JSON.stringify(dispSerial.dispatch))
+
+// D6) 全并行（同一 step 派 4 个）→ 并行度 100、最大并发 4
+const dispParallel = await dispatchOf('sess-disp-parallel')
+ok('派发结构：全并行 → parallelism=100 / maxConcurrency=4 / batches=1',
+  dispParallel.dispatch.parallelism === 100 && dispParallel.dispatch.maxConcurrency === 4
+  && dispParallel.dispatch.batches === 1 && dispParallel.dispatch.count === 4,
+  JSON.stringify(dispParallel.dispatch))
+
+// D7) 0 次派发 → 比率是 null（不伪造 0）
+const dispNone = await dispatchOf('sess-disp-none')
+ok('派发结构：0 次派发 → count=0 / parallelism=null / maxConcurrency=null / waitPerDispatch=null',
+  dispNone.dispatch && dispNone.dispatch.count === 0 && dispNone.dispatch.parallelism === null
+  && dispNone.dispatch.maxConcurrency === null && dispNone.dispatch.waitPerDispatch === null
+  && dispNone.dispatch.comparable === false,
+  JSON.stringify(dispNone.dispatch))
+
+// D8) count < 3 → comparable=false，但 parallelism 仍是数字（不自己隐去）
+const dispFew = await dispatchOf('sess-disp-few')
+ok('派发结构：count=2 → comparable=false 但 parallelism 仍是数字 0',
+  dispFew.dispatch.count === 2 && dispFew.dispatch.comparable === false
+  && dispFew.dispatch.parallelism === 0 && typeof dispFew.dispatch.parallelism === 'number',
+  JSON.stringify(dispFew.dispatch))
+
+// D9) waitPerDispatch 1 位小数：4 次 wait / 5 次派发 = 0.8，不是 0.8333333
+const dispWait = await dispatchOf('sess-disp-wait')
+ok('派发结构：waitPerDispatch=0.8（1 位小数，不留长浮点尾巴）',
+  dispWait.dispatch.waitPerDispatch === 0.8
+  && Math.round(dispWait.dispatch.waitPerDispatch * 10) / 10 === dispWait.dispatch.waitPerDispatch,
+  JSON.stringify(dispWait.dispatch))
+
+// D10) waitCalls 等于 fixture 里 wait_agent 的调用数（4）
+ok('派发结构：waitCalls 等于 fixture 里 wait_agent 调用数（4）',
+  dispWait.dispatch.waitCalls === 4 && dispWait.dispatch.count === 5,
+  JSON.stringify(dispWait.dispatch))
+
+// D11) 缺 turn/step 的派发用 '?' 参与分组，不丢弃
+const dispMissing = await dispatchOf('sess-disp-missing')
+ok("派发结构：缺 turn/step 的派发归到 '?:?' 一批（count 仍算 2）",
+  dispMissing.dispatch.count === 2 && dispMissing.dispatch.batches === 1
+  && dispMissing.dispatch.parallelBatches === 1 && dispMissing.dispatch.parallelism === 100,
+  JSON.stringify(dispMissing.dispatch))
+
+// D12) 空目录 → dispatch=null（不知道，不是 0 次派发）
+const dispEmpty = await dispatchOf('sess-empty')
+ok('空目录会话 dispatch=null（不伪造）',
+  dispEmpty.status === 200 && dispEmpty.dispatch === null,
+  JSON.stringify({ status: dispEmpty.status, dispatch: dispEmpty.dispatch }))
+
+// D13) 只带 8 个约定键，不回传原始 {turn,step,name} 数组
+const dispKeys = Object.keys(dispMixed.dispatch || {}).sort().join(',')
+ok('dispatch 只带 8 个约定键（comparable/count/batches/maxConcurrency/parallelBatches/parallelism/waitCalls/waitPerDispatch）',
+  dispKeys === 'batches,comparable,count,maxConcurrency,parallelBatches,parallelism,waitCalls,waitPerDispatch', dispKeys)
+
+// D14) 不倒退：dispatch 是顶层追加键，session 对象里没有 dispatch（不污染原有协议）
+ok('dispatch 是顶层追加键，session 对象里没有 dispatch（不污染原有协议）',
+  !Object.prototype.hasOwnProperty.call(dispMixed.body.session || {}, 'dispatch')
+  && (dispMixed.body.session || {}).id === 'sess-disp-mixed',
+  JSON.stringify(dispMixed.body.session))
+
+// D15) rhythm / effectiveness 既有取值不受影响（同一响应里仍是冻结值）
+const dispNoRegress = await dispatchOf('sess-eff-steady')
+ok('dispatch 不影响 rhythm / effectiveness（同一响应里仍是冻结值）',
+  dispNoRegress.body.rhythm && dispNoRegress.body.rhythm.count === 6
+  && dispNoRegress.body.rhythm.trend === 'steady'
+  && dispNoRegress.body.effectiveness && dispNoRegress.body.effectiveness.tokenRatio === 0.9,
+  JSON.stringify({ rhythm: dispNoRegress.body.rhythm, eff: dispNoRegress.body.effectiveness }))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()
