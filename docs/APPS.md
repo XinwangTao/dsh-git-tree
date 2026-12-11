@@ -232,7 +232,7 @@
 - **`cached: true` 时三个值是真值**：`scanned` 是那次扫盘真正统计过的会话数，`total` 是扫到的会话总数，`partial` 表示有会话因预算或解压失败统计不全。
 - **`/health` 绝不为这个字段扫盘**（扫一次要解压几百个会话，诊断端点必须轻量）：它只读上一次 `/git-tree/sessions` 留下的缓存。缓存有 30 秒 TTL，所以 `cached: true` 只说明「扫过」，**不说明「此刻是新的」**。
 - 读取方遇到没有 `cached` 的响应（老 Host）→ 按「不知道」处理，别当成「没有会话」；`cached` 不是布尔 `true` 时同样不当真。
-- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；**`bytes` 是磁盘上会话文件的总大小，扫盘时就有、永不 `null`** —— `records` / `compactions` / `toolCalls` 超出解压预算时是 `null`，`bytes` 仍是这一行唯一有值的统计；**它现在会显示在会话行上**，格式化后如 `32.2MB` / `566KB`（1024 进制、最多 1 位小数不补零，进位只进不退：`1024` 显示 `1KB`、`1048575` 显示 `1MB`）；`bytes` 为 `null` 或坏形状时**不显示**，真为 `0` 时显示 `0B` —— 两者不是一回事。`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」；**本轮复审：与 `compactions` 的 ρ = 0.9998 —— 它只是压缩次数的归一化视图，不是独立维度**）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20` —— **它是 `pressure` 的阈值视图，不是独立指标**（`pressure` 自身已被复审判为重复轴）。`toolEvenness` 是**工具调用分布的均匀度**（0–1 的 1 位小数），口径、`null` 条件与它跟 `toolDiversity` / `uniqueToolNames` 的区别见下节「`toolEvenness`：工具用得平不平」。`callDensityTrend` 是**工具调用密度的走向**（2 位小数，**方向量**：`> 1` 在加速、`< 1` 在减速），口径、三类 `null` 与它跟所有「水平量」的本质区别见下节「`callDensityTrend`：会话在加速还是减速」。`eventsPerCall` 是**每次工具调用之间发生了多少件事**（事件总数 ÷ 工具调用数，2 位小数），口径、`null` 条件与实测分布见下节「`eventsPerCall`：每次调用之间有多热闹」；**按这个指标排序时，会话行上会显示它的值，其它时候不显示**（条件值格 `.gt-session-sortval`：出现时让趋势格让位 —— 是换格，不是叠加；`420px` 以下整格隐藏）。`tokenInputPerEvent` 是**每个事件平均花掉多少输入 token**（输入 token 总数 ÷ 事件数，2 位小数），口径、两类 `null` 与实测分布见下节「`tokenInputPerEvent`：同一件事花了多少上下文」；**它同样按排序时显示、其它时候不显示**（同 `eventsPerCall`：条件值格，出现时让趋势格让位 —— 换格而非叠加；`420px` 以下整格隐藏）。`outputInputRatio` 是**输出 token 总数 ÷ 输入 token 总数**（**3 位小数**，回答的是「这个会话写得多，还是读得多」），口径、两类 `null`（输入 0 / 输出 0）与实测分布见下节「`outputInputRatio`：这个会话是在读还是在写」；**它同样按排序时显示、其它时候不显示**（同 `eventsPerCall`：条件值格，出现时让趋势格让位 —— 换格而非叠加；`420px` 以下整格隐藏）。`userMessageShare` 是**用户消息条数 ÷ 事件总数**（**4 位小数**，回答的是「这个会话是人在推，还是 agent 在自己跑」），口径、`null` 条件与零值语义见下节「`userMessageShare`：这个会话是人在推还是 agent 在跑」—— **唯独它的 `0` 是真实观测**（会话里确实一条用户消息都没有 = 全自动运行），不是「没量到」，与上面三条相反；**它同样按排序时显示、其它时候不显示**（条件值格，出现时让趋势格让位 —— 换格而非叠加；`420px` 以下整格隐藏）。`offset` 是本次的翻页起点（只决定从第几条开始发，**不参与** `total` / `truncated` 的计算）；`hasMore` 是布尔，口径为 `offset + 本页实发条数 < 过滤排序后的总数` —— 用**实发条数**表达「已经发出去几条」，不依赖 `slice` 的截断行为（将来 `page` 的来源换成先过滤再截、或按预算截断，这个表达式仍然成立）；**这是防御性写法，不是修复某个已知 bug**：当前 `page` 就是 `slice` 出来的，`page.length = min(limit, total-offset)`，`offset + page.length` 与 `offset + limit` 在现有实现里恒等，不存在「最后一页不足 `limit` 会被谎报成还有下一页」这回事。扫盘失败的空清单回 `hasMore: false`，不假装还能翻。`rootAbsent` 是布尔，为 `true` 表示**会话根还不存在**（刚装插件、或这个项目还没跑过会话，列目录报 `ENOENT`），此时 `missing` 恒为 0 —— 它和 `missing` 讲的是两件事，见下节「`rootAbsent` 与 `missing` 不是一件事」。
+- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；**`bytes` 是磁盘上会话文件的总大小，扫盘时就有、永不 `null`** —— `records` / `compactions` / `toolCalls` 超出解压预算时是 `null`，`bytes` 仍是这一行唯一有值的统计；**它现在会显示在会话行上**，格式化后如 `32.2MB` / `566KB`（1024 进制、最多 1 位小数不补零，进位只进不退：`1024` 显示 `1KB`、`1048575` 显示 `1MB`）；`bytes` 为 `null` 或坏形状时**不显示**，真为 `0` 时显示 `0B` —— 两者不是一回事。`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」；**本轮复审：与 `compactions` 的 ρ = 0.9998 —— 它只是压缩次数的归一化视图，不是独立维度**）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20` —— **它是 `pressure` 的阈值视图，不是独立指标**（`pressure` 自身已被复审判为重复轴）。`toolEvenness` 是**工具调用分布的均匀度**（0–1 的 1 位小数），口径、`null` 条件与它跟 `toolDiversity` / `uniqueToolNames` 的区别见下节「`toolEvenness`：工具用得平不平」。`callDensityTrend` 是**工具调用密度的走向**（2 位小数，**方向量**：`> 1` 在加速、`< 1` 在减速），口径、三类 `null` 与它跟所有「水平量」的本质区别见下节「`callDensityTrend`：会话在加速还是减速」。`eventsPerCall` 是**每次工具调用之间发生了多少件事**（事件总数 ÷ 工具调用数，2 位小数），口径、`null` 条件与实测分布见下节「`eventsPerCall`：每次调用之间有多热闹」；**按这个指标排序时，会话行上会显示它的值，其它时候不显示**（条件值格 `.gt-session-sortval`：出现时让趋势格让位 —— 是换格，不是叠加；`420px` 以下整格隐藏）。`tokenInputPerEvent` 是**每个事件平均花掉多少输入 token**（输入 token 总数 ÷ 事件数，2 位小数），口径、两类 `null` 与实测分布见下节「`tokenInputPerEvent`：同一件事花了多少上下文」；**它同样按排序时显示、其它时候不显示**（同 `eventsPerCall`：条件值格，出现时让趋势格让位 —— 换格而非叠加；`420px` 以下整格隐藏）。`outputInputRatio` 是**输出 token 总数 ÷ 输入 token 总数**（**3 位小数**，回答的是「这个会话写得多，还是读得多」），口径、两类 `null`（输入 0 / 输出 0）与实测分布见下节「`outputInputRatio`：这个会话是在读还是在写」；**它同样按排序时显示、其它时候不显示**（同 `eventsPerCall`：条件值格，出现时让趋势格让位 —— 换格而非叠加；`420px` 以下整格隐藏）。`userMessageShare` 是**用户消息条数 ÷ 事件总数**（**4 位小数**，回答的是「这个会话是人在推，还是 agent 在自己跑」），口径、`null` 条件与零值语义见下节「`userMessageShare`：这个会话是人在推还是 agent 在跑」—— **唯独它的 `0` 是真实观测**（会话里确实一条用户消息都没有 = 全自动运行），不是「没量到」，与上面三条相反；**它同样按排序时显示、其它时候不显示**（条件值格，出现时让趋势格让位 —— 换格而非叠加；`420px` 以下整格隐藏）。`callGapCv` 是**相邻工具调用间隔的变异系数**（**3 位小数**，**离散量**：接近 `0` = 每隔固定条数就调一次，越大 = 阵发式），口径、三类 `null` 与「间隔全等 → `0` 是真实零」见下节「`callGapCv`：调用节奏规律不规律」；**它同样按排序时显示、其它时候不显示**（条件值格，出现时让趋势格让位 —— 换格而非叠加；`420px` 以下整格隐藏）。`offset` 是本次的翻页起点（只决定从第几条开始发，**不参与** `total` / `truncated` 的计算）；`hasMore` 是布尔，口径为 `offset + 本页实发条数 < 过滤排序后的总数` —— 用**实发条数**表达「已经发出去几条」，不依赖 `slice` 的截断行为（将来 `page` 的来源换成先过滤再截、或按预算截断，这个表达式仍然成立）；**这是防御性写法，不是修复某个已知 bug**：当前 `page` 就是 `slice` 出来的，`page.length = min(limit, total-offset)`，`offset + page.length` 与 `offset + limit` 在现有实现里恒等，不存在「最后一页不足 `limit` 会被谎报成还有下一页」这回事。扫盘失败的空清单回 `hasMore: false`，不假装还能翻。`rootAbsent` 是布尔，为 `true` 表示**会话根还不存在**（刚装插件、或这个项目还没跑过会话，列目录报 `ENOENT`），此时 `missing` 恒为 0 —— 它和 `missing` 讲的是两件事，见下节「`rootAbsent` 与 `missing` 不是一件事」。
 - `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。响应还带 `turns`：这个会话**每一轮花了多久**（可配对的回合数、中位 / 最长 / 最短单轮、会话跨度），形状与 `null` 条件见下节「`/git-tree/stats` 的 `turns`」。响应还带 `calls` 与 `callsPerTurn`：这个会话**一轮要调用几次工具**（`calls` 是工具调用总数，`callsPerTurn` 是它与可配对回合数之比），类型、口径与 `null` 条件见下节「`/git-tree/stats` 的 `calls` 与 `callsPerTurn`」。响应还带 `retries`：这个会话**重试了几次、每次因为什么**（`total` 重试条数、`kinds` 出现过几种不同的 `failure.code`、`byCode` 按 code 计数），形状、口径与 `null` 条件见下节「`/git-tree/stats` 的 `retries`」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
@@ -422,7 +422,7 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
-| `sort` | `burn` | 排序键共 **13 个**：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` / `callDensityTrend` / `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare`（Host 的 `SESSION_SORT_KEYS` 与客户端下拉框逐字一致） |
+| `sort` | `burn` | 排序键共 **14 个**：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` / `callDensityTrend` / `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callGapCv`（Host 的 `SESSION_SORT_KEYS` 与客户端下拉框逐字一致） |
 | `order` | `desc` | `desc` 大的在前、`asc` 小的在前 |
 | `limit` | 200 | 本次最多返回多少个会话（夹在 1–200 之间，超出上限按 200）；上限与扫盘统计上限 `SESSIONS_LIMIT = 200` 一致 —— 超出这个范围的行没有统计，返回它们只会堆出一片 `burn: null`；被截断时 `truncated` 为 `true` |
 | `offset` | 0 | 翻页起点：从**过滤排序后**的第几条开始发。夹在 0–100000 之间；缺省 / 空串 / 负数 / 非数字一律当 **0**（不报 400，与 `limit` 同一套宽容策略）。超出总数时 `slice` 自然给出空数组，仍 200 —— 100000 只是防荒谬值的护栏，不是「最多能翻到这里」 |
@@ -720,6 +720,41 @@ userMessageShare = 用户消息条数 ÷ 事件总数
 | `tokenInputPerEvent`（2 位小数） | 每件事平均吃掉多少输入 token | 单位事件的上下文消耗 |
 | `outputInputRatio`（3 位小数） | 输出相对输入有多少 | 读与写的比例 |
 | `userMessageShare`（4 位小数） | **人在推还是 agent 在跑** | **用户消息占全部事件的比例** |
+
+### `callGapCv`：调用节奏规律不规律
+
+`callDensityTrend` 看走向，`callGapCv` 只问一句：**这个会话调工具的节奏，是机械的还是阵发的？**
+
+```text
+g[i]      = 相邻两次 tool/call 的事件序号差（seq[i+1] - seq[i]）
+callGapCv = 总体标准差(g) ÷ 平均值(g)      ← 除 n，不是除 n-1
+```
+
+- **语义**：接近 `0` = 每隔固定条数就调一次（机械、稳定）；越大 = 有时连着调很多次、有时隔很久（阵发式）。**只描述波动大小，不判好坏** —— 先想很久再连着做，本来就会得到高值。
+- **为什么是总体标准差（除 n）**：这 n 个间隔就是「这个会话的全部间隔」，不是从更大的总体里抽出来的样本 —— 会话背后没有第二个隐藏的间隔总体，除 n-1 只会凭空放大离散度。**换算法会得到不同的值，与已发布的数值不可比**（差异只有一个 `n/(n-1)` 因子）。
+- **3 位小数**：这个量最小值贴近 0（大量会话 < 0.05），2 位会把它们压成 `0.00` / `0.01`，分辨力全丢 —— 口径同 `outputInputRatio`（`docs/ARCHITECTURE.md` 第 58 节）。**数值不补零**：算出 `0.4` 就发 `0.4`，不会写成 `0.400`（**行上的显示**才补零到 3 位）。
+- **`null` 条件（三种，都不填 0、都不放 Infinity 出去）**：
+  1. **间隔数 < 2（即 `toolCalls < 3`）**：只有一个间隔，没有离散度可言；
+  2. **平均间隔 === 0**：分母为 0，变异系数无定义 —— **绝不填 0 或 Infinity**（多个 `tool/call` 落在同一事件序号上时会这样）；
+  3. 参数不是数组、元素不是有限数，或算出来的值不是有限数：`null`。
+- **间隔全部相等是可算的 `0`（真实零，不是 `null`）**：那正是「机械地每 N 条调一次」，与「没量到」是两件事 —— 行上显示 `0.000`，**不是空串**（零值语义同 `userMessageShare`，见 `docs/ARCHITECTURE.md` 第 60 节）。
+- **零新增状态**：`callPositions`（每次 `tool/call` 的事件下标）本来就在 —— `callDensityTrend` 早就在用它。所以这条指标**不新增内存、不多读一次盘**，是纯增量收益（论证见 `docs/ARCHITECTURE.md` 第 61 节）。
+- **排序**：`sort=callGapCv`；`null` 与其他被比较字段一致**排末尾**（`desc` / `asc` 都是）。`SESSION_SORT_KEYS` 从 13 个变 **14 个**，Host 与客户端两份表逐字一致，由 278 号断言强制。
+- **这个值在会话行上的可见性**：按 `sort=callGapCv` 排序时显示在同一格 `.gt-session-sortval` 里（`调用间隔波动 0.408`，en `call gap variability 0.408`）；**补零到 3 位**（`0.4` 显示 `0.400`），**真实的 `0` 显示 `0.000`**；不按它排序时不显示，`420px` 以下整格隐藏，值为 `null` 时不渲染。机制同其它条件值格（见 `docs/ARCHITECTURE.md` 第 59 节）。
+- **文案只描述，不评价**：标签 zh `调用间隔波动` / en `call gap variability`，**绝不用「规律性」「节奏感」「稳定性」** —— **波动大不代表坏**（先想很久再连着做，是正常的阵发式工作方式）。
+
+**实测（1038 个会话独立复核，不是采样）**：覆盖 **99.0%**，取值 **416 种**，**众数只占 1.5%**（没有堆积），与已发布的四个指标（`eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare`）的 max |ρ| = **0.3153**。
+
+**它和 `callDensityTrend` 不是一回事：**
+
+| 指标 | 回答什么 | 量的是什么 |
+| --- | --- | --- |
+| `callDensityTrend`（2 位小数） | 后半程比前半程**更密还是更疏** | **方向量** |
+| `callGapCv`（3 位小数） | 整体**波动有多大** | **离散量** |
+
+两者实测 ρ 只有 **0.3153**，确认独立：两个会话可以同为「后半程更密」，一个机械地每 N 条调一次（CV 接近 0），一个忽而连发、忽而长歇（CV 大）。**「更密」说的是方向，「波动大」说的是离散。**
+
+**手算对照**：事件下标 `[0, 2, 6, 12]` → 间隔 `[2, 4, 6]` → 均值 `4`、总体标准差 `sqrt(8/3) ≈ 1.633` → **CV ≈ 0.408**。
 
 ## 常见问题
 

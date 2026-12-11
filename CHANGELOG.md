@@ -2,6 +2,42 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.55.0] - 2026-12-12
+
+这一版新增一个**排序维度** `callGapCv`（调用间隔波动，en `call gap variability`）：把所有 `tool/call` 按事件序号排好，取相邻间隔 `g[i] = seq[i+1] - seq[i]`，再算**总体标准差 ÷ 平均值**（3 位小数）。已发布的指标要么量总量、要么量水平、要么量走向 —— **没有一条回答「整体波动有多大」**：同样是「后半程更密」，一个会话机械地每 N 条调一次（CV 接近 0），一个忽而连发、忽而长歇（CV 大）。**它与 `callDensityTrend` 实测 ρ 只有 0.3153，是两条独立的轴。**
+
+### Added
+
+- **新字段 `callGapCv` = 相邻工具调用间隔的变异系数**（`index.js` 的 `callGapCvOf`）：**3 位小数**；`callPositions.length < 3`（间隔不足 2 个）、平均间隔为 `0`（分母无定义）、参数非数组 / 元素非有限数 / 算出来非有限数一律 `null`，除法之后还有一行 `Number.isFinite` 双保险（`JSON.stringify(Infinity)` 是 `null`，漏出去就是静默缺失，极难查）。**间隔全部相等 → `0`（真实零，不是 `null`）**。
+- **为什么是总体标准差（除 n，不是除 n-1）**：这 n 个间隔就是这个会话的全部间隔，不是从更大的总体里抽出来的样本 —— 会话背后没有第二个隐藏的间隔总体，除 n-1 只会凭空放大离散度。
+- **为什么是 3 位小数**：这个量最小值贴近 0（大量会话 < 0.05），2 位会把它们压成 `0.00` / `0.01`，分辨力全丢 —— 与 v1.51.0 给 `outputInputRatio` 定 3 位是同一个理由（`docs/ARCHITECTURE.md` 第 58 节）：**小数位取决于分布，不取决于惯例**。
+- **零新增状态、零额外读盘**：复用 `callPositions`（`callDensityTrend` 早就在用的同一份原料），不新增内存、不多读一次盘；实现用 `gaps` / `sum` / `sumSq` 三个标量累加，**O(1) 内存**，不把间隔数组存进 session。
+- **`SESSION_SORT_KEYS` 从 13 个变 14 个**：`sort=callGapCv` 可排，`null` 与其他被比较字段一致排末尾（`desc` / `asc` 都是）。Host 与客户端两份表必须逐字一致，由 278 号断言强制。
+- **接进 v1.52.0 的条件值格**：按它排序时行上显示这个值（`调用间隔波动 0.408`，en `call gap variability 0.408`），**补零到 3 位**（`0.4` → `0.400`）、**真实的 0 显示 `0.000`**；不按它排序时不显示，`420px` 以下整格隐藏。
+- **`docs/APPS.md` 新增「`callGapCv`：调用节奏规律不规律」一节**：公式、总体标准差的选择及理由、三类 `null` 与「间隔全等 → 0 是真实零」、与 `callDensityTrend` 的区别表（方向量 vs 离散量，ρ = 0.3153）、实测（覆盖率 99.0%、416 个不同取值、众数占比 1.5%）、值格可见性，以及手算对照（事件下标 `[0,2,6,12]` → 间隔 `[2,4,6]` → CV ≈ 0.408）。
+- **`docs/ARCHITECTURE.md` 新增第 61 节「新指标不一定要新开销」**：为什么「要算一个新量」不等于「要多采一份数据」、为什么用增量累加而不是先存间隔数组（O(1) vs O(n)）、以及为什么标准差的口径必须写进注释。
+
+### Changed
+
+- **`docs/APPS.md` 的排序键表从「共 13 个」改成「共 14 个」**，并把 `callGapCv` 补进那张表；`sessions[]` 投影那一行补上这个字段与它的口径指针（**只加这一句，其余段落未动**）。
+- **文案只描述，不评价**：标签 zh `调用间隔波动` / en `call gap variability` —— **绝不用「规律性」「节奏感」「稳定性」**，因为**波动大不代表坏**（先想很久再连着做，是正常的阵发式工作方式）。
+- **只改文档**：本节动 `docs/APPS.md` / `docs/ARCHITECTURE.md` / `CHANGELOG.md` 三个文件。`client.js` / `index.js` / `test/logic.mjs` / `test/apps-host.mjs` 的改动是实现方的；`README.md` / `package.json` / `scripts/*` 一行未动。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据全 PASS，`RESULT=passed`（失败 0 条 / 警告 0 条），exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 61 节后重跑仍全绿）。
+- 结构自检：`[1.55.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/APPS.md` 含 `callGapCv` 且不再出现「共 13 个」；`docs/ARCHITECTURE.md` 含「新指标不一定要新开销」（三条 `node -e`，各 exit 0）。
+- **只读核对实现，不改代码**：`callGapCvOf` 的判空顺序、`callGapCvText` 的补零与零值语义、`.gt-session-sortval` 与 `@container (max-width: 420px)` 都写在 `index.js` / `client.js`，本版只按它们改文档。
+- **不在本节验证范围内**：host 360 ok / 0 FAIL（348 → +12）与 client extras 351/351（348 → +3）是实现方声明的数字，本节不代为背书；**按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`**。
+
+### 已知限制
+
+- **用总体标准差（除 n），不是样本标准差**：换算法会得到不同的值（差一个 `n/(n-1)` 因子），与已发布的数值不可比。
+- **间隔按「事件序号差」算，不是按时间差** —— 所以它度量的是事件粒度上的疏密，不是真实耗时。
+- **波动大不代表坏** —— 阵发式调用（先想很久再连着做）本来就会得到高值，这个数只描述离散度，不作评价。
+
 ## [1.54.0] - 2026-12-12
 
 这一版新增一个**排序维度** `userMessageShare`（用户消息占比，en `user message share`）：用户消息条数 ÷ 事件总数。已发布的指标都在量「多长 / 多密 / 多贵 / 在读写什么」，**没有一条回答「这个会话是人在推，还是 agent 在自己跑」**——同样是 2000 条事件，有的会话里用户说了 800 句（频繁对话、短来回），有的只说了 2 句（agent 长时间自主执行）。它的 `0` 与其它指标**方向相反**：那是真实的零（全自动会话），不是「没量到」。
