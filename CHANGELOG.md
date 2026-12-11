@@ -2,6 +2,48 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.10.0] - 2026-12-11
+
+v1.6.0–v1.8.0 把「压缩」这条线讲完了（切掉多少 → 加速还是收敛 → 有效还是空转），v1.9.0 讲了「派发结构」，但**整棵树一直没有时间刻度** —— 行数、tokens、批次都数得出来，唯独看不出哪一轮慢。回看一次久远的会话，最想知道的就是「**哪一轮卡住了**」。
+
+实测本机几个大会话，中位耗时的档位跨度是 **10 分钟 → 2.3 小时**（8 个不同取值），最长单轮从 3 秒到 8.3 小时，区分度很大：
+
+| 会话 | 回合数 | 中位耗时 | 最长单轮 | 会话跨度 |
+| --- | --- | --- | --- | --- |
+| 29.0 MB | 66 | 19 分钟 | 2.8 小时 | 70.1 小时 |
+| 23.9 MB | 44 | 33 分钟 | **8.3 小时** | 58.9 小时 |
+| 23.4 MB | 22 | 1.5 小时 | 5.8 小时 | 73.9 小时 |
+| 22.0 MB | 65 | 11 分钟 | 3.9 小时 | **140.1 小时** |
+
+第二行最能说明问题：中位 33 分钟不算离谱，但**有一轮花了 8.3 小时**。没有时间刻度时，这一轮和别的回合在树上长得一模一样；有了耗时，面板上能直接指着那一行说「这一轮花了 8 小时」，还能一键跳到最慢那一轮。
+
+### Added
+
+- **`/git-tree/history` 的 `turn-end` 节点新增 `durationMs`**（Host）：`turn/end` 的 `time` 减去同 `turn` 的 `turn/start` 的 `time`（正数整数毫秒）。`mapRecords()` 原先只处理 `turn/end`，这一版补了 `turn/start` 分支 —— **不建节点**，只存 `{ turn → time }` 的 Map 用来配对。配对不到 `turn/start`（或时间差不是正数）时**不写这个键**（不是 0、不是 null）。
+- **`/git-tree/stats` 响应新增 `turns`**（Host）：7 个键 —— `count`（配到耗时的回合数）、`medianMs`（中位耗时，排序后取 `arr[floor(n/2)]`，不插值）、`maxMs` / `maxTurn`（最长单轮与其轮次）、`minMs`、`spanMs`（会话跨度 = 最后一个 `turn/end` − 第一个 `turn/start`）、`comparable`（`count >= 3`）。`count === 0` 时 `medianMs` / `maxMs` / `maxTurn` / `minMs` / `spanMs` 全为 `null`（不伪造 0）；会话读不到、解不动时整个 `turns` 为 `null`。
+- **面板**：`formatDuration` 把毫秒变成 `14 秒` / `19 分钟` / `2.8 小时`（0 与非法值显示空串）；回合行带耗时，没有 `durationMs` 时**逐字退回旧文案**；`buildRelayTree` 新增 `slowestTurn` / `slowestSeq`，底部新增 `data-gt="slowest-turn"`「最慢一轮：第 17 轮，2.8 小时」，可点击跳到那一行。
+
+### Changed
+
+- **文档**：`docs/APPS.md` 的 `turn-end` 节点补 `durationMs`（写明配对不到 `turn/start` 时该键不存在），路由表补 `turns`，新增「`/git-tree/stats` 的 `turns`」写清 7 个键、`null` 条件与中位数口径；`docs/ARCHITECTURE.md` 新增第 17 节「回合耗时：给树装上时间刻度」（为什么之前只处理 `turn/end` 不够、为什么不给 `turn/start` 建节点、为什么中位数不插值、为什么配不到不写 0）。
+- **版本号**：`package.json` 从 `1.9.0` 升到 `1.10.0`。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.10.0`；`CHANGELOG.md` 含 `[1.10.0]` 段且位于 `[1.9.0]` 之前。
+- 文档自检：`docs/APPS.md` 同时出现 `durationMs` / `medianMs` / `turns`；`docs/ARCHITECTURE.md` 含「回合耗时」一节。
+- 本节只记录文档与版本号的改动；`turn/start` 配对、`/stats` 的 `turns` 字段、面板展示属实现侧，不在此声明，也没有为它们编造截图。
+
+### 已知限制
+
+- **`durationMs` 只在能配对到 `turn/start` 时才有**：会话被压缩修剪过之后，早期的 `turn/start` 可能已经不在窗口里，那种回合就没有耗时。这不是 bug，是数据缺失 —— 面板**不显示**而不是显示 0。
+- **中位数是取整口径，不是统计学常数**：排序后取 `arr[floor(n/2)]`，偶数样本落在偏大的那个（100 / 200 / 300 / 400 给出 300）。要的是可复现，不是插值。
+- **`comparable: false`（`count < 3`）时不该拿它下结论**：3 轮以下的样本，一轮异常就能让中位耗时跳一档；此时 `medianMs` 仍是真数字，只是不该用来比较会话。
+- **发布流程还差一步**：`npm run changelog` 的 F3 判据要求「CHANGELOG 顶部版本 == `package.json` == 最新 git tag」，本仓库还没有 `v1.10.0` tag，在 tag 打上之前这条会红。
+
+---
+
 ## [1.9.0] - 2026-12-11
 
 这一版原本的题目是「子 Agent 协作质量」：派发失败率、`wait_agent` 空转率，做一个能回答「协作好不好」的分。**但在写任何代码之前，先用本机真实会话做了普查，四个候选全部不达标。**
