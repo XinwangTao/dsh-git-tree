@@ -212,7 +212,7 @@
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
 | `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&q=<substring>`（全省略 = `burn` / `desc` / 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, sessions[] }` |
-| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm, effectiveness }` |
+| `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm, effectiveness, dispatch }` |
 | `/git-tree/history` | exact | GET | `?sessionId=<id>&before=<seq>&limit=<n>`（`before` 省略 = 最新一页；`limit` 默认 500、最大 2000） | 200 `{ ok, sessionId, nodes[], nextBefore, hasMore, totalRecords, truncated }` |
 
 字段细节：
@@ -222,7 +222,7 @@
 - `/git-tree/health` 的 `version` 读自 `package.json`，读不到时为 `null`；`count` 是本次快照的条目数。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
 - `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。
-- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。
+- `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
 - `/git-tree/launch` 成功时 `launched` 形状：`{ app, path }` 或 `{ app, project, path }`（带项目时）。请求里的 `cwd` 必须是绝对且存在的目录，否则被忽略（不报错）。
@@ -293,6 +293,41 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 - `failing` 与 `churning` 的处置不同：前者是压缩开始了却没产出摘要，要看**压缩本身为什么失败**；后者是压缩都成功了、但每次切得越来越少，要看**上下文增长是不是快过了压缩能力**。
 - `comparable: false` 时界面**整行不显示**（不显示「未知」占位）—— 与 `rhythm` 的「样本不足就不猜」同一条原则。
 - 实测一例：约 22 MB 的会话 `successRate` 为 `1`、`rhythm.trend` 为 `accelerating`，单看都正常，但 `tokenRatio` 只有 `0.2`，判 `churning`。同一个指标在约 23.4 MB 的会话上给的是 `healthy`（`tokenRatio` `1.3`，压缩变少、每次切得更多），所以它不是「永远报警」。
+
+### `/git-tree/stats` 的 `dispatch`
+
+`rhythm` / `effectiveness` 看的是**上下文压缩**，`dispatch` 看的是**这个会话怎么派活**：派发了几次、落在多少个助手步里、其中多少个批次是一次发多个、最多同时几个，以及 `wait_agent` 被调了几次。会话读不到、解不出记录时整个对象为 `null`（不伪造零值）。
+
+| 键 | 类型 | 含义 |
+| --- | --- | --- |
+| `count` | number | 派发次数 |
+| `batches` | number | 派发落入的批次数（按 `turn:step` 分组，一个助手步算一批） |
+| `parallelBatches` | number | 一次发出 ≥2 个派发的批次数（并行批次） |
+| `parallelism` | number \| null | 并行批次 ÷ 批次数 × 100，0..100 整数；`batches === 0` 时为 `null` |
+| `maxConcurrency` | number \| null | 最大单批派发数；`count === 0` 时为 `null` |
+| `waitCalls` | number | `wait_agent` 调用次数 |
+| `waitPerDispatch` | number \| null | `waitCalls ÷ count`，保留 1 位小数；`count === 0` 时为 `null` |
+| `comparable` | boolean | `count >= 3`；样本不够时不该拿它下结论 |
+
+- **分组键是 `turn:step`**：同一个助手步里发出多个派发就是**并行**，一个步只发一个就是**串行**。这是从记录里数出来的结构事实，不掺模型判断。
+- 一次都没派发的会话：`count` / `batches` / `parallelBatches` / `waitCalls` 为 `0`，`parallelism` / `maxConcurrency` / `waitPerDispatch` 为 `null`（**不是 0**），`comparable` 为 `false`。空目录、解不动时整个 `dispatch` 为 `null`。
+- **不做「好 / 坏」评分**：并行还是串行取决于任务 —— 要共享上下文、要按上一个结果决定下一步的，一个接一个做才对。这个对象只把结构说清楚，不给结论。
+- 实测一例：约 23.9 MB 的会话派发 **89** 次、落在 79 个批次里、只有 8 个并行批次（`parallelism` 10）、`maxConcurrency` 4、`wait_agent` 74 次（`waitPerDispatch` 0.8）；同一批数据里约 29 MB 的会话只派 6 次、3 个批次全是并行（`parallelism` 100）。跨度 0%–100%，说明它不是恒定值。
+
+### 为什么没有失败率 / 空转率
+
+这一版原本的题目是「子 Agent 协作质量」——想做派发失败率、`wait_agent` 空转率这类「好不好」的分数。**动代码之前先用本机真实会话做了普查，四个候选全部不达标**：
+
+| 候选 | 实测 | 否决理由 |
+| --- | --- | --- |
+| 派发失败率 | 0–7%，10 个会话里 7 个是 0% | 区分度太差：做出来永远显示「良好」 |
+| `wait_agent` 空转率 | 74 次调用，**0 条 tool/result** | 它是 harness 侧的阻塞工具，调用本身不产生 tool/result 记录，**根本不可测** |
+| catalog 的 `mode` | 345 条全是 `continuable` | **恒定值**，没有信息 |
+| catalog / 派发比 | 319 : 345（108%） | 两者**不是一一对应**，比值语义不成立 |
+
+这条结论比新增字段更值得记：**一个指标只要永远给出同一个答案，它就不是指标，是装饰。** 普查成本很低（一个脚本扫真实数据），但能避免把一个假的度量做进产品。
+
+所以最后交付的是**结构量**，不是评分：`count` / `batches` / `parallelBatches` / `parallelism` / `maxConcurrency` 五个数都是从记录里数出来的事实，`waitCalls` / `waitPerDispatch` 补上等待这一面。**并行还是串行取决于任务**，所以这里只把结构说清楚，不判好坏。
 
 ### `/git-tree/sessions` 的查询参数与 `burn`
 
