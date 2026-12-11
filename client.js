@@ -176,6 +176,11 @@
       compactRhythmAccelerating: '压缩在加速（间隔 {first} → {second} 条）',
       compactRhythmSteady: '压缩节奏稳定（平均每 {avg} 条）',
       compactRhythmSlowing: '压缩在变慢（间隔 {first} → {second} 条）',
+      // 压缩有效性：节奏只说「多频繁」，成功率 + 收益比才说「有没有用」
+      compactEffectFailing: '压缩有失败（成功率 {rate}%）',
+      compactEffectChurning: '压缩在空转（每次切掉的只剩 {yield}%）',
+      compactEffectHealthy: '压缩有效（收益上升 {ratio} 倍）',
+      compactEffectSteady: '压缩收益持平',
       rowAppTool: '工具',
       rowLaunchFailed: '启动失败',
       rowLaunched: '已启动',
@@ -377,6 +382,11 @@
       compactRhythmAccelerating: 'compaction accelerating ({first} → {second})',
       compactRhythmSteady: 'compaction steady (~{avg} events)',
       compactRhythmSlowing: 'compaction slowing ({first} → {second})',
+      // compaction effectiveness: rhythm says how often, success + yield say whether it works
+      compactEffectFailing: 'compaction failing ({rate}% ok)',
+      compactEffectChurning: 'compaction churning ({yield}% yield)',
+      compactEffectHealthy: 'compaction effective ({ratio}× yield)',
+      compactEffectSteady: 'compaction yield steady',
       rowAppTool: 'tool',
       rowLaunchFailed: 'launch failed',
       rowLaunched: 'launched',
@@ -901,6 +911,94 @@
       /* 稳定档两半均值本就接近，两半中点即总体平均（两半长度最多差 1），不为此多存一个字段。 */
       return t(langKey, 'compactRhythmSteady', { avg: Math.round((first + second) / 2) });
     }
+    return '';
+  }
+
+  /* ===== 压缩有效性：压缩是在真的省，还是在空转 =====
+   * 为什么光有节奏不够：节奏只回答「多频繁」。本机实测有个会话压缩 100% 成功、节奏 accelerating(2.8)，
+   * 看着像「涨得快但压缩跟上了」，可它的 token 收益比只有 0.2 —— 每次切掉的不到早期的一半。
+   * 机器在转，没有产出，这就是 churning。只看成功率或只看节奏都发现不了，必须组合。
+   * 算法冻结（Host 侧 /stats 用同一套口径，两边不许各自发挥）：
+   *   startCount = starts 去重升序后的长度；summaryCount = tokens 长度
+   *   successRate = round(summaryCount / startCount * 100) / 100（没有压缩事件时是 1：「没发生」不是「失败」）
+   *   tokenRatio = 后半均值 / 前半均值（tokens < 6 → null；前半均值为 0 → null），
+   *                方向是「第二次/第一次」—— 与 rhythm.ratio 相反，故意如此（各自越大越好）
+   *   verdict 优先级，命中即止：样本 < 6 → unknown；成功率 < 0.7 → failing；ratio 缺 → unknown；
+   *                              加速 && ratio < 0.7 → churning（空转）；ratio >= 1 → healthy；否则 steady
+   *   comparable = 样本 >= 6 且 ratio 可算 —— 只有这时才允许上屏（样本不足不占位） */
+  function compactionEffectiveness(starts, tokens, rhythm) {
+    const seqs = [];
+    if (Array.isArray(starts)) {
+      for (let i = 0; i < starts.length; i += 1) {
+        const s = starts[i];
+        if (typeof s === 'number' && isFinite(s)) seqs.push(s);
+      }
+    }
+    /* 乱序 / 重复都可能传进来（磁盘历史与实时节点合并后尤其）：先排序去重，
+     * 否则「第一次压缩」会被同一条记录数两次，成功率就成了假数。 */
+    seqs.sort(function (a, b) { return a - b; });
+    let startCount = 0;
+    for (let i = 0; i < seqs.length; i += 1) {
+      if (i === 0 || seqs[i] !== seqs[i - 1]) startCount += 1;
+    }
+    /* 老 Host 的 compaction 节点不带 tokens：那是「这一次没数据」，不是「切掉 0 个」。
+     * 成功率分子仍按「留下了几条摘要」算；收益比会因前半均值为 0 变 null → 不上屏，不崩。 */
+    const tokenList = [];
+    if (Array.isArray(tokens)) {
+      for (let i = 0; i < tokens.length; i += 1) {
+        const v = num(tokens[i], 0);
+        tokenList.push(v > 0 ? v : 0);
+      }
+    }
+    const successRate = startCount > 0
+      ? Math.round((tokenList.length / startCount) * 100) / 100
+      : 1;
+    let firstTokens = null;
+    let secondTokens = null;
+    let tokenRatio = null;
+    if (tokenList.length >= 6) {
+      /* len >= 6 → half >= 3，两半都非空，不必再判空 */
+      const half = Math.floor(tokenList.length / 2);
+      const mean = function (arr) {
+        let sum = 0;
+        for (let i = 0; i < arr.length; i += 1) sum += arr[i];
+        return sum / arr.length;
+      };
+      firstTokens = Math.round(mean(tokenList.slice(0, half)));
+      secondTokens = Math.round(mean(tokenList.slice(half)));
+      tokenRatio = firstTokens > 0 ? Math.round((secondTokens / firstTokens) * 10) / 10 : null;
+    }
+    let verdict = 'unknown';
+    if (startCount < 6) verdict = 'unknown';
+    else if (successRate < 0.7) verdict = 'failing';
+    else if (tokenRatio === null) verdict = 'unknown';
+    else if (rhythm && rhythm.trend === 'accelerating' && tokenRatio < 0.7) verdict = 'churning';
+    else if (tokenRatio >= 1) verdict = 'healthy';
+    else verdict = 'steady';
+    return {
+      successRate: successRate,
+      tokenRatio: tokenRatio,
+      firstTokens: firstTokens,
+      secondTokens: secondTokens,
+      verdict: verdict,
+      comparable: startCount >= 6 && tokenRatio !== null,
+    };
+  }
+
+  /** 压缩有效性的一句话文案；样本不足 / 不可比时返回空串（调用方据此整条不渲染，不显示占位）。 */
+  function compactionEffectText(effect, lang) {
+    if (!effect || effect.comparable !== true) return '';
+    const langKey = lang === 'en' ? 'en' : 'zh';
+    if (effect.verdict === 'failing') {
+      return t(langKey, 'compactEffectFailing', { rate: Math.round(num(effect.successRate, 0) * 100) });
+    }
+    if (effect.verdict === 'churning') {
+      return t(langKey, 'compactEffectChurning', { yield: Math.round(num(effect.tokenRatio, 0) * 100) });
+    }
+    if (effect.verdict === 'healthy') {
+      return t(langKey, 'compactEffectHealthy', { ratio: num(effect.tokenRatio, 0) });
+    }
+    if (effect.verdict === 'steady') return t(langKey, 'compactEffectSteady');
     return '';
   }
 
@@ -2875,6 +2973,9 @@
     '.gt-spark { flex:0 0 auto; width:120px; height:16px; vertical-align:middle; }',
     '.gt-spark rect { fill: var(--dsw-alias-label-tertiary,#8b919c); opacity:.5; }',
     '.gt-spark[data-trend="accelerating"] rect { fill: var(--dsw-alias-state-warn-label,#f59e0b); opacity:.9; }',
+    /* 压缩有效性（底部一行）：空转 / 有失败是真正的坏消息，用警示色；有效 / 持平保持次要文字色 */
+    '.gt-effect { color: var(--dsw-alias-label-tertiary,#8b919c); opacity:.85; }',
+    '.gt-effect[data-verdict="churning"], .gt-effect[data-verdict="failing"] { color: var(--dsw-alias-state-warn-label,#f59e0b); opacity:1; }',
     /* 错误导航条：紧贴图例上方一条独立行（顶栏已经排了 8 个按钮 + 搜索框，再挤会压扁搜索框） */
     '.gt-nav { flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:3px 10px; font-size:10.5px; border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-nav-count { font-variant-numeric: tabular-nums; }',
@@ -3650,6 +3751,19 @@
           const showRhythm = rhythmText !== '';
           // 火花线数据：没有 tokens 的老 Host 也画（等高细线），所以这里不做 tokens 判空
           const rhythmMarks = tree.compactionMarks || EMPTY;
+          /* 压缩有效性：节奏只回答「多频繁」，成功率 + 收益比才回答「有没有用」。
+           * tokens 按 seq 升序从上一步的 compactionMarks 里取（不新增 buildRelayTree 的返回键）。 */
+          /* marks 里每一条压缩都有一项（没切出 tokens 的补 0，火花线要用它画等高低线）。
+           * 如果直接拿它当 tokens 传进去，tokens.length === starts.length 会让 successRate **恒为 1** ——
+           * 那就永远判不出 failing，等于把「压缩根本没产出」这件事静默吞掉。
+           * 所以只取真的切出来东西的那些：没有 tokens 的那次压缩就是没产出的那次。 */
+          const effectTokens = [];
+          for (const m of rhythmMarks) {
+            if (m && typeof m.tokens === 'number' && m.tokens > 0) effectTokens.push(m.tokens);
+          }
+          const effect = compactionEffectiveness(tree.compactionSeqs, effectTokens, rhythm);
+          const effectText = compactionEffectText(effect, lang);
+          const showEffect = effectText !== '';
           const history = tree.history || null;
           /* 压缩 / 降档说明条：和「已折叠更早的 N 个事件」「加载更早的子代理」分工见 historyHint 注释 */
           const hint = historyHint({
@@ -3707,10 +3821,13 @@
                 /* 压缩节奏的趋势：真实环境里「底部那行为什么没出现」只能靠它确认
                  * （count < 6 时是 unknown，与「没数据」同义）。 */
                 compactTrend: rhythm.trend,
+                /* 压缩有效性：真实环境里「底部那行为什么这么写」只能靠它确认
+                 * （样本不足 / 老 Host 不带 tokens 时是 unknown，与「没数据」同义）。 */
+                compactVerdict: effect.verdict,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
-          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend]);
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -5464,6 +5581,15 @@
                   'data-trend': rhythm.trend,
                 }, rhythmText)
                 : null,
+              /* 压缩有效性：紧挨着节奏 —— 前者说「多频繁」，这一条才说「有没有用」。
+               * 样本不足 / 老 Host 不带 tokens 时整条不出现（comparable=false），绝不显示占位。 */
+              showEffect
+                ? h('span', {
+                  className: 'gt-legend-hint gt-effect',
+                  'data-gt': 'compact-effect',
+                  'data-verdict': effect.verdict,
+                }, effectText)
+                : null,
               // 长会话只加载了尾部一页时，早先的子代理不在窗口里：给一个明确的「往前翻」入口
               lanes.length <= 1 && catalogList.length > 0
                 ? h('button', {
@@ -5804,6 +5930,8 @@
       compactionRhythm: compactionRhythm,
       compactionRhythmText: compactionRhythmText,
       rhythmBars: rhythmBars,
+      compactionEffectiveness: compactionEffectiveness,
+      compactionEffectText: compactionEffectText,
       buildMarkdownExport: buildMarkdownExport,
       buildSvgExport: buildSvgExport,
       buildJsonExport: buildJsonExport,

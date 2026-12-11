@@ -518,6 +518,66 @@ function compactionRhythm(seqList) {
   return { count, trend, ratio, firstAvg, secondAvg }
 }
 
+/**
+ * 压缩有效性：回答「压缩到底有没有用」，而不只是「压缩得多频繁」。
+ *
+ * 光看成功率会漏掉一个重要反例 —— 某会话压缩 100% 成功、节奏还在加速，看着「跟得上」，
+ * 但每次切掉的 token 只有早期的一半不到（ratio 0.2）：机器在转，没有产出。
+ * 这种「空转」（churning）只有把**成功率 + 节奏 + token 收益**三者合起来才判得出。
+ *
+ * 两个比值方向**相反，故意如此**，别顺手改：
+ *   · tokenRatio = 第二次 / 第一次（本函数）→ 越大越健康（后切的比早切的多 = 收益在涨）
+ *   · rhythm.ratio = 第一次 / 第二次（compactionRhythm）→ 越大越频繁（后半程间隔更短）
+ * 两个数各自读起来都是「越大越好」，但注意它们不是同一个方向。
+ *
+ * 阈值与客户端那一份冻结一致（改阈值等于两边打架）：
+ *   startCount < 6 → unknown；successRate < 0.7 → failing；tokenRatio === null → unknown；
+ *   节奏 accelerating 且 tokenRatio < 0.7 → churning；tokenRatio >= 1.0 → healthy；否则 steady。
+ * 优先级命中即止：成功率不达标（failing）不能被后面更细的判据抢走。
+ */
+function compactionEffectiveness(startList, tokenList, rhythm) {
+  const starts = Array.isArray(startList)
+    ? Array.from(new Set(startList.filter(n => typeof n === 'number' && Number.isFinite(n)))).sort((a, b) => a - b)
+    : []
+  const startCount = starts.length
+  const tokens = Array.isArray(tokenList)
+    ? tokenList.filter(n => typeof n === 'number' && Number.isFinite(n))
+    : []
+  const summaryCount = tokens.length
+  // 「没发生」不是「失败」：一次压缩都没开始时成功率按 1 算，判据由 startCount < 6 去挡成 unknown
+  const successRate = startCount > 0 ? Math.round(summaryCount / startCount * 100) / 100 : 1
+
+  let firstTokens = null
+  let secondTokens = null
+  let tokenRatio = null
+  // 少于 6 次就没有前后两半可比：null 是「样本不足」，不是「收益为 0」
+  if (tokens.length >= 6) {
+    const half = Math.floor(tokens.length / 2)
+    const mean = (arr) => arr.reduce((sum, value) => sum + value, 0) / arr.length
+    firstTokens = Math.round(mean(tokens.slice(0, half)))
+    secondTokens = Math.round(mean(tokens.slice(half)))
+    // 1 位小数：与 rhythm.ratio 一样，两位不同长度的会话直接比也好读
+    tokenRatio = firstTokens > 0 ? Math.round(secondTokens / firstTokens * 10) / 10 : null
+  }
+
+  let verdict
+  if (startCount < 6) verdict = 'unknown'
+  else if (successRate < 0.7) verdict = 'failing'
+  else if (tokenRatio === null) verdict = 'unknown'
+  else if (rhythm && rhythm.trend === 'accelerating' && tokenRatio < 0.7) verdict = 'churning'
+  else if (tokenRatio >= 1.0) verdict = 'healthy'
+  else verdict = 'steady'
+
+  return {
+    successRate,
+    tokenRatio,
+    firstTokens,
+    secondTokens,
+    verdict,
+    comparable: startCount >= 6 && tokenRatio !== null,
+  }
+}
+
 /** 逐行数记录：条数、tool/call、compaction/start，并抓第一条 user/message 当标题。 */
 function makeCounter() {
   const acc = {
@@ -528,6 +588,9 @@ function makeCounter() {
     // 压缩节奏的原料：只收 compaction/start 的 seq（到 measureSession 末尾才折算成 rhythm，
     // 不塞回返回值 —— 200 个会话 × 700 个数字太大）
     compactionSeqs: [],
+    // 压缩有效性的原料：每次压缩真正切掉的 tokens（compaction/summary 的 shadowedTokenCount）。
+    // 连 seq 一起收：多文件拼接/乱序时行顺序不保证等于 seq 顺序，到 measureSession 末尾再排序。
+    compactTokens: [],
     carry: '',
     line(line) {
       const trimmed = line.trim()
@@ -539,12 +602,22 @@ function makeCounter() {
           if (JSON.parse(trimmed).type === 'tool/call') acc.toolCalls += 1
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
-      if (trimmed.includes('compaction/start')) {
+      // 一次子串判断同时覆盖 start 与 summary（都是 compaction/ 前缀），命中才解析
+      if (trimmed.includes('compaction/')) {
         try {
           const record = JSON.parse(trimmed)
           if (record.type === 'compaction/start') {
             acc.compactions += 1
             if (typeof record.seq === 'number') acc.compactionSeqs.push(record.seq)
+          } else if (record.type === 'compaction/summary') {
+            // 只收真数字：缺 shadowedTokenCount 的 summary 跳过，不当 0 记账
+            const data = record && record.data
+            if (data && typeof data.shadowedTokenCount === 'number' && Number.isFinite(data.shadowedTokenCount)) {
+              acc.compactTokens.push({
+                seq: typeof record.seq === 'number' ? record.seq : null,
+                tokens: data.shadowedTokenCount,
+              })
+            }
           }
         } catch { /* 同上 */ }
       }
@@ -992,8 +1065,11 @@ async function readSessionLines(files, deadline) {
   return { lines, timedOut: false }
 }
 
-/* rhythm 也必须是 null：空目录 / 本机解不动 zstd 时「不知道」，不是「steady」。 */
-const NO_STATS = { title: null, records: null, compactions: null, toolCalls: null, rhythm: null }
+/* rhythm 也必须是 null：空目录 / 本机解不动 zstd 时「不知道」，不是「steady」。
+ * effectiveness 同理 —— 没读到记录就不猜成功率与收益。 */
+const NO_STATS = {
+  title: null, records: null, compactions: null, toolCalls: null, rhythm: null, effectiveness: null,
+}
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
 async function measureSession(session, deadline) {
@@ -1022,13 +1098,25 @@ async function measureSession(session, deadline) {
     }
   }
   if (counter.carry.trim()) counter.line(counter.carry)
-  /* 节奏只带结论对象，不带 seq 数组：调用方（/sessions 的 200 条清单）不需要原始序列。 */
+  const rhythm = compactionRhythm(counter.compactionSeqs)
+  /* tokens 必须按 seq 升序 —— 多文件拼接时行顺序不保证等于 seq 顺序。
+   * seq 缺失的排最后（保持到达顺序），不让它插到中间把前后两半算歪。 */
+  const compactTokens = counter.compactTokens
+    .map((entry, index) => ({ entry, index }))
+    .sort((a, b) => {
+      const left = typeof a.entry.seq === 'number' ? a.entry.seq : Number.POSITIVE_INFINITY
+      const right = typeof b.entry.seq === 'number' ? b.entry.seq : Number.POSITIVE_INFINITY
+      return (left - right) || (a.index - b.index)
+    })
+    .map(({ entry }) => entry.tokens)
+  /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
     records: counter.records,
     compactions: counter.compactions,
     toolCalls: counter.toolCalls,
-    rhythm: compactionRhythm(counter.compactionSeqs),
+    rhythm,
+    effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
   }
 }
 
@@ -1355,8 +1443,13 @@ export function apply(ctx) {
        * 所以这里看到的是全会话上百次压缩，而不是面板窗口里的那几次。（实测最大会话 134 次）
        * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null —— 不伪造成 steady 或 0。 */
       const rhythm = found.rhythm === undefined ? null : found.rhythm
+      /* 压缩有效性：与 rhythm 同一条 measureSession 算出来（同一份磁盘历史）。
+       * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null，不伪造成 unknown。 */
+      const effectiveness = found.effectiveness === undefined ? null : found.effectiveness
       // burn 与清单同一份分母（都按 value.all 算），点开单会话看到的分不会和列表里不一样
-      sendJson(res, 200, { ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm })
+      sendJson(res, 200, {
+        ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm, effectiveness,
+      })
     },
   }), 'git-tree: GET /git-tree/stats')
 

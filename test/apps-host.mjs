@@ -1186,6 +1186,163 @@ ok('0 次压缩的会话 rhythm.count=0 / trend=unknown（与「没统计到」�
   && plainRhythm.ratio === null,
   JSON.stringify(plainRhythm))
 
+/* ===== /git-tree/stats 的压缩有效性：成功率 × 节奏 × token 收益 三者合起来判 =====
+ * 单看成功率看不出问题（100% 成功也可能是空转），单看节奏也看不出问题（加速 + 收益为 0）。
+ * 六个 fixture 的数字都是手算好的冻结值：
+ *   eff-steady   6 start + 6 summary，后半是前半 0.9 倍            → steady   (0.9)
+ *   eff-equal    6 start + 6 summary，前后 tokens 相等            → healthy  (1.0，阈值闭区间)
+ *   eff-healthy  6 start + 6 summary，后半是前半 1.5 倍            → healthy  (1.5)
+ *   eff-partial  6 start + 4 summary（0.67）                      → failing（2 位小数）
+ *   eff-churn    7 start + 7 summary，间隔递减(加速) + 后半 0.2 倍 → churning (0.2)
+ *   eff-failing  10 start + 5 summary（0.5）且加速 + 收益 0.2     → failing（成功率先触发，不能被 churning 抢）
+ *   eff-zero     1 start + 1 summary                              → unknown（样本不足）
+ *   eff-nosum    4 start + 0 summary                              → unknown，successRate=0（样本不足先挡）
+ * sess-plain 没有压缩事件 → successRate=1（「没发生」不是「失败」）、unknown。
+ * sess-empty 空目录 → null（不知道，不是 unknown）。 */
+const START = (seq) => ({ type: 'compaction/start', seq, data: {} })
+const SUMMARY = (seq, tokens) => ({
+  type: 'compaction/summary', seq, data: { shadowedRange: { start: seq, end: seq + 1 }, shadowedTokenCount: tokens },
+})
+/** tokens[i] 落在 seq = 2i+1（夹在 start 之间），保证「按 seq 升序」与数组顺序一致。 */
+const effRecords = (starts, tokens) => {
+  const rows = [{ type: 'session', version: 1 }]
+  for (let i = 0; i < Math.max(starts.length, tokens.length); i += 1) {
+    if (i < starts.length) rows.push(START(starts[i]))
+    if (i < tokens.length) rows.push(SUMMARY(2 * i + 1, tokens[i]))
+  }
+  return rows
+}
+const EFF_AT = new Date(NOW + 4000)
+const effDir = (id) => join(SESS_PROJECT, id)
+const EFF_FIXTURES = [
+  // 节奏 steady + 收益微降（0.9，落在 [0.7, 1.0) 区间）→ steady
+  ['sess-eff-steady', [0, 100, 200, 300, 400, 500], [1000, 1000, 1000, 900, 900, 900]],
+  // 前后完全相等 = tokenRatio 1.0：契约写的是 >= 1.0 → healthy（闭区间，别在这里指望 steady）
+  ['sess-eff-equal', [0, 100, 200, 300, 400, 500], [1000, 1000, 1000, 1000, 1000, 1000]],
+  // 成功率 4/6 = 0.67 → failing，顺带验 2 位小数
+  ['sess-eff-partial', [0, 100, 200, 300, 400, 500], [1000, 1000, 1000, 1000]],
+  // 后半是前半 1.5 倍 = 收益在涨
+  ['sess-eff-healthy', [0, 100, 200, 300, 400, 500], [1000, 1000, 1000, 1500, 1500, 1500]],
+  // 核心反例：7 次压缩间隔递减（accelerating）+ 后半只有前半 0.2
+  ['sess-eff-churn', [0, 100, 200, 300, 330, 360, 390], [10000, 10000, 10000, 2000, 2000, 2000, 2000]],
+  // 成功率先触发：10 次 start 只有 5 次 summary（0.5），节奏也加速、收益也只有 0.2
+  ['sess-eff-failing', [0, 100, 200, 300, 330, 360, 390, 420, 450, 480], [10000, 10000, 2000, 2000, 2000]],
+  ['sess-eff-zero', [0], [1000]],
+  ['sess-eff-nosum', [0, 100, 200, 300], []],
+]
+for (const [id, starts, tokens] of EFF_FIXTURES) {
+  writePlainSession(effDir(id), effRecords(starts, tokens), EFF_AT)
+}
+mod.resetSessionsCache()
+
+const effectOf = async (id) => {
+  const r = await call('/git-tree/stats?sessionId=' + id)
+  const body = r.body || {}
+  return { status: r.status, effectiveness: body.effectiveness, rhythm: body.rhythm, body }
+}
+
+// E1) /stats 必须带 effectiveness 键（追加键，不改 rhythm 与 session 原有字段）
+const effSteady = await effectOf('sess-eff-steady')
+ok('stats 响应含 effectiveness 键且是对象',
+  effSteady.status === 200 && effSteady.body.ok === true
+  && Object.prototype.hasOwnProperty.call(effSteady.body, 'effectiveness')
+  && effSteady.effectiveness !== null && typeof effSteady.effectiveness === 'object',
+  JSON.stringify({ status: effSteady.status, effectiveness: effSteady.effectiveness }))
+
+// E2) 收益微降但仍 > 0.7 → steady
+ok('压缩有效性：6 次、后半是前半 0.9 倍 → steady / tokenRatio=0.9 / successRate=1',
+  effSteady.effectiveness && effSteady.effectiveness.verdict === 'steady'
+  && effSteady.effectiveness.tokenRatio === 0.9 && effSteady.effectiveness.successRate === 1
+  && effSteady.effectiveness.firstTokens === 1000 && effSteady.effectiveness.secondTokens === 900
+  && effSteady.effectiveness.comparable === true,
+  JSON.stringify(effSteady.effectiveness))
+
+// E2b) 前后完全相等 = 1.0：契约是 >= 1.0 → healthy（闭区间；客户端同一份）
+const effEqual = await effectOf('sess-eff-equal')
+ok('压缩有效性：前后 tokens 相等（tokenRatio=1.0）→ healthy（阈值 >= 1.0 含等号）',
+  effEqual.effectiveness && effEqual.effectiveness.verdict === 'healthy'
+  && effEqual.effectiveness.tokenRatio === 1,
+  JSON.stringify(effEqual.effectiveness))
+
+// E2c) successRate 4/6 → 0.67（2 位小数）且 < 0.7 → failing
+const effPartial = await effectOf('sess-eff-partial')
+ok('压缩有效性：6 次 start 只有 4 次 summary → successRate=0.67 且 failing',
+  effPartial.effectiveness && effPartial.effectiveness.verdict === 'failing'
+  && effPartial.effectiveness.successRate === 0.67,
+  JSON.stringify(effPartial.effectiveness))
+
+// E3) 收益上涨 → healthy
+const effHealthy = await effectOf('sess-eff-healthy')
+ok('压缩有效性：后半是前半 1.5 倍 → healthy / tokenRatio=1.5',
+  effHealthy.effectiveness && effHealthy.effectiveness.verdict === 'healthy'
+  && effHealthy.effectiveness.tokenRatio === 1.5
+  && effHealthy.effectiveness.firstTokens === 1000 && effHealthy.effectiveness.secondTokens === 1500,
+  JSON.stringify(effHealthy.effectiveness))
+
+// E4) 核心用例：加速 + 收益掉到 0.2 → churning（成功率高、节奏也在动，但机器空转）
+const effChurn = await effectOf('sess-eff-churn')
+ok('压缩有效性：加速 + 收益只剩 0.2 → churning（成功率 100% 也照样判空转）',
+  effChurn.effectiveness && effChurn.effectiveness.verdict === 'churning'
+  && effChurn.effectiveness.successRate === 1 && effChurn.effectiveness.tokenRatio === 0.2
+  && effChurn.rhythm && effChurn.rhythm.trend === 'accelerating',
+  JSON.stringify({ eff: effChurn.effectiveness, trend: effChurn.rhythm && effChurn.rhythm.trend }))
+
+// E5) 成功率不达标时先触发 failing：不能被后面更细的 churning 判据抢走
+const effFailing = await effectOf('sess-eff-failing')
+ok('压缩有效性：10 次 start 只有 5 次 summary → failing（成功率先触发，不是 churning）',
+  effFailing.effectiveness && effFailing.effectiveness.verdict === 'failing'
+  && effFailing.effectiveness.successRate === 0.5
+  && effFailing.rhythm && effFailing.rhythm.trend === 'accelerating',
+  JSON.stringify({ eff: effFailing.effectiveness, trend: effFailing.rhythm && effFailing.rhythm.trend }))
+
+// E6) 样本不足不硬判
+const effZero = await effectOf('sess-eff-zero')
+ok('压缩有效性：只有 1 次 → verdict=unknown / comparable=false / tokenRatio=null（样本不足）',
+  effZero.effectiveness && effZero.effectiveness.verdict === 'unknown'
+  && effZero.effectiveness.comparable === false && effZero.effectiveness.tokenRatio === null
+  && effZero.effectiveness.firstTokens === null && effZero.effectiveness.secondTokens === null,
+  JSON.stringify(effZero.effectiveness))
+
+// E7) 一次 summary 都没有：样本不足先挡成 unknown，successRate 如实为 0（不是 1）
+const effNoSum = await effectOf('sess-eff-nosum')
+ok('压缩有效性：有 start 无 summary → verdict=unknown 且 successRate=0（如实，不凑成 1）',
+  effNoSum.effectiveness && effNoSum.effectiveness.verdict === 'unknown'
+  && effNoSum.effectiveness.successRate === 0 && effNoSum.effectiveness.comparable === false,
+  JSON.stringify(effNoSum.effectiveness))
+
+// E8) 精度：successRate 2 位小数、tokenRatio 1 位小数（不留长浮点尾巴）
+ok('effectiveness.successRate 是 2 位小数（0.67）、tokenRatio 是 1 位小数（0.2）',
+  effPartial.effectiveness && effChurn.effectiveness
+  && Math.round(effPartial.effectiveness.successRate * 100) / 100 === effPartial.effectiveness.successRate
+  && Math.round(effChurn.effectiveness.tokenRatio * 10) / 10 === effChurn.effectiveness.tokenRatio
+  && String(effChurn.effectiveness.tokenRatio).length <= 3,
+  JSON.stringify({ successRate: effPartial.effectiveness.successRate,
+    tokenRatio: effChurn.effectiveness.tokenRatio }))
+
+// E9) 只带 6 个约定键，不回传原始 tokens/seq 数组
+const effKeys = Object.keys(effSteady.effectiveness || {}).sort().join(',')
+ok('effectiveness 只带 6 个约定键，不回传原始 tokens/seq 数组',
+  effKeys === 'comparable,firstTokens,secondTokens,successRate,tokenRatio,verdict', effKeys)
+
+// E10) 空目录 → null（不知道，不是 unknown；不伪造成功率）
+const effEmpty = await effectOf('sess-empty')
+ok('空目录会话 effectiveness=null（不伪造）',
+  effEmpty.status === 200 && effEmpty.effectiveness === null,
+  JSON.stringify({ status: effEmpty.status, effectiveness: effEmpty.effectiveness }))
+
+// E11) 没有压缩事件的会话：successRate=1（「没发生」不是「失败」）、verdict=unknown
+const effPlain = await effectOf('sess-plain')
+ok('0 次压缩的会话 successRate=1 / verdict=unknown（「没发生」不是「失败」）',
+  effPlain.effectiveness && effPlain.effectiveness.successRate === 1
+  && effPlain.effectiveness.verdict === 'unknown' && effPlain.effectiveness.comparable === false
+  && effPlain.effectiveness.tokenRatio === null,
+  JSON.stringify(effPlain.effectiveness))
+
+// E12) 不倒退：effectiveness 不影响 rhythm 的既有取值
+ok('effectiveness 不影响 rhythm（同一响应里 rhythm 仍是冻结值）',
+  effSteady.rhythm && effSteady.rhythm.count === 6 && effSteady.rhythm.trend === 'steady',
+  JSON.stringify(effSteady.rhythm))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()

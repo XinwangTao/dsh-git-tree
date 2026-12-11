@@ -640,6 +640,69 @@ function fakeRuntimeSmoke() {
   }));
   const rhythmFewCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (p) 压缩有效性（够样本 + 收益上升）：10 次压缩、后 5 次切掉的是前 5 次的 1.5 倍
+   *     → 底部必须出现 data-gt="compact-effect" 且文案含「有效」。 */
+  const effectGoodNodes = [{ kind: 'user', seq: 1, time: 1000, content: 'hi' }];
+  for (let i = 0; i < 10; i += 1) {
+    effectGoodNodes.push({
+      kind: 'compaction', seq: 11 + i * 10, time: 2000 + i * 100,
+      tokens: i < 5 ? 1000 : 1500, reason: '压缩',
+    });
+  }
+  effects.length = 0;
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-effect-good',
+    useChat: (selector) => selector({ legacy: { nodes: effectGoodNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const effectGoodCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const effectGoodDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  /* (q0) 半数的压缩没切出 tokens（= 压缩没产出）→ successRate 必须 < 1，判 failing。
+   *     这条是端到端看门狗：早期实现把 compactionMarks 里「没切出 tokens 的补 0」原样传给
+   *     compactionEffectiveness，导致 tokens.length === starts.length、successRate 恒为 1，
+   *     failing 永远触发不了 —— 面板会静默显示「压缩没失败」。 */
+  const effectHalfFailNodes = [{ kind: 'user', seq: 1, time: 1000, content: 'hi' }];
+  for (let i = 0; i < 10; i += 1) {
+    effectHalfFailNodes.push({
+      kind: 'compaction', seq: 11 + i * 10, time: 2000 + i * 100,
+      // 前 6 次真的切出 tokens，后 4 次没有（老 Host 或压缩失败）：successRate = 0.6
+      tokens: i < 6 ? 1000 : undefined, reason: '压缩',
+    });
+  }
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-effect-half-fail',
+    useChat: (selector) => selector({ legacy: { nodes: effectHalfFailNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const effectHalfFailCapture = { nodes: captured.nodes, text: captured.text };
+  flushEffects();
+  const effectHalfFailDiag = win2.__DSH_GITTREE_DEBUG__ ? win2.__DSH_GITTREE_DEBUG__.lastDiag || null : null;
+
+  /* (q) 有效性的样本不足：只有 3 次压缩 → 底部不许出现 compact-effect（与节奏一致）。 */
+  const effectFewNodes = [{ kind: 'user', seq: 1, time: 1000, content: 'hi' }];
+  for (let i = 0; i < 3; i += 1) {
+    effectFewNodes.push({
+      kind: 'compaction', seq: 11 + i * 10, time: 2000 + i * 100, tokens: 3000, reason: '压缩',
+    });
+  }
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-effect-few',
+    useChat: (selector) => selector({ legacy: { nodes: effectFewNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const effectFewCapture = { nodes: captured.nodes, text: captured.text };
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -652,6 +715,9 @@ function fakeRuntimeSmoke() {
     compactCostCapture: compactCostCapture, compactCostDiag: compactCostDiag,
     compactCostRowsWithoutTurnEnd: compactCostRowsWithoutTurnEnd,
     rhythmCapture: rhythmCapture, rhythmDiag: rhythmDiag, rhythmFewCapture: rhythmFewCapture,
+    effectGoodCapture: effectGoodCapture, effectGoodDiag: effectGoodDiag,
+    effectFewCapture: effectFewCapture,
+    effectHalfFailCapture: effectHalfFailCapture, effectHalfFailDiag: effectHalfFailDiag,
   };
 }
 
@@ -734,7 +800,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 135;
+const EXTRA_TOTAL = 148;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -2450,6 +2516,190 @@ testExtra('渲染 smoke 样本不足不显示节奏', () => {
   const spark = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'compact-spark').length;
   assert.equal(spark, 0, '样本不足时火花线也不许出现，实际 ' + spark);
   assert.equal(cap.text.join(' ').indexOf('未知'), -1, '不许显示「未知」占位');
+});
+
+
+/* ================= 136–147：压缩有效性（failing / churning / healthy / steady） ================= */
+
+/* 136. 空输入：不下判断、不可比 */
+testExtra('compactionEffectiveness 空输入', () => {
+  const e = X.compactionEffectiveness([], [], X.compactionRhythm([]));
+  assert.equal(e.verdict, 'unknown');
+  assert.equal(e.comparable, false);
+  assert.equal(e.tokenRatio, null);
+  assert.equal(e.firstTokens, null);
+  assert.equal(e.secondTokens, null);
+  assert.equal(X.compactionEffectText(e, 'zh'), '', '不可比时文案必须是空串');
+});
+
+/* 137. 5 次 start：样本不足 → unknown（不显示占位） */
+testExtra('compactionEffectiveness 5 次样本不足', () => {
+  const starts = [10, 20, 30, 40, 50];
+  const e = X.compactionEffectiveness(starts, [1000, 1000, 1000, 1000, 1000], X.compactionRhythm(starts));
+  assert.equal(e.verdict, 'unknown');
+  assert.equal(e.comparable, false);
+  assert.equal(e.successRate, 1);
+});
+
+/* 138. 6 次 start + 后半略降（0.9）：steady。
+ * 注：brief 里写「6 个相同 tokens → steady」，但合同第 4 条是 tokenRatio >= 1.0 → healthy，
+ * 两半完全相等时 ratio 恰好 1 → 按冻结算法属于 healthy；这里改用真正持平的样本，阈值一个字没改。 */
+testExtra('compactionEffectiveness 收益持平判稳定', () => {
+  const starts = [10, 20, 30, 40, 50, 60];
+  const e = X.compactionEffectiveness(starts, [2000, 2000, 1900, 1800, 1700, 1600], X.compactionRhythm(starts));
+  assert.equal(e.tokenRatio, 0.9, '实际 ratio=' + e.tokenRatio);
+  assert.equal(e.verdict, 'steady', '实际 verdict=' + e.verdict);
+  assert.equal(e.comparable, true);
+  assert.equal(X.compactionEffectText(e, 'zh'), '压缩收益持平');
+  assert.equal(X.compactionEffectText(e, 'en'), 'compaction yield steady');
+  // 合同原文：两半相等（ratio 恰好 1.0）算 healthy，不是 steady
+  const even = X.compactionEffectiveness(starts, [1000, 1000, 1000, 1000, 1000, 1000], X.compactionRhythm(starts));
+  assert.equal(even.tokenRatio, 1);
+  assert.equal(even.verdict, 'healthy');
+});
+
+/* 139. 后半 = 前半 1.5 倍 → healthy，文案带倍数 */
+testExtra('compactionEffectiveness 收益上升判有效', () => {
+  const starts = [10, 20, 30, 40, 50, 60];
+  const tokens = [1000, 1000, 1000, 1500, 1500, 1500];
+  const e = X.compactionEffectiveness(starts, tokens, X.compactionRhythm(starts));
+  assert.equal(e.firstTokens, 1000);
+  assert.equal(e.secondTokens, 1500);
+  assert.equal(e.tokenRatio, 1.5);
+  assert.equal(e.verdict, 'healthy');
+  assert.equal(X.compactionEffectText(e, 'zh'), '压缩有效（收益上升 1.5 倍）');
+  assert.equal(X.compactionEffectText(e, 'en'), 'compaction effective (1.5× yield)');
+});
+
+/* 140. 核心用例：压缩在加速、但每次切掉的只剩 0.2 → churning（空转） */
+testExtra('compactionEffectiveness 加速但收益塌陷判空转', () => {
+  const starts = [10, 30, 50, 70, 90, 100, 110, 120];
+  const rhythm = X.compactionRhythm(starts);
+  assert.equal(rhythm.trend, 'accelerating', '样本必须真的在加速，实际 ' + rhythm.trend + ' ratio=' + rhythm.ratio);
+  const e = X.compactionEffectiveness(starts, [5000, 5000, 5000, 1000, 1000, 1000], rhythm);
+  assert.equal(e.successRate, 0.75, '成功率 6/8，实际 ' + e.successRate);
+  assert.equal(e.tokenRatio, 0.2, '实际 ratio=' + e.tokenRatio);
+  assert.equal(e.verdict, 'churning', '实际 verdict=' + e.verdict);
+  assert.equal(e.comparable, true);
+  assert.equal(X.compactionEffectText(e, 'zh'), '压缩在空转（每次切掉的只剩 20%）');
+  assert.equal(X.compactionEffectText(e, 'en'), 'compaction churning (20% yield)');
+});
+
+/* 141. 成功率 0.6 → failing；节奏再加速、收益比也塌陷，也不许被 churning 抢走（优先级：failing 在前） */
+testExtra('compactionEffectiveness 失败优先于空转', () => {
+  const starts = [10, 30, 50, 70, 90, 100, 110, 120, 130, 140];
+  const rhythm = X.compactionRhythm(starts);
+  assert.equal(rhythm.trend, 'accelerating', '样本必须真的在加速，实际 ' + rhythm.trend);
+  // tokens 6 个：成功率 6/10 = 0.6，且后半远低于前半（收益比也确实塌陷）
+  const tokens = [1000, 1000, 1000, 150, 150, 150];
+  const e = X.compactionEffectiveness(starts, tokens, rhythm);
+  assert.equal(e.successRate, 0.6, '成功率 6/10，实际 ' + e.successRate);
+  assert.equal(e.tokenRatio, 0.2, '实际 ratio=' + e.tokenRatio);
+  assert.equal(e.verdict, 'failing', '实际 verdict=' + e.verdict);
+  assert.ok(e.tokenRatio !== null && e.tokenRatio < 0.7, '这条样本的收益比也确实塌陷，实际 ' + e.tokenRatio);
+  assert.equal(X.compactionEffectText(e, 'zh'), '压缩有失败（成功率 60%）');
+  assert.equal(X.compactionEffectText(e, 'en'), 'compaction failing (60% ok)');
+});
+
+/* 142. successRate 是 2 位小数（0.5 而不是 0.5000001） */
+testExtra('compactionEffectiveness successRate 两位小数', () => {
+  const starts = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  const e = X.compactionEffectiveness(starts, [1, 2, 3, 4, 5], X.compactionRhythm(starts));
+  assert.equal(String(e.successRate), '0.5', '形状不对: ' + String(e.successRate));
+  const one = X.compactionEffectiveness([1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6], X.compactionRhythm([1, 2, 3, 4, 5, 6, 7]));
+  assert.equal(String(one.successRate), '0.86', '6/7 应四舍五入到两位，实际 ' + String(one.successRate));
+  const full = X.compactionEffectiveness([1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6], X.compactionRhythm([1, 2, 3, 4, 5, 6]));
+  assert.equal(String(full.successRate), '1');
+});
+
+/* 143. tokenRatio 是 1 位小数 */
+testExtra('compactionEffectiveness tokenRatio 一位小数', () => {
+  // 前半 3000、后半 2000 → 0.6667 → 0.7
+  const starts = [10, 20, 30, 40, 50, 60];
+  const e = X.compactionEffectiveness(starts, [3000, 3000, 3000, 2000, 2000, 2000], X.compactionRhythm(starts));
+  assert.equal(String(e.tokenRatio), '0.7', '形状不对: ' + String(e.tokenRatio));
+  const up = X.compactionEffectiveness(starts, [2000, 2000, 2000, 2000, 2000, 2000], X.compactionRhythm(starts));
+  assert.equal(String(up.tokenRatio), '1');
+  [e.tokenRatio, up.tokenRatio].forEach((v) => {
+    const s = String(v);
+    const decimals = s.indexOf('.') >= 0 ? s.split('.')[1].length : 0;
+    assert.ok(decimals <= 1, '小数位超过 1: ' + s);
+  });
+});
+
+/* 144. 没有压缩事件（starts 空）→ successRate === 1：「没发生」不是「失败」 */
+testExtra('compactionEffectiveness 没有压缩不是失败', () => {
+  const e = X.compactionEffectiveness([], [], X.compactionRhythm([]));
+  assert.equal(e.successRate, 1);
+  assert.equal(e.verdict, 'unknown');
+  // starts 有、tokens 空：这才真的是一次都没成功
+  const none = X.compactionEffectiveness([1, 2, 3, 4, 5, 6], [], X.compactionRhythm([1, 2, 3, 4, 5, 6]));
+  assert.equal(none.successRate, 0);
+  assert.equal(none.verdict, 'failing');
+});
+
+/* 145. tokens 少于 6 个 → tokenRatio null、comparable false（老 Host 不崩、不上屏） */
+testExtra('compactionEffectiveness tokens 不足', () => {
+  const starts = [10, 20, 30, 40, 50, 60];
+  const e = X.compactionEffectiveness(starts, [1000, 1000, 1000, 1000, 1000], X.compactionRhythm(starts));
+  assert.equal(e.tokenRatio, null);
+  assert.equal(e.firstTokens, null);
+  assert.equal(e.secondTokens, null);
+  assert.equal(e.comparable, false);
+  assert.equal(e.verdict, 'unknown');
+  assert.equal(X.compactionEffectText(e, 'zh'), '');
+  // 老 Host 的 compaction 节点一个 tokens 都不带 → 全是 0，同样不上屏，且不抛
+  const legacy = X.compactionEffectiveness(starts, [0, 0, 0, 0, 0, 0], X.compactionRhythm(starts));
+  assert.equal(legacy.tokenRatio, null, '前半均值为 0 时 ratio 必须 null');
+  assert.equal(legacy.comparable, false);
+  assert.doesNotThrow(() => X.compactionEffectiveness(null, null, null));
+});
+
+/* 146. 渲染 smoke：10 次压缩、收益比 1.5 → 底部出现 compact-effect 且文案含「有效」 */
+testExtra('渲染 smoke 压缩有效性上屏', () => {
+  const cap = smokeResult && smokeResult.effectGoodCapture;
+  assert.ok(cap, 'smoke 未渲染 10 次压缩 / 收益上升的会话');
+  const el = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'compact-effect');
+  assert.ok(el, '底部缺少 data-gt="compact-effect"');
+  const kids = Array.isArray(el.props.children) ? el.props.children : [el.props.children];
+  const line = kids.join(' ');
+  assert.ok(line.indexOf('有效') >= 0, '文案不含「有效」: ' + line);
+  assert.equal(line, '压缩有效（收益上升 1.5 倍）', '文案不合契约: ' + line);
+  assert.equal(el.props['data-verdict'], 'healthy', 'data-verdict 实际 ' + el.props['data-verdict']);
+  // 只有坏消息才用警示色（healthy/steady 是中性色，色值走 token 不写死在这里）
+  assert.ok(!/gt-effect\[data-verdict="healthy"\]/.test(String(el.props.className)), 'healthy 不该进警示色选择器');
+  // lastDiag 同步判定（真实环境只能靠它确认底部那行怎么写）
+  const diag = smokeResult.effectGoodDiag;
+  assert.ok(diag, 'lastDiag 未写入');
+  assert.equal(diag.compactVerdict, 'healthy', 'lastDiag.compactVerdict 实际 ' + (diag && diag.compactVerdict));
+  // 现有键一个都不能少（只许新增）
+  ['nodeCount', 'firstSeq', 'lastSeq', 'missing', 'heavy', 'hint', 'noMore', 'diskLoaded',
+    'diskMore', 'recentOnly', 'lanesShown', 'lanesHidden', 'compactTokens', 'compactTrend']
+    .forEach((k) => assert.ok(Object.prototype.hasOwnProperty.call(diag, k), 'lastDiag 丢了键 ' + k));
+});
+
+/* 147. 渲染 smoke：3 次压缩（样本不足）→ 不出现 compact-effect */
+testExtra('渲染 smoke 样本不足不显示有效性', () => {
+  const cap = smokeResult && smokeResult.effectFewCapture;
+  assert.ok(cap, 'smoke 未渲染 3 次压缩的会话');
+  const n = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'compact-effect').length;
+  assert.equal(n, 0, '样本不足（3 次）时底部不许出现压缩有效性，实际 ' + n);
+  assert.equal(cap.text.join(' ').indexOf('空转'), -1, '样本不足时不许出现「空转」');
+  assert.equal(cap.text.join(' ').indexOf('压缩收益持平'), -1, '样本不足时不许出现「持平」');
+});
+
+/* 148. 端到端：半数压缩没切出 tokens → successRate < 1 且判 failing（防止静默显示「没失败」） */
+testExtra('面板 successRate 不能恒为 1（半数压缩没产出）', () => {
+  const d = smokeResult && smokeResult.effectHalfFailDiag;
+  assert.ok(d, '缺少 effectHalfFail 的 lastDiag');
+  assert.equal(d.compactVerdict, 'failing', '成功率 0.6 < 0.7 必须判 failing，实际: ' + d.compactVerdict);
+  const cap = smokeResult.effectHalfFailCapture;
+  assert.ok(cap, '缺少 effectHalfFail 渲染捕获');
+  const box = cap.nodes.find((n) => n.props && n.props['data-gt'] === 'compact-effect');
+  assert.ok(box, 'failing 时底部必须出现 compact-effect');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('失败') >= 0 || text.indexOf('failing') >= 0,
+    '文案必须说出失败，实际: ' + text.slice(-200));
 });
 
 if (extraFailures.length) {
