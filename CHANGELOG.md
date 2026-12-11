@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.45.0] - 2026-12-12
+
+这一版**不新增指标、不加字段**：修的是一个无障碍缺口 —— 会话列表（`role="listbox"`）与树视图（`role="tree"`）都是「焦点不动而选中动」，`aria-selected` 变了，**却没有任何东西告诉辅助技术「选中变成谁了」**。
+
+### Added
+
+- **会话列表的 `aria-activedescendant` 通道**：listbox 容器加 `tabIndex: 0`，用 `aria-activedescendant` 指向被选中行的稳定 id。**无选中时整个属性不渲染** —— `aria-activedescendant=""` 是合法的 id 引用，会把人指到错误的地方，不是「没有」。
+- **树视图的 roving tabindex + 真搬焦点**：`treeitem` 加稳定 id、只有选中行 `tabindex=0`；键盘换行后 `focus({ preventScroll: true })` 把焦点真的移到新行。
+- **13 条断言（client 337，+13）**：id 稳定性 / 字符安全化 / 无选中不渲染通道 / 选中指向正确项 / roving 唯一停点 / smoke props / ArrowUp-Down 与 Enter 回归 / `@container` 回归。
+- **`docs/ARCHITECTURE.md` 新增第 53 节「焦点和选中之间要有条通道」**：现象、三个论点（谁指着它 / 两种焦点模型互斥 / 空串陷阱）、修法与可复用判断。
+
+### Changed
+
+- **两个列表改用两种焦点模型**：会话列表 `aria-activedescendant`（焦点留容器），树视图 roving tabindex（焦点跟着选中走）。**两者互斥**，混用会让读屏器同时收到两份互相矛盾的「现在在哪」。
+- **`[role="listbox"]` 容器：`tabindex` 无 → `0`；`aria-activedescendant` 无 → 被选中行的 id**（实测 `gt-sess-opt-session-…` 形态）。
+- **`tabindex="0"` 的 `treeitem`：0 个 → 1 个**；Tab 能否落到 treeitem：改前 220 次到不了 → 改后第 214 次落到。
+- **选中换行时焦点跟着走**：选中 idx[1]→[2]，焦点 1→2（改前不动，且焦点会停在已被取消选中、`aria-selected=false` 的那一行上）。
+- **滚动没乱跳**：`focus({ preventScroll: true })` 是硬要求 —— A 的 `scrollTop` 偏移 `[0,0,0]`；B 视口中部偏移 `0`、贴底时偏移 `26`（= 行高，只滚一行）。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 53 节后重跑仍全绿）。
+- `[1.45.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含第 53 节标题（两条 `node -e`，各 exit 0）。
+- **本节只写文档，不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`。断言数（client 337，+13）、回退验证（删掉渲染侧修复 → 331/332/333 变红）与真实浏览器实测（listbox `tabindex` 无 → `0`、`aria-activedescendant` 无 → 选中行 id、`tabindex=0` 的 treeitem 0 → 1 个、焦点 1→2 跟着走、滚动偏移）由实现方实测，本节只如实转述，**没有重新跑**。
+
+### 已知限制
+
+- **没跑真实读屏器（NVDA / VoiceOver）** —— 只测了 DOM / ARIA 属性与真实按键下的焦点位置。
+- **树视图的 roving tabindex 仍需要「先建立一次选中」才能 Tab 进去**（无选中时全部 `tabindex=-1`）。这是 roving 模型的固有行为，但对第一次进入的用户来说仍是「要先用方向键」。
+- **焦点模型探针的散文判定段落仍是改前的旧结论**（脚本里的文字结论硬编码了坏状态），**以它输出的原始 JSON 为准** —— 这条限制本身也说明「把结论写死在探针里」是错的。（该探针不在本仓库内，本节无法核对它本身。）
+
 ## [1.44.0] - 2026-12-12
 
 这一版**不新增指标、不加字段**：修的是一个键盘缺口 —— 7 个可聚焦元素**焦点完全不可见**。键盘用户按 Tab 走一圈，屏幕上没有任何变化，也不知道自己在哪。

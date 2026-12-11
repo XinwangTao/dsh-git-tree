@@ -1077,3 +1077,28 @@ HEAD v1.30.0（已发布版）：preview-load-earlier 在代码里命中 0 次 �
 > **每写一个 `all:unset`，都要问：我刚抹掉了什么？**
 > 至少补一条 `:focus-visible`，并且用真实 `Tab` 走一遍确认它看得见。
 
+## 53. 焦点和选中之间要有条通道 / Focus and selection need a channel between them
+
+**现象**：两个列表实测到同一件事。会话列表（`role="listbox"`，200 行 `role="option"`）：焦点落在 `.gt-sessions`（`role=group`）上，listbox 容器**无 `tabindex`、无 `aria-activedescendant`**；按 `ArrowDown`，`aria-selected` 从 `[]` → `[0]` → `[1]` → `[2]` **确实在变**，而 `document.activeElement` **一动不动**。树视图（`role="tree"`，237 个 `treeitem`）分状态：无选中时全部 `tabindex="-1"`（220 次 Tab 到不了任何一行）；建立选中后恰 1 个 `tabindex="0"`，但再按方向键，焦点停在**已被取消选中**的那一行上（该行 `tabindex` 已变 `-1`、`aria-selected` 已变 `false`）。
+
+**第一个论点（谁指着它）**：
+
+> `aria-selected` 只是一句**挂在元素上的话**。它要被人听见，
+> **得有人指着那个元素才行** —— 焦点，或者 `aria-activedescendant`。
+> 两者都没有时，那句话是对着空气说的。
+
+**第二个论点（两种焦点模型互斥）**：
+
+> `aria-activedescendant`（焦点留容器）与 roving tabindex（焦点跟着走）是两套模型。**混用的结果是读屏器同时收到两份互相矛盾的「现在在哪」。**
+
+**第三个论点（空串陷阱）**：
+
+> `aria-activedescendant=""` 是**合法的 id 引用**，不是「没有」。想表达「没有」，只能**不渲染这个属性**。
+
+**修法（两个列表用两种模型）**：会话列表走 `aria-activedescendant` —— 容器加 `tabIndex: 0`，属性指向被选中行的稳定 id，**无选中时整个属性不渲染**；树视图走 roving tabindex —— `treeitem` 加稳定 id、只有选中行 `tabindex=0`，键盘换行后 `focus({ preventScroll: true })` 把焦点真的搬过去（滚动实测：偏移 `[0,0,0]` / 中部 `0` / 贴底 `26` = 只滚一行）。
+
+**可复用的判断**：
+
+> **每次写 `aria-selected` / `aria-checked` / `aria-expanded` 时，先问：谁指着它？**
+> 没人指，这个属性就只是写给代码审查看的。
+
