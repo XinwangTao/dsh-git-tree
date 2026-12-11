@@ -271,12 +271,13 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 ## 开发 / Development
 
-> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` over seven entry files (the last one, `scripts/lint-css-geometry.mjs`, is a static CSS check — see below) plus five test files and two gates (CHANGELOG completeness, docs consistency), `npm run pii` runs the PII scan, and `npm run verify:live` probes the Host routes on a running DSH. The `examples/` directory ships three ready-to-copy `apps.json` presets (desktop apps, web links, mixed).
+> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` over seven entry files (the last one, `scripts/lint-css-geometry.mjs`, is a static CSS check — see below) plus five test files and two gates (CHANGELOG completeness, docs consistency), `npm run pii` runs the PII scan, `npm run verify:live` probes the Host routes on a running DSH, and `npm run metrics:check` audits candidate metrics against four publishing gates (deliberately kept out of the test chain). The `examples/` directory ships three ready-to-copy `apps.json` presets (desktop apps, web links, mixed).
 
 - **零构建**：`client.js` 是被 DSH 原样拼接进浏览器的经典脚本，改完**刷新页面**即可；`index.js` 是 Host 模块，改完要**重启 DSH**。
 - **跑测试**（Node ≥ 20）：`npm test` = 语法检查（`node --check`，覆盖 7 个入口：`client.js`、`index.js`、两个验证脚本、changelog 脚本、`test/examples.mjs`、`scripts/lint-css-geometry.mjs`）+ 一个**静态 CSS 几何检查**（`scripts/lint-css-geometry.mjs`：找出「`flex-grow>0` 却没有 `min-width:0` 也没有 `overflow`」的规则，只报警告不阻断）+ 五套测试（`test/logic.mjs` 纯逻辑、`test/apps-host.mjs` Host 路由、`test/examples.mjs` 预设、`test/install.mjs` 安装器、`test/fresh.mjs` 全新安装）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG、`scripts/docs-check.mjs` 校验文档与实现是否一致）；也可以分开跑 `npm run test:logic` / `npm run test:host` / `npm run test:examples` / `npm run test:fresh`。
 - **PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
 - **活体验证**：`npm run verify:live`（= `node scripts/verify-live.mjs`）对运行中的 DSH 打一遍 Host 路由，需要 `--url` 指到端口、401 时再补 Cookie；完整用法见下方「验证」一节。
+- **指标审查器**：`npm run metrics:check`（= `node scripts/check-metric-candidates.mjs`）在发布指标前审一份候选 JSON，四道门槛任一驳回即 exit 1 —— G1 取值数（非 null 不同取值 ≥ 3）、G2 与已发布指标的冗余（tie-aware Spearman，`max|ρ| > 0.8`）、**G3 分母污染**（`|ρ(指标, 分母)| > 0.3`）、G4 假零密度（`=0` 占比 > 30% 时比「分母 ≤ 2 / ≥ 3」两批，差 > 15 个百分点）。**它不接进测试链**（要喂真实普查数据）；先跑 `--self-test` 验审查器本身，`--help` 有输入形状与退出码。
 - **安装器**：`node scripts/install.mjs --profile desktop --dry-run` 先看计划，去掉 `--dry-run` 真装。
 - **工具条配置预设**：`examples/` 有三份可直接抄的 `apps.json`——`desktop-apps.json`（4 条桌面软件）、`web-links.json`（3 条纯链接）、`mixed.json`（1 条程序 + 带 2 个项目的 `projects[]` 菜单）；字段速查、`{cwd}` 与 `shell` 的安全提醒见 `examples/README.md`。复制成插件目录的 `apps.json` 后刷新页面即生效。
 - **目录结构**：
