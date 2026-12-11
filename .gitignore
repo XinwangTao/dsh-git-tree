@@ -20,6 +20,10 @@ docs/shots/*.mp4
 _verify/
 out/
 
+# 临时审计稿 / 草稿。默认不进仓库，也不该被 pii 扫描当成"要提交的文件"扫到
+# （pii-scan 用 git ls-files --others --exclude-standard，未忽略的草稿会被扫）。
+_tmp/
+
 # 编辑器与系统
 .DS_Store
 Thumbs.db

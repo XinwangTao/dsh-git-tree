@@ -150,7 +150,9 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 5. **事件画布**：SVG 画泳道竖线与分叉/合流曲线，行是绝对定位的 DOM。悬停看 tooltip（图形名 / 泳道名+色条 / 时间 / 标题 / 详情 / 错误摘要），点行尝试在对话里滚到对应位置。
 6. **底部**：事件数 · 泳道数 · 时间跨度 · 错误数 · 最常用工具 Top5，加图形图例；只加载了尾部一页时，还有「加载更早的子代理」按钮往回翻。
 
-**「会话」视图**：顶栏打开 `会话` 后不再画事件树（省 DOM），改为列出本机所有会话——标题、`records`、`compactions`、`toolCalls`、相对时间，以及一条 0–100 的燃烧分色条；可按任一维度排序、可搜索，点一行切到那个会话。进入视图才发请求、关掉就停，不给会话额外加压；它只回答「哪个会话最烧」，不改任何会话数据。
+**「会话」视图**：顶栏打开 `会话` 后不再画事件树（省 DOM），改为列出本机所有会话——标题、`records`、`compactions`、`toolCalls`、相对时间，以及一条 0–100 的燃烧分色条；可按任一维度排序、可搜索，点一行**选中并查看该会话的派发结构**（并行度 / 批次数 / 最大并发）。进入视图才发请求、关掉就停，不给会话额外加压；它只回答「哪个会话最烧」，不改任何会话数据。
+
+> **不能切到别的会话。** DSH 没有切换会话的接口，事件树永远只画当前会话——这一条是平台限制，不是没做。以前这段文字写成「点一行就能切过去」，属错误的承诺，已在 v1.20.0 更正。
 
 **「最近 6 个」开关**：默认关闭；打开后只显示主会话 + 最近在工作的 6 个子 Agent，其余泳道折叠隐藏，底部注明「只显示最近 6 个子代理（还有 N 个未显示）」。判据三条：还在跑的优先 → 按结束时间倒序 → 仍相同按原顺序（稳定，不来回跳）；主会话泳道永远保留、不占这 6 个名额。它只是**显示层裁剪**——树先完整建好（分叉/合流照常算）再挑泳道，留下的泳道重新编号（主会话仍是 0，其余 1..6），行上的泳道下标一起重映射，横向位置连续、不留空档；导出（Markdown / SVG / JSON）跟随过滤后的数据。为什么：一次会话可能开几十个子 Agent，泳道横向挤成一条线，而复盘真正要看的是「最近那段谁在干什么」。关闭时行为与之前完全一样。
 
@@ -170,7 +172,7 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 **中英双语**：界面默认跟随浏览器语言（`navigator.language` 以 `zh` 开头用中文，否则英文），顶栏 `EN` / `中` 按钮可即时切换并记住；所有文案集中在 `client.js` 顶部的 `STRINGS` 表，测试保证两套键集完全相等——**连树行标题也是双语的**（`Subagent reviewer` / `Task …` / `Merge …` / `reviewed 4 items`）。
 
-**English.** The panel stacks a top bar (counter, search, language switch, Focus/Overview/Demo/Follow, export), the launcher bar, lane cards, and the event canvas. Click a lane card to focus that lane; click again to clear. Hover a row for a tooltip, click it to try to scroll the conversation to that event. The footer shows event/lane counts, time span, error count and the top-5 tools. Long sessions keep only a tail window, and a "load earlier subagents" button pages history backwards. Export produces either a Markdown digest (copy or download) or a standalone SVG blueprint. When the launcher bar falls back to the bundled example config, or the config fails to parse, an inline notice bar under the launcher says so (info for the example config, warn carrying the parse error) and can be dismissed. A `Sessions` toggle replaces the tree with a ranked list of every session on this machine — title, records, compactions, tool calls, relative time and a 0–100 burn bar — sortable and searchable, click through to a session, and only fetched while that view is open. A separate `Recent 6` toggle (off by default) keeps the main session plus only the 6 subagents that worked most recently: still-running ones first, then by end time newest first, then original order, and the main session never takes one of the six slots. It trims the display after the tree is built, so forks and merges are computed on the full set; the remaining lanes are renumbered (main session 0, the rest 1..6) along with each row's lane index, exports follow the filtered data, and turning it off restores the old behaviour exactly.
+**English.** The panel stacks a top bar (counter, search, language switch, Focus/Overview/Demo/Follow, export), the launcher bar, lane cards, and the event canvas. Click a lane card to focus that lane; click again to clear. Hover a row for a tooltip, click it to try to scroll the conversation to that event. The footer shows event/lane counts, time span, error count and the top-5 tools. Long sessions keep only a tail window, and a "load earlier subagents" button pages history backwards. Export produces either a Markdown digest (copy or download) or a standalone SVG blueprint. When the launcher bar falls back to the bundled example config, or the config fails to parse, an inline notice bar under the launcher says so (info for the example config, warn carrying the parse error) and can be dismissed. A `Sessions` toggle replaces the tree with a ranked list of every session on this machine — title, records, compactions, tool calls, relative time and a 0–100 burn bar — sortable and searchable; clicking a row selects it and shows that session's dispatch stats (it does **not** switch to that session — DSH has no such API), and it is only fetched while that view is open. A separate `Recent 6` toggle (off by default) keeps the main session plus only the 6 subagents that worked most recently: still-running ones first, then by end time newest first, then original order, and the main session never takes one of the six slots. It trims the display after the tree is built, so forks and merges are computed on the full set; the remaining lanes are renumbered (main session 0, the rest 1..6) along with each row's lane index, exports follow the filtered data, and turning it off restores the old behaviour exactly.
 
 ## 图形词典 / Glyph dictionary
 
@@ -234,13 +236,13 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 > English: GitTree reads state the session already holds, sends no model requests and no external network traffic, and only writes small localStorage keys (auto-open flag, launcher call log, UI prefs).
 
 - **读什么**：当前会话已有的聊天事件（`nodes` / `runningCalls`）、子 Agent 目录投影（`subagentCatalog`）、以及子会话自己的聊天轨迹或 `turnOutline`（能读到时，用来补子泳道里的工具行）。
-- **不做什么**：不发模型请求、不写业务文件、不向外部网络发请求。浏览器端唯一的网络请求是**同源**的本机 DSH Host 路由：`GET /git-tree/apps`、`GET /git-tree/icon/<id>`、`POST /git-tree/launch`。
-- **写什么**：localStorage 三个键——`dsh.gittree.autoOpened.v1.<会话id>`（本会话已自动打开）、`dsh.gittree.calls.v1.<会话id>`（本会话的工具条调用记录，最多 120 条）、`dsh-git-tree:prefs`（语言/总览/跟随/聚焦偏好）。
+- **不做什么**：不发模型请求、不写业务文件、不向外部网络发请求。浏览器端**只**打本机 DSH Host 的**同源**路由，共 7 条：`GET /git-tree/apps`、`GET /git-tree/health`、`GET /git-tree/icon/<id>`、`GET /git-tree/sessions`、`GET /git-tree/stats`、`GET /git-tree/history`、`POST /git-tree/launch`。**没有第 8 条，也没有任何指向外部域名的请求。**（这一行以前只列了 3 条，漏了 health / sessions / stats / history，已在 v1.20.0 补齐。）
+- **写什么**：localStorage 六个键——`dsh.gittree.autoOpened.v1.<会话id>`（本会话已自动打开）、`dsh.gittree.calls.v1.<会话id>`（本会话的工具条调用记录，最多 120 条）、`dsh-git-tree:prefs`（语言/总览/跟随/聚焦偏好）、`dsh-git-tree:view.v1`（当前视图）、`dsh-git-tree:sessions.v1`（会话列表的排序与筛选）、`dsh-git-tree:staleDismissed:<版本>`（版本不一致提示被点掉过）。**都是纯 UI 状态，不含会话内容。**（以前写「三个键」，漏了后三个，已在 v1.20.0 补齐。）
 - **工具条为什么有风险**：它**能启动本机程序**（含可选 `shell` 条目）。所以「能启动什么」只存在于磁盘上的 `apps.json`，浏览器只能送条目 id 和项目 id，路径与命令永远不出 Host。
 - **数据出网面**：插件自身零外部网络请求；`/git-tree/icon/<id>` 只从插件目录的 `icons/` 读文件（拒绝目录穿越）。
 - 完整威胁模型、每条缓解措施对应的代码位置、以及**明确的残余风险**，见 [`docs/SECURITY.md`](docs/SECURITY.md)。
 
-**English (privacy).** GitTree only reads state the session already holds: existing chat events, the `subagentCatalog` projection, and — when reachable — a child session's own chat nodes or `turnOutline`. It sends no model requests and no traffic to external networks; the only network calls the browser half makes are same-origin requests to the local DSH Host (`/git-tree/apps`, `/git-tree/icon/<id>`, `/git-tree/launch`). It writes exactly three localStorage keys: a per-session auto-open flag, a per-session launcher call log, and UI preferences. The launcher bar is the sharp edge — it can start local programs — which is why executable targets and arguments exist only in `apps.json` on disk and the browser can submit nothing but entry ids. The plugin itself never opens an outbound network connection, and the icon route reads only from the plugin's `icons/` directory. See `docs/SECURITY.md` for the full threat model and residual risks.
+**English (privacy).** GitTree only reads state the session already holds: existing chat events, the `subagentCatalog` projection, and — when reachable — a child session's own chat nodes or `turnOutline`. It sends no model requests and no traffic to external networks; the only network calls the browser half makes are same-origin requests to the local DSH Host — exactly seven routes: `/git-tree/apps`, `/git-tree/health`, `/git-tree/icon/<id>`, `/git-tree/sessions`, `/git-tree/stats`, `/git-tree/history`, `/git-tree/launch`; there is no eighth and nothing points at an external domain. It writes exactly six localStorage keys: a per-session auto-open flag, a per-session launcher call log, UI preferences, the current view, the session-list sort/filter, and a per-version dismissal flag for the stale-version notice. All are pure UI state and contain no conversation content. The launcher bar is the sharp edge — it can start local programs — which is why executable targets and arguments exist only in `apps.json` on disk and the browser can submit nothing but entry ids. The plugin itself never opens an outbound network connection, and the icon route reads only from the plugin's `icons/` directory. See `docs/SECURITY.md` for the full threat model and residual risks.
 
 ## 已知限制 / Known limits
 
@@ -250,7 +252,7 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 - **早先的子 Agent 需要手动往回翻**：长会话只加载尾部一页时，更早的子 Agent 不在窗口里，页脚的「加载更早的子代理」按钮才把它们带回来。
 - **SVG 导出是静态快照**：不含流动光线、悬停 tooltip 与滚动跟随，只是这张树的定格图。
 - **界面语言只有中英**：`STRINGS` 表目前 zh/en 两套，键集由测试保证相等；加第三种语言要同时改实现与测试。
-- **Host 回退分支只在单测里覆盖**：四条路由在真实安装态已有探测（见「验证」一节的 `npm run verify:live`），但「`apps.json` 缺失 → 回退 `apps.example.json`」这条分支仍只在 `test/apps-host.mjs` 里用假 ctx 验证——真机上要制造它只能删/建文件再重启 DSH，没有端到端回归。
+- **Host 回退分支只在单测里覆盖**：七条路由在真实安装态已有探测（见「验证」一节的 `npm run verify:live`），但「`apps.json` 缺失 → 回退 `apps.example.json`」这条分支仍只在 `test/apps-host.mjs` 里用假 ctx 验证——真机上要制造它只能删/建文件再重启 DSH，没有端到端回归。
 - **改 Host 半边必须重启 DSH**：`index.js` 在 DSH 主进程启动时被 import，改完刷新页面不会生效；浏览器半边 `client.js` 刷新页面即可。
 - **插件文件没有「按包名单独取」的 URL**：客户端插件被拼进一条聚合请求（`/plugins/??...`）发给页面，所以 `GET /plugins/??@local/dsh-git-tree/client.js` 这种单取写法会 404，属正常现象；要确认装没装成，看聚合响应里有没有该包，或直接看右侧栏有没有 GitTree 标签。
 - **`inject` 是服务门控，降级兜不到「服务不存在」**：`client.js` 的 `inject` 里有 `sidebarRightTabs` 等五个服务。若某个 DSH 版本缺 `sidebarRightTabs`，Cordis 根本不会执行 `apply`，于是 `shell.overlay` 降级抽屉也永远跑不到——它只覆盖「register 抛错」，不覆盖「服务缺失」。当前版本五个服务都在，属未来升级风险。
@@ -279,7 +281,7 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 ```text
 dsh-git-tree/
-├─ index.js              Host 半边：/git-tree/apps|health|launch|icon 四条路由
+├─ index.js              Host 半边：/git-tree/apps|health|sessions|stats|history|icon|launch 七条路由
 ├─ client.js             浏览器半边：经典脚本，泳道树 + 工具条 + 交互
 ├─ cordis.patch.yml      Cordis bundle 补丁（把插件插进 profile）
 ├─ package.json          dsh.bundle / dsh.client 声明 + npm scripts
@@ -314,7 +316,7 @@ dsh-git-tree/
 
 由快到慢四层，前两层进 CI，后两层都要真环境（一台开着 DSH 的机器 / 一份真实会话文件）：
 
-1. **语法 + 单测**：`npm test` = 语法检查（`node --check`，6 个入口）+ 四套测试（`test/logic.mjs` / `test/apps-host.mjs` / `test/examples.mjs` / `test/install.mjs`）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG，`scripts/docs-check.mjs` 校验文档与实现一致，细节见第 2 条）。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把四条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
+1. **语法 + 单测**：`npm test` = 语法检查（`node --check`，6 个入口）+ 四套测试（`test/logic.mjs` / `test/apps-host.mjs` / `test/examples.mjs` / `test/install.mjs`）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG，`scripts/docs-check.mjs` 校验文档与实现一致，细节见第 2 条）。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把七条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
 2. **发布前 PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
    **CHANGELOG 完整性**（`npm run changelog`，也已接进 `npm test`）：核对每个 release 区间的提交在 CHANGELOG 里有没有交代。判据分两层——**FAIL 层只放机器能确定判断的事**（每个 tag 有 `## [x.y.z]` 条目 / 条目有必需小节且非空壳 / 顶部版本 == `package.json` == 最新 tag / 版本降序），**WARN 层**才做逐提交关键词匹配。第一版把逐提交匹配写成硬判据，在本仓库产生 17 条假红（提交信息是中文、CHANGELOG 是散文，抽不出英文标识符）——假红会教人忽略闸门，所以降到 WARN，并明说「不等于漏记，也不等于已记载」。`--strict` 才把 WARN 当失败。
 3. **对运行中的 DSH 验真实路由**：`npm run verify:live`（= `node scripts/verify-live.mjs`），用 `--url http://127.0.0.1:<端口>` 指向正在运行的实例，验三组判据——`/git-tree/health` 返回 200 且 `{ok, source, count, error, version}` 形状对；`/git-tree/apps` 返回 200、条数与 health 的 `count` 一致、响应里没有 `target` / `args` / `cwd` 与盘符路径、用户目录；对 `health` / `apps` 发 POST 要 405 且 `allow` 含 GET。DSH 的 Web 载体要签名 cookie，裸打是 401，脚本会按提示让你从 DevTools 复制一条 `dsh-auth-*`，用 `--cookie` 或环境变量 `GITTREE_COOKIE` 传进去（脚本不自造签名）；拿不到 cookie 时 exit 2 = 「测不了」，与「检查失败」的 exit 1 分开。`node scripts/verify-live.mjs --help` 有完整用法。

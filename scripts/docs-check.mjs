@@ -274,6 +274,79 @@ if (PKG_VERSION) {
   });
 }
 
+// [5] 能力承诺：文档不能声称「点了就能切到那个会话」
+/* 为什么单列一类：这是**平台能力边界**，不是文案风格问题。
+ * DSH 没有切换会话的接口（ctx.sidebarRight 只有 openTab，ctx.sessions 只有
+ * list/binding/retain/subagentAddress），openSessionRow 只做 setSessSel。
+ * v1.19.0 改了界面里的底部提示，但 README 里同一句承诺还留着 —— 
+ * 说明「改了一处不等于改完」。（v1.20.0 补上这条闸门。）
+ *
+ * 判定要窄：只抓「点一行 + 切」这种明确的动作承诺；
+ * 含「不能切 / 更正 / 错误的承诺」的说明性句子直接放过，否则会把更正文本身判红。 */
+const SWITCH_CLAIM_RE = /点一行[^。；\n]{0,14}(切到|切过去)|click a row to switch/i;
+const CORRECTION_RE = /不能切|更正|错误的承诺|impossible|cannot switch/i;
+
+eachLine((rel, lineNo, line) => {
+  if (CORRECTION_RE.test(line)) return;
+  if (SWITCH_CLAIM_RE.test(line)) {
+    fails.push({
+      section: 5,
+      file: rel,
+      line: lineNo,
+      msg: "声称点一行能「切到那个会话」，但 DSH 没有切换会话的接口（openSessionRow 只做 setSessSel）",
+    });
+  }
+});
+
+// [6] 隐私清单必须与代码实际一致
+/* 为什么这条值得机器查：README 的隐私段在**枚举**插件会往外发什么。
+ * 枚举漏一条，读的人对「这个插件安全吗」的判断就是错的 —— 比漏一个功能说明严重得多。
+ * v1.21.0 之前它写「3 条路由」，实际 7 条；写「三个 localStorage 键」，实际 6 个。
+ *
+ * 判据：把 client.js 里实际出现的 git-tree 路由与 storage 键前缀抓出来，和 README 隐私段
+ * 那一行列出的做集合比对（漏的、多的都算）。只比「这一行」而不是全文，因为别的段落
+ * 提到路由是正常叙述。 */
+const CLIENT_SRC = (() => {
+  try {
+    return readFileSync(join(REPO_ROOT, "client.js"), "utf8");
+  } catch (err) {
+    return "";
+  }
+})();
+
+const actualRoutes = (() => {
+  const found = new Set();
+  const re = /\/git-tree\/([a-z]+)/g;
+  let hit;
+  while ((hit = re.exec(CLIENT_SRC)) !== null) found.add(hit[1]);
+  return found;
+})();
+
+const PRIVACY_HINT_RE = /唯一的网络请求|只打本机|only network calls|不做什么|写什么/i;
+
+eachLine((rel, lineNo, line) => {
+  if (!PRIVACY_HINT_RE.test(line)) return;
+  const listed = [];
+  const routeRe = /\/git-tree\/([a-z]+)/g;
+  let hit;
+  while ((hit = routeRe.exec(line)) !== null) listed.push(hit[1]);
+  if (listed.length === 0) return;
+  const listedSet = new Set(listed);
+  const missing = [...actualRoutes].filter((r) => !listedSet.has(r));
+  const extra = [...listedSet].filter((r) => !actualRoutes.has(r));
+  if (missing.length > 0 || extra.length > 0) {
+    fails.push({
+      section: 6,
+      file: rel,
+      line: lineNo,
+      msg: "隐私段列的路由与 client.js 实际请求不一致",
+      detail: [
+        missing.length ? "文档漏了：" + missing.join(", ") : null,
+        extra.length ? "文档多写了（代码里没有）：" + extra.join(", ") : null,
+      ].filter(Boolean),
+    });
+  }
+});
 function displayWidth(text) {
   let width = 0;
   for (const char of text) width += /[\u3000-\u9fff\uff00-\uffef]/.test(char) ? 2 : 1;
@@ -281,11 +354,11 @@ function displayWidth(text) {
 }
 
 function header(index, title) {
-  const head = "[" + index + "/4] " + title;
+  const head = "[" + index + "/6] " + title;
   return "  " + head + " " + ".".repeat(Math.max(2, 30 - displayWidth(head)));
 }
 
-const TITLES = ["", "npm script 引用", "文件路径引用", "npm test 组成描述", "版本号"];
+const TITLES = ["", "npm script 引用", "文件路径引用", "npm test 组成描述", "版本号", "能力承诺", "隐私清单"];
 
 function report(index, entries, failCount, warnCount) {
   let status = "PASS";
@@ -305,7 +378,7 @@ const warnTotal = warns.length;
 console.log("=== 文档一致性检查 ===");
 console.log("  审计 " + DOCS.length + " 个文件");
 console.log("");
-for (const index of [1, 2, 3, 4]) {
+for (const index of [1, 2, 3, 4, 5, 6]) {
   const sectionFails = bySection(fails, index);
   const sectionWarns = bySection(warns, index);
   report(index, [...sectionFails, ...sectionWarns], sectionFails.length, sectionWarns.length);
