@@ -69,6 +69,15 @@ const FIXTURE = {
     fixtureApp('terminal', 'Terminal', 'exe', 'node'),
     fixtureApp('lceda', 'LCEDA Pro', 'dir', FIXTURE_DIR),
     fixtureApp('jlc', 'JLC', 'url', 'https://example.com/jlc'),
+    // url 类 + 3 个项目：只验证 openUrl 的 scheme 白名单（GITTREE_NO_OPEN=1 不会真打开）
+    fixtureApp('badurl', 'BadURL', 'url', 'https://example.com/', {
+      projects: [
+        // kind:'url' 必须写明：readProjects 对「没有 kind」的项目要求绝对路径，http/file/js 会被过滤掉
+        { id: 'file', label: '本地文件', kind: 'url', path: 'file:///C:/Windows/System32/calc.exe' },
+        { id: 'js', label: '脚本', kind: 'url', path: 'javascript:alert(1)' },
+        { id: 'ok', label: '正常', kind: 'url', path: 'https://example.com/ok' },
+      ],
+    }),
   ],
 }
 
@@ -181,7 +190,7 @@ async function call(path, { method = 'GET', body = null, json = true } = {}) {
 const appsRes = await call('/git-tree/apps')
 ok('GET apps 200', appsRes.status === 200, 'status=' + appsRes.status)
 const apps = (appsRes.body && appsRes.body.apps) || []
-ok('apps 有 8 条', apps.length === 8, '实际 ' + apps.length)
+ok('apps 有 9 条', apps.length === 9, '实际 ' + apps.length)
 const sw = apps.find(a => a.id === 'solidworks') || {}
 ok('solidworks projectCount=3', sw.projectCount === 3, 'projectCount=' + sw.projectCount)
 ok('项目只发 id/label/hasPath', (sw.projects || []).every(p => Object.keys(p).sort().join(',') === 'hasPath,id,label'),
@@ -222,6 +231,34 @@ ok('不存在的项目路径 → 400 missing-project',
 const badUrl = await call('/git-tree/launch', { method: 'POST', body: { id: 'github', projectId: 'x' } })
 ok('github 没有项目 → unknown-project', badUrl.status === 400 && badUrl.body.code === 'unknown-project',
   JSON.stringify(badUrl.body))
+
+// ── openUrl 的 scheme 白名单（安全底线）：url 类项目只许 http(s) ──────────────
+/* docs/SECURITY.md 把「任意 http(s) 页面被打开」列为资产，唯一的防线就是 openUrl 里
+ * 那行 /^https?:\/\// 正则。这里经真实路由（POST /git-tree/launch）把它钉住：
+ * file:// 与 javascript: 必须 400 bad-target，正常 https 仍要 200（证明不是一律拒绝）。
+ * GITTREE_NO_OPEN=1 只关掉真实拉起，返回值判定不受影响，不会弹窗。 */
+const urlFile = await call('/git-tree/launch', { method: 'POST', body: { id: 'badurl', projectId: 'file' } })
+ok('file:// 项目 → 400 bad-target（openUrl 只放行 http(s)）',
+  urlFile.status === 400 && urlFile.body.code === 'bad-target', JSON.stringify(urlFile.body))
+const urlJs = await call('/git-tree/launch', { method: 'POST', body: { id: 'badurl', projectId: 'js' } })
+ok('javascript: 项目 → 400 bad-target',
+  urlJs.status === 400 && urlJs.body.code === 'bad-target', JSON.stringify(urlJs.body))
+ok('两条拒绝都说明是 url 格式问题（message 提到 url/http）',
+  /url/i.test(String(urlFile.body.message || '')) && /http/i.test(String(urlFile.body.message || ''))
+  && /url/i.test(String(urlJs.body.message || '')) && /http/i.test(String(urlJs.body.message || '')),
+  JSON.stringify([urlFile.body.message, urlJs.body.message]))
+const urlOk = await call('/git-tree/launch', { method: 'POST', body: { id: 'badurl', projectId: 'ok' } })
+ok('https:// 项目 → 200 ok 且回报项目路径（白名单不是一律拒绝）',
+  urlOk.status === 200 && urlOk.body.ok === true
+  && (urlOk.body.launched || {}).path === 'https://example.com/ok',
+  JSON.stringify(urlOk.body))
+// 防回归：badurl 必须真的来自 fixture 配置（不是测试自己编的 app）
+const healthBadurl = await call('/git-tree/health')
+ok('badurl 确实进了 /health 的 count（fixture 真加载，共 9 个 app）',
+  healthBadurl.status === 200 && healthBadurl.body.count === 9
+  && apps.some(a => a.id === 'badurl'),
+  JSON.stringify({ count: healthBadurl.body.count, ids: apps.map(a => a.id).join(',') }))
+
 
 // ── 新增：apps.example.json 存在 + /health + 回退 + 缓存按路径失效 ──
 
@@ -278,7 +315,7 @@ try {
   const nope = await call('/git-tree/icon/no-such-app')
   ok('图标：未知条目 → 404', nope.status === 404, 'status=' + nope.status)
 } finally {
-  // 还原被改写的 fixture（后续断言依赖它还是 8 条）
+  // 还原被改写的 fixture（后续断言依赖它还是 9 条）
   writeFileSync(CONFIG, JSON.stringify(FIXTURE, null, 2) + '\n', 'utf8')
   rmSync(EVIL_DIR, { recursive: true, force: true })
 }
@@ -350,8 +387,8 @@ try {
 }
 
 const restoredRes = await call('/git-tree/apps')
-ok('恢复后 GET apps 回到 user 且 8 条',
-  restoredRes.body.source === 'user' && (restoredRes.body.apps || []).length === 8,
+ok('恢复后 GET apps 回到 user 且 9 条',
+  restoredRes.body.source === 'user' && (restoredRes.body.apps || []).length === 9,
   JSON.stringify({ source: restoredRes.body.source, count: (restoredRes.body.apps || []).length }))
 
 // 9) 未知 method 仍然 405，并给出 allow
@@ -1791,6 +1828,40 @@ ok('health 未扫过盘时 sessions=0/0/false（不为 health 扫盘）',
   cold.scanned === 0 && cold.total === 0 && cold.partial === false, JSON.stringify(cold))
 
 delete process.env.GITTREE_SESSIONS_ROOT
+
+// ── /history：toolArgsRaw 的 data.args 对象兜底 ─────────────────────────────
+/* 真实落盘用的是 data.arguments（JSON 字符串），所以「args 是对象 → safeStringify」
+ * 这条兜底分支以前一次都没跑过（V8 coverage 里 safeStringify 零覆盖）。这里造两份形态：
+ *   c1：只有 args（对象）        → 必须兜成 JSON 字符串
+ *   c2：arguments 与 args 同时有 → 必须优先取 arguments（两种形态的优先级）
+ * 用独立的会话根，不动上面任何 fixture 的计数。 */
+const ARGS_ROOT = join(FIXTURE_DIR, 'sessions-args')
+const ARGS_PROJECT = join(ARGS_ROOT, '--args-project--')
+const ARGS_DIR = join(ARGS_PROJECT, 'sess-args-fallback')
+writePlainSession(ARGS_DIR, [
+  { type: 'session', version: 1, seq: 0, time: 1000 },
+  { type: 'tool/call', seq: 10, time: 1000, data: { turn: 1, step: 1, callId: 'c1', name: 'read', args: { a: 1 } } },
+  { type: 'tool/result', seq: 11, time: 1001, data: { callId: 'c1' } },
+  { type: 'tool/call', seq: 20, time: 1020, data: { turn: 1, step: 2, callId: 'c2', name: 'grep', arguments: '{"pattern":"x"}', args: { b: 2 } } },
+  { type: 'tool/result', seq: 21, time: 1021, data: { callId: 'c2' } },
+], new Date(NOW + 7000))
+process.env.GITTREE_SESSIONS_ROOT = ARGS_ROOT
+mod.resetSessionsCache()
+const argsRes = await call('/git-tree/history?sessionId=sess-args-fallback')
+const argsByCall = Object.fromEntries(((argsRes.body && argsRes.body.nodes) || [])
+  .filter(n => n.callId).map(n => [n.callId, n]))
+const argsC1 = argsByCall.c1 || {}
+const argsC2 = argsByCall.c2 || {}
+ok('data.args 是对象时兜成 JSON 字符串（safeStringify 分支）',
+  argsRes.status === 200 && argsC1.argsRaw === '{"a":1}',
+  JSON.stringify({ status: argsRes.status, raw: argsC1.argsRaw, type: typeof argsC1.argsRaw }))
+ok('arguments 字符串与 args 对象同时存在时优先取 arguments',
+  argsC2.argsRaw === '{"pattern":"x"}', JSON.stringify({ raw: argsC2.argsRaw }))
+ok('兜底后的 argsRaw 仍是字符串（不把对象直发，客户端 parsedArgs 自己 safeParse）',
+  typeof argsC1.argsRaw === 'string' && typeof argsC2.argsRaw === 'string',
+  JSON.stringify([typeof argsC1.argsRaw, typeof argsC2.argsRaw]))
+delete process.env.GITTREE_SESSIONS_ROOT
+mod.resetSessionsCache()
 
 // 收尾：还原真配置（幂等）
 restoreConfig()
