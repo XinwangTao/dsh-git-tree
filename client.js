@@ -249,6 +249,10 @@
       /* missing 是 Host「列目录时读不到」的项数（读不到根 = 1），不是解码失败：
        * 解码失败/超预算的会话是 partial + 统计字段 null，两者别混成一句话。 */
       sessionsMissing: '{n} 个会话目录读不到（不是 0 个会话）',
+      /* 全新用户（会话目录还不存在）是**正常起点**，不是错误：v1.32.0 之前这里显示的是
+       * 「{n} 个会话目录读不到」——让刚装插件的人去找一个不存在的权限问题。
+       * 单独一个键、**不复用 sessionsEmpty**：后者是「扫到目录但一个会话都没有」。 */
+      sessionsNoRoot: '还没有会话记录。在这里跑一次对话就会出现。',
       sessionsShown: '显示 {shown} / 共 {total} 个',
       sessionsMeta: '记录 {records} · 压缩 {compactions} · 工具 {toolCalls}',
       // 上下文压力（每千条记录的压缩次数）：null / 0 都不上屏，所以格式串只在有压力时被用到
@@ -519,6 +523,8 @@
       sessionsFailed: 'Could not read the session list ({error})',
       sessionsPartial: 'Some sessions are not fully counted yet',
       sessionsMissing: '{n} session folders could not be read (not zero)',
+      // Fresh install (the session folder does not exist yet) is a normal starting point, not an error.
+      sessionsNoRoot: 'No sessions yet. Run one conversation here and it will show up.',
       sessionsShown: 'showing {shown} of {total}',
       sessionsMeta: '{records} records · {compactions} compactions · {toolCalls} tool calls',
       sessionsPressure: '{value} /1k',
@@ -839,6 +845,27 @@
     if (typeof n !== 'number' || !isFinite(n) || n <= 0) return '';
     if (typeof nullCount !== 'number' || !isFinite(nullCount) || nullCount <= 0) return '';
     return t(isLang(lang) ? lang : 'zh', 'sessionsBudgetNote', { n: Math.floor(n) });
+  }
+
+  /** 会话列表为空时该说哪句话（唯一判据）。三种状态说三种话：
+   *  · rootAbsent === true（Host：会话目录还不存在 = 全新用户 / 没在此项目跑过）→ 正常起点，报「还没有会话记录」；
+   *  · missing > 0（目录真的读不到：ENOTDIR / EACCES）→ 如实报「n 个会话目录读不到」；
+   *  · 其余（扫到目录但一个会话都没有）→ 原来的「没有会话」。
+   * 老 Host 没有 rootAbsent 键 → 不是布尔 true → 走后面两条，行为与升级前逐字一致。
+   * 坏形状（字符串 "true"、数字 1）不当真：只认布尔 true，绝不替 Host 猜。
+   * rootAbsent 与 missing 同时为真时以 rootAbsent 为准 —— 目录都不存在，missing 是同一个事实的旧说法，
+   * 再显示「读不到」就等于让人去找一个不存在的权限问题（本次要修的假报错）。 */
+  function sessionsEmptyNotice(info, lang) {
+    const lg = isLang(lang) ? lang : 'zh';
+    const o = info && typeof info === 'object' ? info : null;
+    if (o && o.rootAbsent === true) {
+      return { kind: 'noRoot', text: t(lg, 'sessionsNoRoot') };
+    }
+    const missing = o ? num(o.missing, 0) : 0;
+    if (missing > 0) {
+      return { kind: 'missing', text: t(lg, 'sessionsMissing', { n: missing }) };
+    }
+    return { kind: 'empty', text: t(lg, 'sessionsEmpty') };
   }
 
   /** 「加载更早的会话」这一行的唯一构建入口（纯函数：只吃 h + 已经算好的文案）。
@@ -4460,6 +4487,10 @@
                     scanned: num(data.scanned, 0),
                     truncated: data.truncated === true,
                     partial: data.partial === true,
+                    /* 会话目录还不存在（全新用户）＝正常起点，不是「读不到」。
+                     * 只认布尔 true：老 Host 没这个键、坏形状（"true" / 1）一律按 false，
+                     * 行为与升级前逐字一致（见 sessionsEmptyNotice）。 */
+                    rootAbsent: data.rootAbsent === true,
                     /* 还有下一页吗：只认 Host 明确的 true。老 Host 没有这个键 →
                      * undefined → false → 按钮不出现（降级行为与改动前完全一致）。 */
                     hasMore: sessionsHasMore(data),
@@ -6157,6 +6188,10 @@
             }
           };
           const sessHasMore = sessionsHasMore(sessInfo);
+          /* 列表为空该说哪句话：唯一判据在 sessionsEmptyNotice（rootAbsent 优先于 missing）。
+           * 空行已经说了同一句时，下面的 missing 说明条不再重复一遍。 */
+          const sessNotice = sessionsEmptyNotice(sessInfo, lang);
+          const sessEmptyRowShown = !sessLoading && !sessError && sessVisible.length === 0;
           /* 「这些没有统计」的解释条：只有真的存在未统计行、且 Host 报了预算数才出现 */
           const sessBudgetText = sessionBudgetNote(sessInfo, sessNullCount, lang);
           const sessMoreEl = sessionsMoreRow(h, {
@@ -6409,8 +6444,14 @@
                 ? tt('sessionsEnv')
                 : tt('sessionsFailed', { error: sessError }))
               : null,
-            !sessLoading && !sessError && sessVisible.length === 0
-              ? h('div', { className: 'gt-sessions-state', 'data-gt': 'sessions-empty' }, tt('sessionsEmpty'))
+            /* 空列表：全新用户说「还没有会话记录」（正常起点），真读不到说「读不到」，
+             * 扫到目录但没会话说「没有会话」—— 三句话由 sessionsEmptyNotice 一处决定。 */
+            sessEmptyRowShown
+              ? h('div', {
+                className: 'gt-sessions-state',
+                'data-gt': 'sessions-empty',
+                'data-state': sessNotice.kind,
+              }, sessNotice.text)
               : null,
             sessVisible.length
               ? h('div', {
@@ -6430,10 +6471,13 @@
                 className: 'gt-sessions-note', 'data-gt': 'sessions-partial', role: 'status',
               }, tt('sessionsPartial'))
               : null,
-            sessInfo && sessInfo.missing > 0
+            /* 真读不到（missing > 0）才说这一句；rootAbsent（目录还不存在）已被 sessionsEmptyNotice
+             * 判成正常起点，这里绝不显示 —— 那就是本次修掉的假报错。列表非空时单独一条说明，
+             * 列表为空时空行已经说了同一句，不重复。 */
+            sessInfo && sessNotice.kind === 'missing' && !sessEmptyRowShown
               ? h('div', {
                 className: 'gt-sessions-note', 'data-gt': 'sessions-missing',
-              }, tt('sessionsMissing', { n: sessInfo.missing }))
+              }, sessNotice.text)
               : null,
             /* 翻出来的更早会话没有统计：说明**为什么**（Host 只给最近 n 个会话算统计，
              * 解压预算有限），别让 null 被读成 0。没有未统计行时整条不出现。 */
@@ -7422,6 +7466,8 @@
       mergeSessionPages: mergeSessionPages,
       sessionsListUrl: sessionsListUrl,
       sessionBudgetNote: sessionBudgetNote,
+      // 空会话列表该说哪句话（rootAbsent / missing / empty 三种状态）：纯函数给自测直接打
+      sessionsEmptyNotice: sessionsEmptyNotice,
       sessionsMoreRow: sessionsMoreRow,
       SESSIONS_PAGE_LIMIT: SESSIONS_PAGE_LIMIT,
       // 只读预览另一个会话（GET /git-tree/history）：横幅/说明/入口按钮的纯函数给自测直接打

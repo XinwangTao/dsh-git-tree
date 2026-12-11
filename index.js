@@ -541,8 +541,13 @@ function listSessionDirs(root) {
   let top
   try {
     top = readdirSync(root, { withFileTypes: true })
-  } catch {
-    return { list: [], missing: true }
+  } catch (error) {
+    /* ENOENT = 会话根还不存在：刚装插件 / 这个项目还没跑过会话，是正常初始状态。
+     * 它不是「有会话但读不到」—— 报 missing 会让客户端说「1 个会话目录读不到」，
+     * 等于无中生有。但也不能假装一切正常：用 rootAbsent 单独说明「目录还没建」。
+     * 其余错误（ENOTDIR 父路径是文件 / EACCES / EPERM …）才是真的读不到，照旧记 missing。 */
+    if (error && error.code === 'ENOENT') return { list: [], missing: false, rootAbsent: true }
+    return { list: [], missing: true, rootAbsent: false }
   }
   const list = []
   for (const entry of top) {
@@ -565,7 +570,7 @@ function listSessionDirs(root) {
       list.push(makeSession(sub.name, entry.name, sessionDir, sessionFiles(sessionDir)))
     }
   }
-  return { list, missing: false }
+  return { list, missing: false, rootAbsent: false }
 }
 
 /** 第一条 user/message 的文本前 80 字；取不到就给 null（不编标题）。 */
@@ -1480,7 +1485,7 @@ export function resetSessionsCache() {
 }
 
 async function scanSessions(root) {
-  const { list, missing } = listSessionDirs(root)
+  const { list, missing, rootAbsent } = listSessionDirs(root)
   list.sort((a, b) => (b.mtime - a.mtime) || a.id.localeCompare(b.id))
   const total = list.length
   const truncated = total > SESSIONS_LIMIT
@@ -1488,7 +1493,8 @@ async function scanSessions(root) {
   /* 即使本机没有 zstd 也要跑 enrich：纯 .jsonl 会话本来就不需要解压，照样能统计。
    * 含 .zstd 的会话由 measureSession 自己降级为 null，partial 仍会如实为 true。 */
   const partial = await enrichSessions(top, SESSIONS_BUDGET_MS)
-  return { root, missing, total, truncated, partial, all: list, sessions: top }
+  // rootAbsent 就是「会话根还不存在」：ENOENT 才为 true，其余错误仍走 missing。
+  return { root, missing, rootAbsent: rootAbsent === true, total, truncated, partial, all: list, sessions: top }
 }
 
 async function sessionsSnapshot() {
@@ -1742,6 +1748,10 @@ export function apply(ctx) {
           // 列目录时读不到的项数。listSessionDirs 现在只把「根整个读不了」记成 true，
           // 这里统一成整数（读不到根 = 1 项），协议里 missing 是计数不是布尔。
           missing: value.missing === true ? 1 : (Number.isInteger(value.missing) ? value.missing : 0),
+          /* 会话根还不存在（全新用户 / 这个项目从没跑过会话）：missing=0 + rootAbsent=true 才说得对，
+           * 客户端可以显示「还没有会话」而不是「读不到」。老 Host 没有这个键 → 客户端按 false 处理，
+           * 与现有行为一致；这里也强制成布尔，不把 undefined 漏给客户端。 */
+          rootAbsent: value.rootAbsent === true,
           scanned: countScanned(value.all), // 本次真统计出数字的会话数
           truncated: value.truncated,
           partial: value.partial,
@@ -1759,6 +1769,7 @@ export function apply(ctx) {
           root,
           total: 0,
           missing: 0,
+          rootAbsent: false, // 扫盘本身抛错 ≠ 目录不存在；不借这个键掩盖真错误
           scanned: 0,
           truncated: false,
           partial: true,

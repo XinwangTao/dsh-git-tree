@@ -901,6 +901,67 @@ ok('offset 作用在筛选后的清单上：q=name 只剩 1 条，offset=1 → �
   && offFiltered.body.hasMore === false,
   JSON.stringify({ n: idsOf(offFiltered.body).length, total: offFiltered.body.total }))
 
+// ===== 全新用户的假报错：会话根不存在（ENOENT）不是「读不到」 =====
+/* 刚装插件 / 这个项目从没跑过会话时，会话根目录根本还不存在（readdirSync 抛 ENOENT）。
+ * 旧实现把所有错误一律记成 missing:true，于是 /sessions 回 missing:1，
+ * 客户端显示「1 个会话目录读不到」—— 暗示有会话但读不到，实际是目录还没建。
+ * 这里造三种根，把「不存在」与「真错误」钉开（ENOTDIR / EACCES 这类才该报 missing）：
+ *   ABSENT_ROOT  不建（ENOENT）          → missing=0 / rootAbsent=true
+ *   EMPTY_ROOT   建空目录（不报错）      → missing=0 / rootAbsent=false
+ *   FILE_ROOT    根写成普通文件（ENOTDIR）→ missing>=1（真错误照报）/ rootAbsent=false */
+const ABSENT_ROOT = join(FIXTURE_DIR, 'sessions-absent')
+const EMPTY_ROOT = join(FIXTURE_DIR, 'sessions-emptyroot')
+const FILE_ROOT = join(FIXTURE_DIR, 'sessions-as-file')
+rmSync(ABSENT_ROOT, { recursive: true, force: true }) // 上轮崩溃可能留下同名的
+rmSync(EMPTY_ROOT, { recursive: true, force: true })
+rmSync(FILE_ROOT, { recursive: true, force: true })
+mkdirSync(EMPTY_ROOT, { recursive: true })
+writeFileSync(FILE_ROOT, 'not a directory\n', 'utf8') // 让 readdirSync 抛 ENOTDIR
+
+process.env.GITTREE_SESSIONS_ROOT = ABSENT_ROOT
+mod.resetSessionsCache()
+const absentRes = await call('/git-tree/sessions')
+const absentRootBody = absentRes.body || {}
+ok('全新用户：会话根不存在 → missing=0（不是 1）且 rootAbsent=true',
+  absentRes.status === 200 && absentRootBody.missing === 0 && absentRootBody.rootAbsent === true,
+  JSON.stringify({ status: absentRes.status, missing: absentRootBody.missing, rootAbsent: absentRootBody.rootAbsent }))
+ok('全新用户：total=0 / scanned=0 / sessions=[]（0 个会话就是 0，不是 null 也不是 1）',
+  absentRootBody.total === 0 && absentRootBody.scanned === 0
+  && Array.isArray(absentRootBody.sessions) && absentRootBody.sessions.length === 0,
+  JSON.stringify({ total: absentRootBody.total, scanned: absentRootBody.scanned, n: (absentRootBody.sessions || []).length }))
+ok('全新用户：truncated/partial/hasMore 全 false（没有清单就没有下一页）',
+  absentRootBody.truncated === false && absentRootBody.partial === false && absentRootBody.hasMore === false,
+  JSON.stringify({ truncated: absentRootBody.truncated, partial: absentRootBody.partial, hasMore: absentRootBody.hasMore }))
+
+process.env.GITTREE_SESSIONS_ROOT = EMPTY_ROOT
+mod.resetSessionsCache()
+const emptyRootRes = await call('/git-tree/sessions')
+const emptyRoot = emptyRootRes.body || {}
+ok('会话根存在但为空：missing=0 且 rootAbsent=false（空 ≠ 不存在）',
+  emptyRootRes.status === 200 && emptyRoot.missing === 0 && emptyRoot.rootAbsent === false,
+  JSON.stringify({ missing: emptyRoot.missing, rootAbsent: emptyRoot.rootAbsent }))
+ok('会话根存在但为空：total=0 / sessions=[]',
+  emptyRoot.total === 0 && (emptyRoot.sessions || []).length === 0,
+  JSON.stringify({ total: emptyRoot.total, n: (emptyRoot.sessions || []).length }))
+
+process.env.GITTREE_SESSIONS_ROOT = FILE_ROOT
+mod.resetSessionsCache()
+const fileRootRes = await call('/git-tree/sessions')
+const fileRoot = fileRootRes.body || {}
+ok('根路径是文件（ENOTDIR）：missing>=1（真错误必须报，没被 ENOENT 特判吞掉）',
+  fileRootRes.status === 200 && Number.isInteger(fileRoot.missing) && fileRoot.missing >= 1,
+  JSON.stringify({ missing: fileRoot.missing, rootAbsent: fileRoot.rootAbsent }))
+ok('根路径是文件（ENOTDIR）：rootAbsent=false（不混进「目录还不存在」这一档）',
+  fileRoot.rootAbsent === false, JSON.stringify({ rootAbsent: fileRoot.rootAbsent }))
+
+// 还原：正常有会话的根不得被新键误报成 true
+process.env.GITTREE_SESSIONS_ROOT = BURN_ROOT
+mod.resetSessionsCache()
+const rootBackRes = await call('/git-tree/sessions')
+ok('正常有会话的根：rootAbsent=false 且 missing=0（不是所有根都点亮这个键）',
+  rootBackRes.body.rootAbsent === false && rootBackRes.body.missing === 0,
+  JSON.stringify({ rootAbsent: rootBackRes.body.rootAbsent, missing: rootBackRes.body.missing }))
+
 // ===== burn 的「不伪造 0」：三项统计全 null 必须返回 null =====
 // 65) 空目录会话三项统计全 null → burn 必须是 null。给 0 等于谎报「这个会话最轻」。
 const emptyRow = (bd.sessions || []).find(s => s.id === 'burn-empty') || {}

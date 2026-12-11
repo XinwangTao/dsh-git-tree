@@ -1033,7 +1033,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 265;
+const EXTRA_TOTAL = 271;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4889,6 +4889,105 @@ testExtra('265 渲染 smoke 两半都没变不打扰', () => {
   assert.ok(d, '「两半都没变」会话的 lastDiag 没被写入');
   assert.strictEqual(d.staleKind, null, '不提示时 lastDiag.staleKind 应为 null');
   assert.strictEqual(d.staleVersion, null, '不提示时 lastDiag.staleVersion 应为 null');
+});
+
+/* ===== 266–271：全新用户「还没有会话」不是假报错（Host 的 rootAbsent 契约）=====
+ * 实测：全新用户（会话根目录根本不存在）时 /sessions 返回 missing:1，客户端于是说
+ * 「1 个会话目录读不到（不是 0 个会话）」—— 让刚装插件的人去找一个不存在的权限问题。
+ * v1.32.0 起 Host 用 rootAbsent:true 表示「目录还不存在」＝正常起点；真错误（ENOTDIR /
+ * EACCES）仍然 missing >= 1。老 Host 没有 rootAbsent 键 → 必须与升级前逐字一致。
+ */
+
+/* 266 rootAbsent:true ＝全新用户 → 说「还没有会话」，且绝不出现「读不到」 */
+testExtra('266 rootAbsent 是正常起点，不说读不到', () => {
+  const fresh = { total: 0, missing: 0, scanned: 0, sessions: [], partial: false, rootAbsent: true };
+  const zh = X.sessionsEmptyNotice(fresh, 'zh');
+  assert.strictEqual(zh.kind, 'noRoot', 'rootAbsent 应判成 noRoot，实际 ' + zh.kind);
+  assert.ok(zh.text.indexOf('还没有会话') >= 0, 'zh 文案应说「还没有会话」: ' + zh.text);
+  assert.ok(zh.text.indexOf('读不到') < 0, 'zh 全新用户不许出现「读不到」: ' + zh.text);
+  const en = X.sessionsEmptyNotice(fresh, 'en');
+  assert.strictEqual(en.kind, 'noRoot', 'en 也应判成 noRoot，实际 ' + en.kind);
+  assert.ok(/no sessions yet/i.test(en.text), 'en 文案应说 No sessions yet: ' + en.text);
+  assert.ok(en.text.toLowerCase().indexOf('could not be read') < 0,
+    'en 全新用户不许说 could not be read: ' + en.text);
+  // 未知语言按 zh 兜底（与 t() 同一规矩）
+  assert.strictEqual(X.sessionsEmptyNotice(fresh, 'fr').text, zh.text);
+});
+
+/* 267 老 Host（没有 rootAbsent 键）+ missing:1 → 仍是「读不到」那一句（向后兼容） */
+testExtra('267 老 Host 缺 rootAbsent 仍说读不到', () => {
+  const broken = { total: 0, missing: 1, scanned: 0, sessions: [], partial: false };
+  const zh = X.sessionsEmptyNotice(broken, 'zh');
+  assert.strictEqual(zh.kind, 'missing', '真错误应判成 missing，实际 ' + zh.kind);
+  assert.ok(zh.text.indexOf('读不到') >= 0, 'zh 真错误仍要说读不到: ' + zh.text);
+  assert.strictEqual(zh.text, X.t('zh', 'sessionsMissing', { n: 1 }), '必须还是升级前那一句');
+  const en = X.sessionsEmptyNotice(broken, 'en');
+  assert.strictEqual(en.kind, 'missing');
+  assert.ok(en.text.toLowerCase().indexOf('could not be read') >= 0,
+    'en 真错误仍要说 could not be read: ' + en.text);
+});
+
+/* 268 rootAbsent 与 missing 同时为真 → 以 rootAbsent 为准（本次要修的假报错） */
+testExtra('268 rootAbsent 优先于 missing', () => {
+  const both = { total: 0, missing: 1, scanned: 0, sessions: [], partial: false, rootAbsent: true };
+  ['zh', 'en'].forEach((lang) => {
+    const n = X.sessionsEmptyNotice(both, lang);
+    assert.strictEqual(n.kind, 'noRoot', lang + ' 应判成 noRoot，实际 ' + n.kind);
+    assert.strictEqual(n.text, X.sessionsEmptyNotice({ rootAbsent: true }, lang).text,
+      lang + ' 混进 missing 不该改变这句话');
+    assert.ok(lang === 'zh'
+      ? n.text.indexOf('读不到') < 0
+      : n.text.toLowerCase().indexOf('could not be read') < 0,
+    lang + ' rootAbsent 时不许再显示「读不到」: ' + n.text);
+  });
+});
+
+/* 269 坏形状不当真：字符串 'true' / 数字 1 都不等于布尔 true */
+testExtra('269 坏形状的 rootAbsent 不当真', () => {
+  ['true', '1', 1, 'yes', null, undefined].forEach((bad) => {
+    const noMissing = X.sessionsEmptyNotice({ total: 0, missing: 0, rootAbsent: bad }, 'zh');
+    assert.strictEqual(noMissing.kind, 'empty', 'rootAbsent=' + String(bad) + ' 被当成了全新用户');
+    assert.strictEqual(noMissing.text, X.t('zh', 'sessionsEmpty'), '坏形状应退回原来的「没有会话」');
+    const withMissing = X.sessionsEmptyNotice({ total: 0, missing: 2, rootAbsent: bad }, 'zh');
+    assert.strictEqual(withMissing.kind, 'missing', 'rootAbsent=' + String(bad) + ' 吞掉了真错误');
+  });
+  // 非对象 / 完全没有信息：退回「没有会话」，不抛
+  [null, undefined, 42, 'x', []].forEach((junk) => {
+    const n = X.sessionsEmptyNotice(junk, 'zh');
+    assert.strictEqual(n.kind, 'empty', String(junk) + ' 应退回 empty');
+    assert.strictEqual(n.text, X.t('zh', 'sessionsEmpty'));
+  });
+});
+
+/* 270 中英两套新键齐备，且不与「没有会话 / 读不到」共用一句话 */
+testExtra('270 sessionsNoRoot 中英齐备且语义独立', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    const v = table.sessionsNoRoot;
+    assert.ok(typeof v === 'string' && v.trim().length > 0, lang + ' 缺少非空文案键 sessionsNoRoot');
+    assert.notStrictEqual(v, table.sessionsEmpty, lang + ' 不许复用 sessionsEmpty（语义不同）');
+    assert.notStrictEqual(v, table.sessionsMissing, lang + ' 不许复用 sessionsMissing');
+    assert.ok(v.indexOf('{n}') < 0, lang + ' 全新用户没有数字可插，文案不该带 {n}: ' + v);
+  });
+  assert.ok(X.STRINGS.zh.sessionsNoRoot.indexOf('还没有会话') >= 0,
+    'zh 文案要表明这是正常起点: ' + X.STRINGS.zh.sessionsNoRoot);
+  assert.ok(X.STRINGS.zh.sessionsNoRoot.indexOf('读不到') < 0,
+    'zh 文案不许暗示读不到: ' + X.STRINGS.zh.sessionsNoRoot);
+  assert.ok(/no sessions yet/i.test(X.STRINGS.en.sessionsNoRoot),
+    'en 文案要表明这是正常起点: ' + X.STRINGS.en.sessionsNoRoot);
+  assert.ok(X.STRINGS.en.sessionsNoRoot.toLowerCase().indexOf('could not') < 0,
+    'en 文案不许暗示读不到: ' + X.STRINGS.en.sessionsNoRoot);
+});
+
+/* 271 total === 0 且非 rootAbsent → 仍是原来的「没有会话」（别把新话术撒给所有人） */
+testExtra('271 扫到目录但没有会话仍是「没有会话」', () => {
+  const empty = { total: 0, missing: 0, scanned: 0, sessions: [], partial: false, rootAbsent: false };
+  ['zh', 'en'].forEach((lang) => {
+    const n = X.sessionsEmptyNotice(empty, lang);
+    assert.strictEqual(n.kind, 'empty', lang + ' 应判成 empty');
+    assert.strictEqual(n.text, X.t(lang, 'sessionsEmpty'), lang + ' 必须是升级前的那句');
+    assert.notStrictEqual(n.text, X.t(lang, 'sessionsNoRoot'), lang + ' 不许把全新用户的话术撒给已有目录的人');
+  });
 });
 
 if (extraFailures.length) {
