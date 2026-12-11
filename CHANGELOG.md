@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.51.0] - 2026-12-12
+
+这一版新增一个**排序维度** `outputInputRatio`（输出/输入 token，`output / input tokens`）：输出 token 总数 ÷ 输入 token 总数。同样是 5 万输入 token，有的会话只回 373 个输出（几乎只在读），有的回 5.6 万（写得比读的还多）—— 已发布的指标里没有一条回答「这个会话到底是在读还是在写」。它**刻意用 3 位小数**（本仓库其它比值都是 2 位）：最小值 `0.006` 在 2 位下会被改写成 `0.01`。
+
+### Added
+
+- **新字段 `outputInputRatio` = 输出 token 总数 ÷ 输入 token 总数**（`index.js` 的 `outputInputRatioOf`）：**3 位小数**；`totalInputTokens <= 0`（分母无定义）或 `totalOutputTokens <= 0`（没有输出就没有这个比值，**不当 0**）一律 `null` —— **绝不填 0 或 Infinity**；除法之后还有一行 `Number.isFinite` 双保险（`JSON.stringify(Infinity)` 是 `null`，漏出去的症状是「静默变成 `null`」，极难查）。分子分母复用 `makeCounter` 的**同一趟**流式扫描，**零额外读盘**。
+- **补齐 `outputTokens` 的累加**：此前 `makeCounter` 只累加 `data.usage.inputTokens`，这一版在同一处补上 `data.usage.outputTokens`（缺字段 / 字符串一律跳过，不当 0 记账）—— **所以这个指标只在当前版本起有效**。
+- **`SESSION_SORT_KEYS` 从 11 个变 12 个**：`sort=outputInputRatio` 可排，`null` 与其他被比较字段一致排末尾（`desc` / `asc` 都是）。Host 与客户端两份表必须逐字一致，由 278 号断言强制。
+- **客户端下拉框新增一项「输出/输入 token」（en `output / input tokens`）**：标签只描述、不评价 —— 刻意没有用「话多」「啰嗦」「高效」「产出比」，因为**比值低不代表坏**（读长文档后写简短结论，可能正是对的）。
+- **`docs/APPS.md` 新增「`outputInputRatio`：这个会话是在读还是在写」一节**：口径、两类 `null`、Infinity 双保险、与相邻指标的区别表，以及实测分布（覆盖率 99.7%、484 个不同取值、众数 0.8%、范围 0.006 ~ 1.14、p10 / p50 / p90 = 0.146 / 0.346 / 0.536）。
+- **`docs/ARCHITECTURE.md` 新增第 58 节「精度要匹配被测量，不是越高越好」**：为什么这个量用 3 位小数，以及「同一个精度对小值是改写、对大值是无损」「位数取决于分布，不取决于惯例」这两条判断。
+
+### Changed
+
+- **`docs/APPS.md` 的排序键表从「共 11 个」改成「共 12 个」**，并把 `outputInputRatio` 补进那张表；`sessions[]` 投影那一行补上这个字段、它的口径指针，以及「会话行上不显示数值」这条现状。
+- **只改文档**：本节只动 `docs/APPS.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md` 三个文件。`client.js` / `index.js` / `test/apps-host.mjs` 的改动是实现方的；`README.md` / `package.json` / `scripts/*` / `test/*` 一行未动。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `[1/6]`–`[6/6]` 六类判据全 `PASS`，`RESULT=passed`，失败 0 条 / 警告 0 条，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 三关全过、悬空 0，exit 0（新增第 58 节后重跑仍全绿）。
+- `[1.51.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/APPS.md` 含 `outputInputRatio` 且不再出现「共 11 个」；`docs/ARCHITECTURE.md` 含「精度要匹配被测量」（三条 `node -e`，各 exit 0）。
+- **本节不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`；host 337 ok / client 337/337 这类断言结论由实现方负责，本节不代为声明。
+
+### 已知限制
+
+- **`outputTokens` 的累加是这一版才补的**（此前只累加 `inputTokens`），所以这个指标**只在当前版本起有效**，更早版本没有分子。
+- **比值低不代表坏**：读长文档后写简短结论，本来就是低比值。标签只描述「输出 ÷ 输入」，不带任何评价词。
+- **它不区分「输出短是因为答得精炼」还是「因为没干活」**：两者数值可能一样，需要配合 `eventsPerCall` 一起看。
+- **会话行不显示这个数**：目前只有排序入口，行上没有格子（字段在投影里有值，界面没有渲染）。同第 49 节「字段有值 ≠ 字段可见」。
+
 ## [1.50.0] - 2026-12-12
 
 这一版新增一个**排序维度** `tokenInputPerEvent`（每事件输入 token，`input tokens per event`）：输入 token 总数 ÷ 事件数。同样是 1000 个事件，有的会话每个只花 300 输入 token（消息都很短），有的花 3000（每次都在读一大坨上下文）—— **这是「同一件事花了多少上下文」的直接度量**。它是本仓库迄今最独立的量：与已发布指标的最大 |ρ| 只有 **0.0193**（对 `eventsPerCall`），几乎完全正交。
