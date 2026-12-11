@@ -867,6 +867,33 @@ function fakeRuntimeSmoke() {
   const staleDismissedCapture = { nodes: captured.nodes, text: captured.text };
   store.delete('dsh-git-tree:staleDismissed:1.12.1');
 
+  /* (q) 折叠 + 截断同时发生：700 个只读工具（折成 1 行）+ 1200 条 edit（合计 1201 行 > MAX_ROWS）
+   *     → 被切掉的窗口起点那一行其实是 700 条事件，提示文案必须报 700，而不是折叠后的行数 1。
+   *     这是唯一覆盖「UI 取 tree.hiddenEvents」的渲染用例：把 client.js 那行改回 num(truncated)，
+   *     屏幕数字就从 700 掉回 1（数据层的断言仍然是绿的，所以不能只测纯函数）。 */
+  store.set('dsh-git-tree:view.v1', 'tree');
+  store.set('dsh-git-tree:prefs', JSON.stringify({ lang: 'zh' }));
+  const truncNodes = [];
+  for (let i = 0; i < 700; i += 1) truncNodes.push(toolResult(i + 1, 1000 + i, 'read', { path: 'r' + i + '.js' }));
+  for (let i = 0; i < 1200; i += 1) truncNodes.push(toolResult(701 + i, 5000 + i, 'edit', { path: 'e' + i + '.js' }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-trunc',
+    useChat: (selector) => selector({ legacy: { nodes: truncNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const truncCapture = { nodes: captured.nodes, text: captured.text };
+  /* 期望值从同一份节点直接算（面板的 rowCap 与「不传 options」的默认上限一致），
+   * 不写死 700/1 —— 默认上限若调大调小，这里跟着走，不会假红。 */
+  const truncTree = win2.__DSH_GITTREE_DEBUG__.buildRelayTree(truncNodes, [], [], null, [], 'zh');
+  const truncExpect = {
+    hiddenEvents: truncTree.hiddenEvents,
+    truncated: truncTree.truncated,
+    rows: truncTree.rows.length,
+  };
+
   captured.nodes = savedNodes;
   captured.text = savedText;
 
@@ -889,6 +916,7 @@ function fakeRuntimeSmoke() {
     staleCapture: staleCapture, staleDiag: staleDiag,
     noStaleCapture: noStaleCapture, noStaleDiag: noStaleDiag,
     staleDismissedCapture: staleDismissedCapture,
+    truncCapture: truncCapture, truncExpect: truncExpect,
   };
 }
 
@@ -971,7 +999,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 231;
+const EXTRA_TOTAL = 237;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4180,6 +4208,107 @@ testExtra('231 burn：records 权重最大（A > B > C 对应 0.5 > 0.3 > 0.2）
   assert.ok(cmp.burn > tls.burn, 'compactions 项（0.3）应压过 toolCalls 项（0.2）：' + cmp.burn + ' vs ' + tls.burn);
   /* 同一条清单里 records 最高的那个 pressure 反而最低：burn 回答「谁最大最忙」，pressure 回答「谁最吃力」 */
   assert.ok(rec.pressure < cmp.pressure, 'records 多的会话 pressure 应更低：' + rec.pressure + ' vs ' + cmp.pressure);
+});
+
+/* ================= 截断提示数「事件」不数「行」 =================
+ * 折叠（连续 ≥3 个只读工具 → 1 行）与截断叠在一起时，被切掉的那 1 行可能代表上百条事件。
+ * 这里守的是**性质**（事件数 ≥ 行数、无折叠时两者相等），不是具体数字 —— 行数上限随时会调，
+ * 钉死 208/800 之类的数会变成假红。唯一的数字断言是「屏幕上那个数 = tree.hiddenEvents」，
+ * 它取自同一份节点算出来的结果，不是写死的常量。
+ */
+
+/* 232 渲染层：屏幕上报事件数，不报折叠后的行数
+ * 只有这一条覆盖 client.js 里 `num(tree.hiddenEvents, truncated)` 那一行；
+ * 把它改回 `num(truncated)`（旧的错误行为），数据层断言仍然全绿，只有这条会红。 */
+testExtra('232 截断提示按事件计：屏幕上报 hiddenEvents，不是 truncated 行数', () => {
+  const cap = smokeResult && smokeResult.truncCapture;
+  assert.ok(cap, 'smoke 未渲染「折叠 + 截断」会话');
+  const expect = (smokeResult && smokeResult.truncExpect) || {};
+  assert.ok(expect.truncated > 0, '该用例必须发生截断，否则测不到这行文案，实际 truncated=' + expect.truncated);
+  assert.ok(expect.hiddenEvents > expect.truncated,
+    '折叠行代表的事件数应大于被切的行数：' + expect.hiddenEvents + ' vs ' + expect.truncated);
+  const el = cap.nodes.find((n) => n.props && n.props.className === 'gt-trunc');
+  assert.ok(el, '发生截断时应出现 .gt-trunc 提示条');
+  const text = typeof el.props.children === 'string' ? el.props.children : '';
+  const digits = (text.replace(/[,，\s]/g, '').match(/\d+/) || [''])[0];
+  const shown = digits === '' ? NaN : Number(digits);
+  assert.equal(shown, expect.hiddenEvents,
+    '提示应报事件数 ' + expect.hiddenEvents + '，实际报 ' + shown + '（文案：' + text + '）');
+  assert.notEqual(shown, expect.truncated,
+    '提示报成了折叠后的行数 ' + expect.truncated + '，这正是被修的 bug（文案：' + text + '）');
+});
+
+/* 233 折叠 + 截断同时发生：前 5 行里 8 条只读事件被折成 1 行，切掉 2 行 → 事件数远大于行数 */
+testExtra('233 折叠 + 截断：hiddenEvents 计入折叠掉的事件，大于 truncated', () => {
+  const nodes = [];
+  for (let i = 0; i < 8; i += 1) nodes.push(toolResult(i + 1, 1000 + i, 'read', { path: 'r' + i + '.js' }));
+  for (let i = 0; i < 4; i += 1) nodes.push(toolResult(9 + i, 2000 + i, 'edit', { path: 'e' + i + '.js' }));
+  const tree = X.buildRelayTree(nodes, [], [], null, [], 'zh', { maxRows: 3 });
+  assert.equal(tree.rows.length, 3, '只应留 3 行，实际 ' + tree.rows.length);
+  assert.ok(tree.truncated > 0, '该用例必须发生截断，实际 truncated=' + tree.truncated);
+  assert.ok(tree.hiddenEvents >= 8,
+    '被切掉的折叠行代表 8 条事件，hiddenEvents 至少 8，实际 ' + tree.hiddenEvents);
+  assert.ok(tree.hiddenEvents > tree.truncated,
+    'hiddenEvents 应大于 truncated 行数：' + tree.hiddenEvents + ' vs ' + tree.truncated);
+});
+
+/* 234 无折叠 + 截断：每行就是一条事件 → 事件数恒等于行数 */
+testExtra('234 无折叠 + 截断：hiddenEvents 等于 truncated', () => {
+  const nodes = [];
+  for (let i = 0; i < 6; i += 1) nodes.push(toolResult(i + 1, 1000 + i, 'edit', { path: 'e' + i + '.js' }));
+  const tree = X.buildRelayTree(nodes, [], [], null, [], 'zh', { maxRows: 4 });
+  assert.ok(tree.truncated > 0, '该用例必须发生截断，实际 truncated=' + tree.truncated);
+  assert.equal(tree.hiddenEvents, tree.truncated,
+    '无折叠时事件数应等于行数：' + tree.hiddenEvents + ' vs ' + tree.truncated);
+});
+
+/* 235 不截断：一条都没被切掉 → hiddenEvents 必须是 0（折叠行仍留在树上，不算隐藏） */
+testExtra('235 不截断：hiddenEvents 为 0（有折叠行也一样）', () => {
+  const nodes = [];
+  for (let i = 0; i < 6; i += 1) nodes.push(toolResult(i + 1, 1000 + i, 'grep', { pattern: 'x' }));
+  for (let i = 0; i < 2; i += 1) nodes.push(toolResult(7 + i, 2000 + i, 'edit', { path: 'e' + i + '.js' }));
+  const tree = X.buildRelayTree(nodes, [], [], null, [], 'zh', { maxRows: 100 });
+  assert.equal(tree.truncated, 0, '该用例不该截断，实际 truncated=' + tree.truncated);
+  assert.equal(tree.hiddenEvents, 0, '没截断就不该有隐藏事件，实际 ' + tree.hiddenEvents);
+  assert.ok(tree.rows.some((row) => row.foldedCount > 1), '前提：这棵树里确实有折叠行');
+});
+
+/* 236 恒等式：折叠只合行、不会凭空多出事件 —— 任何组合下 hiddenEvents >= truncated，
+ * 且 truncated=0 时 hiddenEvents 恰好为 0（不许用「行数」冒充事件数把 0 变成别的数）。 */
+testExtra('236 hiddenEvents 恒 >= truncated（多组折叠/截断组合）', () => {
+  const cases = [];
+  for (const reads of [0, 3, 8]) {
+    for (const edits of [1, 4, 9]) {
+      for (const cap of [1, 2, 5, 50]) cases.push([reads, edits, cap]);
+    }
+  }
+  cases.forEach((c) => {
+    const nodes = [];
+    for (let i = 0; i < c[0]; i += 1) nodes.push(toolResult(i + 1, 1000 + i, 'read', { path: 'r' + i + '.js' }));
+    for (let i = 0; i < c[1]; i += 1) nodes.push(toolResult(100 + i, 2000 + i, 'edit', { path: 'e' + i + '.js' }));
+    const tree = X.buildRelayTree(nodes, [], [], null, [], 'zh', { maxRows: c[2] });
+    const tag = '（reads=' + c[0] + ', edits=' + c[1] + ', maxRows=' + c[2] + '）';
+    assert.ok(tree.hiddenEvents >= tree.truncated,
+      'hiddenEvents 不应小于 truncated：' + tree.hiddenEvents + ' vs ' + tree.truncated + tag);
+    if (tree.truncated === 0) assert.equal(tree.hiddenEvents, 0, '没截断时必须为 0，实际 ' + tree.hiddenEvents + tag);
+    assert.equal(tree.rows.length, Math.min(tree.rows.length, c[2]), '行数不该超过上限' + tag);
+  });
+});
+
+/* 237 对外暴露的 foldedCount：折叠行 = 原始 run 长度，未折叠行 = 1（UI 之外也读得到） */
+testExtra('237 foldedCount：折叠行等于原始 run 长度，未折叠行为 1', () => {
+  const nodes = [];
+  for (let i = 0; i < 5; i += 1) nodes.push(toolResult(i + 1, 1000 + i, 'glob', { pattern: '*.js' }));
+  for (let i = 0; i < 2; i += 1) nodes.push(toolResult(6 + i, 2000 + i, 'edit', { path: 'e' + i + '.js' }));
+  const tree = X.buildRelayTree(nodes, [], [], null, [], 'zh', { maxRows: 100 });
+  assert.equal(tree.rows.length, 3, '5 个只读折成 1 行 + 2 条 edit = 3 行，实际 ' + tree.rows.length);
+  assert.equal(tree.rows[0].glyph, 'review', '首行应是折叠出的 review 行，实际 ' + tree.rows[0].glyph);
+  assert.equal(tree.rows[0].foldedCount, 5, '折叠行应代表 5 条事件，实际 ' + tree.rows[0].foldedCount);
+  assert.deepEqual(tree.rows.slice(1).map((row) => row.foldedCount), [1, 1],
+    '未折叠行的 foldedCount 必须是 1');
+  // 只有 2 个只读工具时不该折叠（< 3 条），每条各自成行
+  const two = X.buildRelayTree(nodes.slice(0, 2), [], [], null, [], 'zh', { maxRows: 100 });
+  assert.deepEqual(two.rows.map((row) => row.foldedCount), [1, 1], '不足 3 条不该折叠');
 });
 
 if (extraFailures.length) {

@@ -2781,6 +2781,8 @@
         Object.keys(head).forEach(function (k) { merged[k] = head[k]; });
         merged.glyph = 'review';
         merged.title = tr('rowReview', { count: run.length });
+        /* 这一行代表几条事件：N 条原始行被合成 1 行，截断提示要报的是事件数不是行数 */
+        merged.__foldedCount = run.length;
         merged.detail = oneLine(run.map(function (r) { return r.title; }).join(' · '), 160);
         folded.push(merged);
       } else {
@@ -2805,6 +2807,7 @@
      * 但绝不把一次派发（fork→任务→结果→merge）切开 ---- */
     let rows = folded;
     let truncated = 0;
+    let hiddenEvents = 0;
     if (rows.length > rowCap) {
       let cut = rows.length - rowCap;
       // 同一 callId 的行属于同一次派发：窗口起点落在组内，就把起点前移到组首
@@ -2827,6 +2830,10 @@
         }
       }
       truncated = cut;
+      /* 事件数 ≠ 行数：被切掉的前 cut 行里，合并行各代表 run.length 条原始事件
+       * （700 个只读工具折成 1 行 → 行数报 1，事件数是 700）。标签承诺「事件」，就得数事件。 */
+      hiddenEvents = 0;
+      for (let i = 0; i < cut; i += 1) hiddenEvents += (folded[i].__foldedCount || 1);
       rows = folded.slice(cut);
     }
 
@@ -2885,6 +2892,9 @@
         glyph: d.glyph,
         title: d.title,
         detail: d.detail || '',
+        /* 这行代表几条事件（1 = 未折叠；合并行 = 原始 run 长度）。对外用不带下划线的名字，
+         * 自测脚本靠它验「折叠行的计数等于原始 run 长度」。 */
+        foldedCount: d.__foldedCount || 1,
         name: d.name || '',
         isError: d.isError === true,
         running: d.running === true,
@@ -2954,7 +2964,8 @@
     });
 
     return {
-      rows: out, lanes: lanes, truncated: truncated, compactions: compactions,
+      rows: out, lanes: lanes, truncated: truncated, hiddenEvents: hiddenEvents,
+      compactions: compactions,
       compactTokens: compactTokens, history: history,
       /* 压缩节奏的两个数据源（纯新增键，rows / lanes 结构不动）：
        * compactionSeqs 给算法（升序 seq）；compactionMarks 给火花线（seq + 该次切掉的 tokens）。 */
@@ -4137,6 +4148,10 @@
           const lanes = recentView ? recentView.lanes : fullLanes;
           const hiddenLanes = recentView ? recentView.hiddenLanes : 0;
           const truncated = tree.truncated || 0;
+          /* 「已折叠更早的 N 个事件」承诺的是事件数：被折叠的合并行各代表 N 条原始事件，
+           * tree.truncated 只是折叠后的行数（内部/向后兼容仍保留）。老缓存没有该键时回退行数，
+           * 绝不能显示成 0 让提示凭空消失。 */
+          const hiddenEvents = num(tree.hiddenEvents, truncated);
           const compactions = tree.compactions || 0;
           // 窗口内压缩合计切掉的 token（老 Host 不带 tokens 时恒为 0 → 底部整条不出现）
           const compactTokens = num(tree.compactTokens, 0);
@@ -5900,7 +5915,7 @@
             // 折叠提示只在没有 history-hint 顶替时出现（重会话降档已有「行数上限」说明，别重复）
             sessionsOpen || !showTrunc
               ? null
-              : h('div', { className: 'gt-trunc' }, tt('truncOlder', { count: truncated })),
+              : h('div', { className: 'gt-trunc' }, tt('truncOlder', { count: hiddenEvents })),
             // 会话视图不渲染事件树（省掉全部行 DOM 与画布），切回来还是原来那棵树
             sessionsOpen
               ? h('div', { className: 'gt-body gt-body-sessions' }, sessionsEl)
