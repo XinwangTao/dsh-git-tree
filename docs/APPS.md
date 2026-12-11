@@ -221,7 +221,7 @@
 - `source` 是 `user` / `example` / `none`；`error` 是最近一次解析错误（正常为 `null`）。
 - `/git-tree/health` 的 `version` 读自 `package.json`，读不到时为 `null`；`count` 是本次快照的条目数。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
-- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。
+- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。
 - `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。响应还带 `turns`：这个会话**每一轮花了多久**（可配对的回合数、中位 / 最长 / 最短单轮、会话跨度），形状与 `null` 条件见下节「`/git-tree/stats` 的 `turns`」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
@@ -354,7 +354,7 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
-| `sort` | `burn` | 排序键：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` |
+| `sort` | `burn` | 排序键：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` |
 | `order` | `desc` | `desc` 大的在前、`asc` 小的在前 |
 | `limit` | 200 | 本次最多返回多少个会话（夹在 1–200 之间，超出上限按 200）；上限与扫盘统计上限 `SESSIONS_LIMIT = 200` 一致 —— 超出这个范围的行没有统计，返回它们只会堆出一片 `burn: null`；被截断时 `truncated` 为 `true` |
 | `q` | 空 | 对 `title` 与 `id` 做**不区分大小写**的子串匹配 |
@@ -369,7 +369,22 @@ burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions
 
 - 权重对应三种「烧」：`records`（0.5）上下文消耗、`compactions`（0.3）压缩压力、`toolCalls`（0.2）工作量。
 - 三项统计（`records` / `compactions` / `toolCalls`）**全为 `null`** 时，`burn` 直接返回 `null`（未统计），**不按 0 计** —— 拿不到就报 `null`，这是本仓库从 1.3.0 起的原则，`records` 的 `null` 与它同源。只有部分为 `null` 时，该项按 **0** 计入，其余照常算分；三个分母按**本次扫描到的全部会话**取最大值，不是按 `limit` 之后的那一页 —— 否则同一个会话的 `burn` 会随 `limit` 变化。
-- 排序时被比较字段为 `null` 的行**一律排在末尾**（不论 `desc` 还是 `asc`）：`null` 的含义是「没算出来」，不是「很轻」，排进比较里等于把「未知」当成「0」。按 `burn` 排时，`burn` 为 `null` 的行同样排末尾（`desc` / `asc` 都是）—— 三项统计全空的会话就是这一类，它的 `burn` 自己为 `null`，不再靠 `records` 特判；`mtime` / `bytes` 扫盘时必有值，不会 `null`。
+- 排序时被比较字段为 `null` 的行**一律排在末尾**（不论 `desc` 还是 `asc`）：`null` 的含义是「没算出来」，不是「很轻」，排进比较里等于把「未知」当成「0」。按 `burn` 排时，`burn` 为 `null` 的行同样排末尾（`desc` / `asc` 都是）—— 三项统计全空的会话就是这一类，它的 `burn` 自己为 `null`，不再靠 `records` 特判；`mtime` / `bytes` 扫盘时必有值，不会 `null`。按 `pressure` 排同理：`records` 为 `null` 或 `0` 的行没有 `pressure`，也排末尾。
+
+### 为什么不用压缩次数直接排
+
+`compactions` 是**绝对次数**，会被会话长度污染：同一个习惯下，说得越久压缩越多，这本身不说明「更吃力」。实测本机四个会话，两个量给出的名次完全不是一回事：
+
+| 会话 | 记录 | 压缩 | 每千条压缩 | `burn` | `burn` 名次 |
+| --- | --- | --- | --- | --- | --- |
+| PCB挂件 | 6679 | 562 | **84.1** | 53 | **第 5** |
+| 19ddb793 | 12604 | 439 | 34.8 | 70 | 第 4 |
+| 视频账号矩阵 | 16879 | 361 | 21.4 | **81** | **第 1** |
+| 贴片机 CLI | 18552 | 37 | 2.0 | 72 | 第 3 |
+
+- **按次数排会读错量级**：562 vs 37 看着差 15 倍，除以各自的记录数之后是 **84.1 vs 2.0**，差 **42 倍** —— 量级完全反过来。
+- **`burn` 回答的是另一个问题**：它是「谁最大最忙」。`0.5*records` 占半壁，最长的会话天然拿高分；PCB挂件的上下文压力是视频账号矩阵的 **4 倍**，`burn` 却把它排第 5。
+- 所以 `sort=pressure` 排的是**每千条记录的压缩次数**，不是原始次数：`pressure = round(compactions / records * 1000 * 10) / 10`。
 
 错误码（`/launch` 失败体统一为 `{ ok: false, code, message }`；图标路由的 404 只有 `{ code: "not-found" }`）：
 
