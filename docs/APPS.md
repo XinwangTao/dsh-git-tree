@@ -211,7 +211,7 @@
 | `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version, repoVersion, stale, sessions }` |
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
-| `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&q=<substring>`（全省略 = `burn` / `desc` / 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, sessions[] }` |
+| `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&offset=<n>&q=<substring>`（全省略 = `burn` / `desc` / 从第 0 条起 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, hasMore, sessions[] }` |
 | `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm, effectiveness, dispatch, turns, calls, callsPerTurn, retries }` |
 | `/git-tree/history` | exact | GET | `?sessionId=<id>&before=<seq>&limit=<n>`（`before` 省略 = 最新一页；`limit` 默认 500、最大 2000） | 200 `{ ok, sessionId, nodes[], nextBefore, hasMore, totalRecords, truncated }` |
 
@@ -225,7 +225,7 @@
 - `/git-tree/health` 的 `stale` 是布尔诊断：`repoVersion` 与 `version` **都非 `null` 且不相等**时为 `true`，否则为 `false`；任一为 `null` 时是 `false` —— 不知道就别喊，误报比不报更伤信任。
 - 为什么要有这两个字段：插件是软链安装的，改了仓库里的文件**不重启 DSH，Host 侧改动就不生效**；只报 `version` 时面板一个字都不会提「需要重启」，用户读了文档、打开面板找不到新功能，只会以为插件坏了。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
-- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。
+- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。`offset` 是本次的翻页起点（只决定从第几条开始发，**不参与** `total` / `truncated` 的计算）；`hasMore` 是布尔，口径为 `offset + 本页实发条数 < 过滤排序后的总数` —— 用**实发条数**算而不是 `limit`，否则最后一页不足 `limit` 时会把「没有下一页」谎报成「还有」；扫盘失败的空清单回 `hasMore: false`，不假装还能翻。
 - `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。响应还带 `turns`：这个会话**每一轮花了多久**（可配对的回合数、中位 / 最长 / 最短单轮、会话跨度），形状与 `null` 条件见下节「`/git-tree/stats` 的 `turns`」。响应还带 `calls` 与 `callsPerTurn`：这个会话**一轮要调用几次工具**（`calls` 是工具调用总数，`callsPerTurn` 是它与可配对回合数之比），类型、口径与 `null` 条件见下节「`/git-tree/stats` 的 `calls` 与 `callsPerTurn`」。响应还带 `retries`：这个会话**重试了几次、每次因为什么**（`total` 重试条数、`kinds` 出现过几种不同的 `failure.code`、`byCode` 按 code 计数），形状、口径与 `null` 条件见下节「`/git-tree/stats` 的 `retries`」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
@@ -392,9 +392,10 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 | `sort` | `burn` | 排序键：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` |
 | `order` | `desc` | `desc` 大的在前、`asc` 小的在前 |
 | `limit` | 200 | 本次最多返回多少个会话（夹在 1–200 之间，超出上限按 200）；上限与扫盘统计上限 `SESSIONS_LIMIT = 200` 一致 —— 超出这个范围的行没有统计，返回它们只会堆出一片 `burn: null`；被截断时 `truncated` 为 `true` |
+| `offset` | 0 | 翻页起点：从**过滤排序后**的第几条开始发。夹在 0–100000 之间；缺省 / 空串 / 负数 / 非数字一律当 **0**（不报 400，与 `limit` 同一套宽容策略）。超出总数时 `slice` 自然给出空数组，仍 200 —— 100000 只是防荒谬值的护栏，不是「最多能翻到这里」 |
 | `q` | 空 | 对 `title` 与 `id` 做**不区分大小写**的子串匹配 |
 
-参数非法**不报错、不返回 400**：未知的 `sort` / `order`、不是正整数的 `limit`、空字符串 `q` 一律回落默认值，HTTP 仍是 200。这条路由是只读清单，没有自己的错误码（`bad-request` / `not-found` 只属于 `/stats` 与 `/history` 的 `sessionId` 校验）。
+参数非法**不报错、不返回 400**：未知的 `sort` / `order`、不是正整数的 `limit`、负数或非数字的 `offset`、空字符串 `q` 一律回落默认值，HTTP 仍是 200。这条路由是只读清单，没有自己的错误码（`bad-request` / `not-found` 只属于 `/stats` 与 `/history` 的 `sessionId` 校验）。
 
 每个会话多一个 `burn`（0–100 的整数；三项统计全为 `null` 时为 `null`，不是 0 分），公式原样如下：
 
@@ -405,6 +406,19 @@ burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions
 - 权重对应三种「烧」：`records`（0.5）上下文消耗、`compactions`（0.3）压缩压力、`toolCalls`（0.2）工作量。
 - 三项统计（`records` / `compactions` / `toolCalls`）**全为 `null`** 时，`burn` 直接返回 `null`（未统计），**不按 0 计** —— 拿不到就报 `null`，这是本仓库从 1.3.0 起的原则，`records` 的 `null` 与它同源。只有部分为 `null` 时，该项按 **0** 计入，其余照常算分；三个分母按**本次扫描到的全部会话**取最大值，不是按 `limit` 之后的那一页 —— 否则同一个会话的 `burn` 会随 `limit` 变化。
 - 排序时被比较字段为 `null` 的行**一律排在末尾**（不论 `desc` 还是 `asc`）：`null` 的含义是「没算出来」，不是「很轻」，排进比较里等于把「未知」当成「0」。按 `burn` 排时，`burn` 为 `null` 的行同样排末尾（`desc` / `asc` 都是）—— 三项统计全空的会话就是这一类，它的 `burn` 自己为 `null`，不再靠 `records` 特判；`mtime` / `bytes` 扫盘时必有值，不会 `null`。按 `pressure` 排同理：`records` 为 `null` 或 `0` 的行没有 `pressure`，也排末尾。
+
+### `truncated` 与 `hasMore` 不是一件事
+
+两个字段都跟「不全」有关，回答的却是不同的问题，最容易混成一句：
+
+| 字段 | 回答什么 | 翻页会改变它吗 |
+| --- | --- | --- |
+| `truncated` | **不是所有会话都有统计**：只有最近 `SESSIONS_LIMIT`（200）个会话会被解压统计，更早的行 `records` / `compactions` / `toolCalls` / `burn` 仍是 `null` | **不会**。翻到第 201 个会话后，它的统计字段依旧是 `null` —— 量不到就是 `null`，不为翻页扩大扫描预算 |
+| `hasMore` | **当前这页之后还有没有行**：还有没发出去的会话（哪怕它没有统计） | 会。最后一页到达时它自己变成 `false` |
+
+所以两个方向都不能反推：`hasMore: false` 不等于「数据齐了」—— 清单里可能还有几百个会话的统计是 `null`；`truncated: true` 也不代表翻不动 —— 那些会话照样能翻出来，只是没有数字。**翻页解决的是「看得见」，不是「有数字」。**
+
+客户端按这个契约在列表底部加了一条页脚「加载更早的会话」：**只有 `hasMore === true` 时才存在**（老 Host 没有这个键 → 按钮根本不出现，行为与改动前完全一致），点一次带 `offset` = 已加载条数再请求一页并按 `id` 去重后追加；Host 说还有、这一页却没涨行时按钮收起并写明原因 —— 不做点了也不涨行的死按钮。这一条对应 v1.19.0 的老规矩：**UI 不承诺做不到的动作**。
 
 ### 为什么不用压缩次数直接排
 
