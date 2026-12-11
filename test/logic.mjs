@@ -969,7 +969,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 192;
+const EXTRA_TOTAL = 196;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3487,6 +3487,65 @@ testExtra('192 .gt-lane-bar 内联 style 不带 opacity', () => {
   const m = /className: 'gt-lane-bar'[\s\S]{0,300}?style: \{([^}]*)\}/.exec(src);
   assert.ok(m, '找不到 .gt-lane-bar 的内联 style');
   assert.ok(!/opacity/i.test(m[1]), '耗时条把透明度写进了内联 style: ' + m[1].trim());
+});
+
+/* ===== 193–196 流动光束：占空比 / 节奏 / 颜色来源 =====
+ * 用户反馈「子 agent 的颜色都淡了」。前一轮修了 4 处透明度折扣；
+ * 剩下的光束是子 agent 运行中的视觉标识，原先 '12 110' 只有 ~10% 占空比：
+ * 450px 的路径上约 44px 有颜色，再叠一层 glow 模糊就只剩几个淡糊块。
+ * 这几条断的是「性质」（占空比 / 周期 / 颜色来源），不是某次运行的魔数。
+ */
+
+/** 流动光线的渲染块：从唯一的 key: b.key 取到 className: 'gt-beam'，只包一条 path。 */
+function beamPathSource() {
+  const at = src.indexOf('key: b.key');
+  assert.ok(at > 0, '找不到流动光线的 key: b.key（源码结构变了？先修断言，别让它空转）');
+  const cls = src.indexOf("className: 'gt-beam'", at);
+  assert.ok(cls > at, '流动光线块里没有 className: gt-beam（锚点取错了？）');
+  return src.slice(at, cls + 30);
+}
+
+/** 从光线路径里读出 dasharray 的「实线段 空档段」两个长度。 */
+function beamDashPair() {
+  const m = /strokeDasharray:\s*'([\d.]+)\s+([\d.]+)'/.exec(beamPathSource());
+  assert.ok(m, "流动光线没有 strokeDasharray，或格式不是 '<a> <b>'");
+  const on = Number(m[1]);
+  const off = Number(m[2]);
+  assert.ok(isFinite(on) && isFinite(off) && on > 0 && off > 0,
+    'dasharray 不是两个正数: ' + m[1] + ' / ' + m[2]);
+  return [on, off];
+}
+
+/* 193 占空比：可见段 / 周期 >= 15%（原先 12/122 ≈ 9.8%） */
+testExtra('193 光束 dasharray 占空比 >= 15%', () => {
+  const pair = beamDashPair();
+  const duty = pair[0] / (pair[0] + pair[1]);
+  assert.ok(duty >= 0.15,
+    '光束占空比只有 ' + (duty * 100).toFixed(1) + '%（应 >= 15%），又会淡成几个糊块');
+});
+
+/* 194 调大占空比不能把流动节奏改坏：周期仍在 90..160 */
+testExtra('194 光束周期仍在 90..160', () => {
+  const pair = beamDashPair();
+  const period = pair[0] + pair[1];
+  assert.ok(period >= 90 && period <= 160,
+    '光束周期 ' + period + ' 跑出 90..160，流动节奏变了');
+});
+
+/* 195 光束颜色取自泳道色：来源对象必须是 color: lane.color，不许写死字面量 */
+testExtra('195 光束颜色取自泳道色而非写死', () => {
+  const m = /beams\.push\(\{[\s\S]{0,200}?\}\)/.exec(src);
+  assert.ok(m, '找不到光束的来源对象 beams.push({...})');
+  assert.ok(/color:\s*lane\.color/.test(m[0]), '光束颜色没取自 lane.color: ' + m[0].trim());
+  assert.ok(!/#[0-9A-Fa-f]{6}/.test(m[0]), '光束来源对象里写死了色值: ' + m[0].trim());
+});
+
+/* 196 光线路径本身也走 b.color，不许回落成固定色 */
+testExtra('196 光束路径 stroke 用 b.color', () => {
+  const m = /stroke:\s*([^,\n]+),/.exec(beamPathSource());
+  assert.ok(m, '找不到光线路径的 stroke');
+  const expr = m[1].trim();
+  assert.ok(/^[A-Za-z_$][\w$]*\.color$/.test(expr), '光束 stroke 不是「<对象>.color」而是 ' + expr);
 });
 
 if (extraFailures.length) {

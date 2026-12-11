@@ -4827,7 +4827,12 @@
             beams.forEach(function (b) {
               items.push(h('path', {
                 key: b.key, d: b.d, stroke: b.color, strokeWidth: 2.2, fill: 'none',
-                strokeLinecap: 'round', strokeDasharray: '12 110',
+                /* 流动光线的可见段长度。原先 '12 110' 只有 10% 占空比 ——
+                 * 450px 的路径上只有 ~44px 有颜色，再叠一层 glow 模糊就只剩几个淡糊块，
+                 * 看起来像"颜色发灰"而不是"有一道光在跑"。
+                 * '22 96' 把占空比提到 ~19%（周期基本不变，仍是流动脉冲），
+                 * 段落数从 3.7 降到 3.8 视觉上几乎无差别，但每段能看清了。 */
+                strokeLinecap: 'round', strokeDasharray: '22 96',
                 filter: 'url(#gt-glow)', className: 'gt-beam',
               }));
             });
