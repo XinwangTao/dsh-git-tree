@@ -2,6 +2,49 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.13.0] - 2026-12-11
+
+这一版修的是**看不见的滞后**：`/git-tree/health` 只报「自己加载时的版本」，从不跟磁盘比一下。
+
+实测了一例：
+
+```text
+磁盘 package.json : 1.12.1
+运行中 /health    : {"version":"1.9.0","source":"example","count":3}
+```
+
+差了 3 个版本 —— v1.10.0 的回合耗时、v1.11.0 的归一化压力、v1.12.x 全都不在运行实例里。面板一个字都不提需要重启：用户读了文档说有新功能，打开面板找不到，只会以为坏了。
+
+根因是 `VERSION` 是模块加载时算出的常量，之后再不重读，也没有任何代码拿它和磁盘现值比较。
+
+### Added
+
+- **`/git-tree/health` 新增 `repoVersion`**：每次请求都现读磁盘 `package.json` 的版本号，读不到为 `null`。
+- **`/git-tree/health` 新增 `stale`**：`repoVersion` 与 `version` **都非 `null` 且不相等**时为 `true`，否则为 `false`；任一为 `null` 时是 `false` —— 不知道就别喊，误报比不报更伤信任。
+- **面板在 `stale === true` 时于工具栏下方显示一条可关闭提示**：「插件已更新到 X，重启 DSH 后生效（当前 Y）」。关闭状态按 `repoVersion` 记键，所以下次真的升到新版本时会重新提示。
+
+### Changed
+
+- **`version` 的语义一个字都没改**：仍然是「加载时的版本」。新字段只是把磁盘现值并排放上去，不改旧字段含义，老结构照读不误。
+- **`docs/APPS.md`**：`/git-tree/health` 的响应说明补 `repoVersion` / `stale`，写清两者与 `version` 的关系、`null` 时的取值，以及动机（插件是软链安装的，不重启 DSH，Host 侧改动不生效）。
+- **`docs/ARCHITECTURE.md` 新增第 21 节「版本不一致：为什么 /health 要报两个版本」**：现象、根因、为什么 `repoVersion` 必须现读、为什么 `null` 时 `stale` 是 `false`、为什么它是布尔诊断而不是指标、关闭记忆为什么按版本号记键。
+- **`package.json` 从 `1.12.1` 升到 `1.13.0`**。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.13.0`；`CHANGELOG.md` 含 `[1.13.0]` 段且位于 `[1.12.1]` 之前；`docs/APPS.md` 含 `repoVersion` 与 `stale`。
+- 文档自检：`git diff -- package.json` 只有 `version` 一行改动，别的键一个没动。
+- 本节只记录文档与版本号的改动。Host 侧两个字段的实现、面板提示的渲染与关闭记忆都属实现侧，不在本节声明，也没有为它们编造截图。
+
+### 已知限制
+
+- **面板提示要浏览器侧刷新才看得到**：面板是一次加载下来的，没有推送通道。Host 侧改了响应结构，也要等页面刷新或重开面板才会拿到新字段。
+- **Host 侧的 `repoVersion` / `stale` 本身要重启后才存在**：升级到 1.13.0 之前跑着的旧实例，`/health` 里根本没有 `stale`，面板也就无从提示。于是有个天然的先后顺序矛盾 —— **「第一次发现不一致」这件事反而要等重启过一次才准**。这个功能真正开始干活，是从下一次跨版本升级起（例如 1.13.0 → 1.14.0）。
+- **`stale` 只比版本号字符串**：同一版本号下改的代码它看不出来（开发时很常见），本地把软链指回旧代码也同样是 `false`。它提醒「该重启了」，不保证「运行的就是磁盘那份」。
+
+---
+
 ## [1.12.1] - 2026-12-11
 
 这一版没有新功能，只有一个修：**测试会覆盖用户的真实配置**。

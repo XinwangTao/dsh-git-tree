@@ -208,7 +208,7 @@
 | 路由 | 注册方式 | 方法 | 请求 | 成功响应 |
 | --- | --- | --- | --- | --- |
 | `/git-tree/apps` | exact | GET | — | 200 `{ apps, source, error }` |
-| `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version, sessions }` |
+| `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version, repoVersion, stale, sessions }` |
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
 | `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&q=<substring>`（全省略 = `burn` / `desc` / 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, sessions[] }` |
@@ -219,7 +219,11 @@
 
 - `/git-tree/apps` 的 `apps[]` **只有展示字段**：`id` / `label` / `color` / `glyph` / `hasIcon` / `kind` / `note` / `projects[]`（每项只有 `id` / `label` / `hasPath`，`hasPath` 恒为 `true`）/ `projectCount`。**不含** `target` / `args` / `cwd` / `icon` 文件名 / 项目 `path`。
 - `source` 是 `user` / `example` / `none`；`error` 是最近一次解析错误（正常为 `null`）。
-- `/git-tree/health` 的 `version` 读自 `package.json`，读不到时为 `null`；`count` 是本次快照的条目数。
+- `/git-tree/health` 的 `count` 是本次快照的条目数。
+- `/git-tree/health` 的 `version` 是**加载时快照**：模块加载那一刻读一次 `package.json`，之后不再重读；读不到为 `null`。这个语义没变。
+- `/git-tree/health` 的 `repoVersion` 是**磁盘现值**：每次请求都现读插件目录的 `package.json`，读不到为 `null`。必须现读 —— 缓存成常量就等于没修，那正是 `version` 停在旧值上的原因（见 `docs/ARCHITECTURE.md` 第 21 节）。
+- `/git-tree/health` 的 `stale` 是布尔诊断：`repoVersion` 与 `version` **都非 `null` 且不相等**时为 `true`，否则为 `false`；任一为 `null` 时是 `false` —— 不知道就别喊，误报比不报更伤信任。
+- 为什么要有这两个字段：插件是软链安装的，改了仓库里的文件**不重启 DSH，Host 侧改动就不生效**；只报 `version` 时面板一个字都不会提「需要重启」，用户读了文档、打开面板找不到新功能，只会以为插件坏了。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
 - `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。
 - `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。响应还带 `turns`：这个会话**每一轮花了多久**（可配对的回合数、中位 / 最长 / 最短单轮、会话跨度），形状与 `null` 条件见下节「`/git-tree/stats` 的 `turns`」。
