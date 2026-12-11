@@ -211,7 +211,7 @@
 | `/git-tree/health` | exact | GET | — | 200 `{ ok: true, source, count, error, version, repoVersion, stale, clientStale, sessions }` |
 | `/git-tree/launch` | exact | POST | `content-type: application/json`；体 `{ id, projectId?, cwd? }`；上限 16 KiB | 200 `{ ok: true, launched: {...} }` |
 | `/git-tree/icon/<id>` | prefix | GET | 路径里只有条目 `id` | 200 图标字节；失败 404 `{ code: "not-found" }` |
-| `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&offset=<n>&q=<substring>`（全省略 = `burn` / `desc` / 从第 0 条起 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, scanned, hasMore, sessions[] }` |
+| `/git-tree/sessions` | exact | GET | `?sort=<key>&order=<desc\|asc>&limit=<n>&offset=<n>&q=<substring>`（全省略 = `burn` / `desc` / 从第 0 条起 200 个会话；结果缓存 30 秒） | 200 `{ ok, root, truncated, partial, total, missing, rootAbsent, scanned, hasMore, sessions[] }` |
 | `/git-tree/stats` | exact | GET | `?sessionId=<id>`（白名单 `[A-Za-z0-9._-]+`） | 200 `{ ok, session, rhythm, effectiveness, dispatch, turns, calls, callsPerTurn, retries }` |
 | `/git-tree/history` | exact | GET | `?sessionId=<id>&before=<seq>&limit=<n>`（`before` 省略 = 最新一页；`limit` 默认 500、最大 2000） | 200 `{ ok, sessionId, nodes[], nextBefore, hasMore, totalRecords, truncated }` |
 
@@ -228,7 +228,7 @@
 - 指纹**算不出来时回退到旧口径**：任一侧 hash 为 `null`（文件被删 / 读不到 / 不是普通文件）→ 退回「`repoVersion` 与 `version` 都非 `null` 且不相等」。**不报 `false`** —— `false` 是一个断言（「不用重启」），没有证据时下这个断言，与旧实现误报属于同一类错误：都在替用户下结论。
 - 为什么要有这两个字段：插件是软链安装的，改了仓库里的文件**不重启 DSH，Host 侧改动就不生效**；只报 `version` 时面板一个字都不会提「需要重启」，用户读了文档、打开面板找不到新功能，只会以为插件坏了。
 - `/git-tree/health` 的 `sessions` 是**上一次扫描的缓存摘要** `{ scanned, total, partial }`，没扫过就是 `0 / 0 / false`（health 绝不为它去扫盘）。
-- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。`offset` 是本次的翻页起点（只决定从第几条开始发，**不参与** `total` / `truncated` 的计算）；`hasMore` 是布尔，口径为 `offset + 本页实发条数 < 过滤排序后的总数` —— 用**实发条数**算而不是 `limit`，否则最后一页不足 `limit` 时会把「没有下一页」谎报成「还有」；扫盘失败的空清单回 `hasMore: false`，不假装还能翻。
+- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。`offset` 是本次的翻页起点（只决定从第几条开始发，**不参与** `total` / `truncated` 的计算）；`hasMore` 是布尔，口径为 `offset + 本页实发条数 < 过滤排序后的总数` —— 用**实发条数**算而不是 `limit`，否则最后一页不足 `limit` 时会把「没有下一页」谎报成「还有」；扫盘失败的空清单回 `hasMore: false`，不假装还能翻。`rootAbsent` 是布尔，为 `true` 表示**会话根还不存在**（刚装插件、或这个项目还没跑过会话，列目录报 `ENOENT`），此时 `missing` 恒为 0 —— 它和 `missing` 讲的是两件事，见下节「`rootAbsent` 与 `missing` 不是一件事」。
 - `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。响应还带 `turns`：这个会话**每一轮花了多久**（可配对的回合数、中位 / 最长 / 最短单轮、会话跨度），形状与 `null` 条件见下节「`/git-tree/stats` 的 `turns`」。响应还带 `calls` 与 `callsPerTurn`：这个会话**一轮要调用几次工具**（`calls` 是工具调用总数，`callsPerTurn` 是它与可配对回合数之比），类型、口径与 `null` 条件见下节「`/git-tree/stats` 的 `calls` 与 `callsPerTurn`」。响应还带 `retries`：这个会话**重试了几次、每次因为什么**（`total` 重试条数、`kinds` 出现过几种不同的 `failure.code`、`byCode` 按 code 计数），形状、口径与 `null` 条件见下节「`/git-tree/stats` 的 `retries`」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
@@ -436,6 +436,23 @@ burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions
 所以两个方向都不能反推：`hasMore: false` 不等于「数据齐了」—— 清单里可能还有几百个会话的统计是 `null`；`truncated: true` 也不代表翻不动 —— 那些会话照样能翻出来，只是没有数字。**翻页解决的是「看得见」，不是「有数字」。**
 
 客户端按这个契约在列表底部加了一条页脚「加载更早的会话」：**只有 `hasMore === true` 时才存在**（老 Host 没有这个键 → 按钮根本不出现，行为与改动前完全一致），点一次带 `offset` = 已加载条数再请求一页并按 `id` 去重后追加；Host 说还有、这一页却没涨行时按钮收起并写明原因 —— 不做点了也不涨行的死按钮。这一条对应 v1.19.0 的老规矩：**UI 不承诺做不到的动作**。
+
+### `rootAbsent` 与 `missing` 不是一件事
+
+两个字段都来自「列会话根目录」这一次调用，回答的却是不同的问题：
+
+| 字段 | 回答什么 | 什么会点亮它 |
+| --- | --- | --- |
+| `rootAbsent: true` | 会话根**还不存在** —— 刚装插件、或这个项目还没跑过会话，是**正常初始状态** | 列目录报 `ENOENT` |
+| `missing > 0` | 会话根**存在但读不到** —— **真错误** | `ENOTDIR`（父路径是文件，配置坏了）、`EACCES` / `EPERM`（无权限） |
+
+分界就是 errno：`ENOENT` → `{ missing: 0, rootAbsent: true }`，其余错误照旧记进 `missing`（读不到根记 1 项）。目录存在但为空两条都不点亮：`missing: 0` + `rootAbsent: false`。
+
+为什么非要分开：`missing` 是**计数**，它说不出「这个目录根本还没建」。旧实现把 `ENOENT` 也算进 `missing`，全新用户打开面板看到的是「1 个会话目录读不到（不是 0 个会话）」—— 暗示「你有会话但读不到」，把人引去查一个不存在的权限问题。推理见 `docs/ARCHITECTURE.md` 第 42 节。
+
+客户端按 **`rootAbsent` > `missing` > 空** 的优先级出话（唯一判据是纯函数 `sessionsEmptyNotice`）：`rootAbsent` 为真说「还没有会话记录」，`missing > 0` 说「n 个会话目录读不到」，其余说「没有会话」。两者同时为真时以 `rootAbsent` 为准 —— 目录都不存在，再显示「读不到」就是同一个假报错。
+
+老 Host 的响应里**没有这个键** → 客户端按 `false` 处理，只走 `missing` / 空两条分支，文案与升级前逐字一致；坏形状（字符串 `"true"`、数字 `1`）也不当真，只认布尔 `true`。
 
 ### 为什么不用压缩次数直接排
 

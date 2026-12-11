@@ -2,6 +2,37 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.33.0] - 2026-12-11
+
+全新用户（会话根目录**根本不存在**）第一次打开会话面板，看到的是「1 个会话目录读不到（不是 0 个会话）」。这句在暗示「你有会话但读不到」，实际是「目录还没建」—— 刚装插件、还没跑过对话的人被引去查一个不存在的权限问题。这是 v1.21.0「空白需要被解释」的反面：**错误的解释比不解释更糟**，推理记进架构第 42 节。
+
+### Added
+
+- **`/git-tree/sessions` 新增 `rootAbsent`（布尔）**：为 `true` 表示**会话根目录还不存在**（列目录报 `ENOENT`），是正常初始状态，不是故障。其余错误（`ENOTDIR` / `EACCES` / `EPERM`）照旧记进 `missing` 计数。
+- **客户端新增纯函数 `sessionsEmptyNotice(info, lang)`**：空列表该说哪句话的唯一判据，按 **`rootAbsent` > `missing` > 空** 的优先级出话，中英各一套。`rootAbsent === true` → 「还没有会话记录。在这里跑一次对话就会出现。」；`missing > 0` → 「n 个会话目录读不到（不是 0 个会话）」；其余 → 「没有会话」。
+- **`docs/ARCHITECTURE.md` 新增第 42 节「错误的解释比不解释更糟」**：四种目录状态与 `err.code` 的对照表、与第 31 节「空白需要被解释」的镜像关系、为什么「不存在」与「读不到」必须分开，以及可复用判断「错误处理的第一件事是分清正常的不存在与异常的读不到」。
+
+### Changed
+
+- **`ENOENT` 不再算进 `missing`**：`listSessionDirs` 把「会话根不存在」单独记成 `rootAbsent: true` + `missing: 0`；目录存在但为空两条都不点亮（`missing: 0` + `rootAbsent: false`）；`ENOTDIR` 与无权限仍报 `missing`。
+- **`/sessions` 透传 `rootAbsent`**：强制成布尔（`value.rootAbsent === true`），不把 `undefined` 漏给客户端；扫盘本身抛错的兜底分支显式给 `rootAbsent: false` —— 不借这个键掩盖真错误。
+- **客户端按优先级出话**：老 Host 的响应里没有 `rootAbsent` 键 → 只走 `missing` / 空两条分支，文案与升级前逐字一致；坏形状（字符串 `"true"`、数字 `1`）不当真，只认布尔 `true`；`rootAbsent` 与 `missing` 同时为真时以 `rootAbsent` 为准。
+- **`docs/APPS.md` 更新 `/git-tree/sessions`**：响应形状补 `rootAbsent`，新增一节写清它和 `missing` 讲的是两件事、各自被哪种 errno 点亮，以及老 Host 缺键按 `false` 处理。
+- **不新增路由、不动隐私清单**：仍是七条路由，`rootAbsent` 是既有诊断路由上的新字段。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS、失败 0 条 / 警告 0 条。
+- 文档自检：`[1.33.0]` 段含 `### Added` / `### Changed` / `### Verified` 三个小节；`docs/ARCHITECTURE.md` 含「错误的解释比不解释更糟」；`docs/APPS.md` 含 `rootAbsent`。
+- **本节只写不测**：代码语义、断言与端到端验证由实现方与 Lead 实测，本节只如实转述，**没有跑 `npm test` 与 `test/` 下任何脚本**（并发纪律），也**没有**在真的删掉会话目录的 DSH 实例上重验首屏文案。
+
+### 已知限制
+
+- **`EACCES` / `EPERM` 没有实测**：只按 errno 白名单逻辑处理（非 `ENOENT` 一律记 `missing`）。在 Windows 上造无权限目录要改 ACL，风险大于收益，没有做。
+- **只在单测与 Node 端到端模拟里验过**：没有在「真的删掉会话目录的 DSH 实例」上验过首屏文案，实机表现以 Lead 的复验为准。
+- **`rootAbsent` 只在进入面板时判断**：目录后来被创建也不会自动刷新，要手动点刷新才从「没有会话」变成有清单。
+
 ## [1.32.0] - 2026-12-11
 
 `/git-tree/health` 的 `stale` 一直在喊一个用不上的动作：v1.30.0 → v1.31.0 两次升号只改了 `client.js`（浏览器半边）与文档，`index.js` 逐字未变（`git diff --numstat` 是 0 行），而 `stale` 当时只比 `package.json` 的版本号，于是面板请用户「重启 DSH」。用户照做，重启完什么都没变 —— 新功能其实刷新一下页面就在。这一版把「需不需要重启」改成比**代码指纹**，并新增 `clientStale` 把「刷新就够」这半边单独说出来。这条规矩与 v1.19.0「UI 不承诺做不到的动作」互为镜像（一个要求了不存在的动作，一个要求了没必要的动作），推理记进架构第 41 节。
