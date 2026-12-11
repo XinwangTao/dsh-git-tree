@@ -1931,6 +1931,86 @@ ok('turns 是顶层追加键，session 对象里没有 turns；rhythm/effectiven
   JSON.stringify({ sessionId: (turnPair.body.session || {}).id,
     keys: Object.keys(turnPair.body).sort().join(',') }))
 
+/* ===== /git-tree/stats 的每轮工具调用数：calls / callsPerTurn =====
+ * 为什么要有：本机 40 个真实会话上「每轮工具调用数」有 36 个不同取值、跨度 8.1~281.9，
+ * 与会话长度只有弱相关（r=0.208；只取 turns>=10 仍 r=-0.174）—— 它量的是「一轮里干多少事」，
+ * 不是「会话有多长」。所以口径必须是 tool/call 条数 / turns.count，不能拿时长或记录数凑。
+ * 冻结值（手算）：
+ *   sess-call-mixed  4 个可配对回合 + 17 条 tool/call → 17/4 = 4.25 → 4.3（1 位小数，半进）
+ *   sess-call-noturn 5 条 tool/call、一个 turn/start 都没有 → turns.count=0 → callsPerTurn=null
+ *   sess-plain（已有）没有 tool/call、没有回合 → calls=0（量到了，真的 0 次）、callsPerTurn=null
+ *   sess-empty（已有）空目录                   → calls=null、callsPerTurn=null（没量到） */
+const CALLS_AT = new Date(NOW + 8000)
+const callRows = (count) => Array.from({ length: count }, (_, i) => CALL(
+  (i % 4) + 1, Math.floor(i / 4) + 1, 'read'))
+writePlainSession(join(SESS_PROJECT, 'sess-call-mixed'),
+  [...turnRecords([[1, 1000, 100], [2, 2000, 100], [3, 3000, 100], [4, 4000, 100]]), ...callRows(17)],
+  CALLS_AT)
+writePlainSession(join(SESS_PROJECT, 'sess-call-noturn'),
+  [
+    { type: 'session', version: 4 },
+    { type: 'user/message', seq: 1, time: 1000, data: { content: [{ type: 'text', text: '只有工具调用，没有回合记录' }] } },
+    ...callRows(5),
+  ], CALLS_AT)
+mod.resetSessionsCache()
+
+const callsOf = async (id) => {
+  const r = await call('/git-tree/stats?sessionId=' + id)
+  const body = r.body || {}
+  return { status: r.status, calls: body.calls, callsPerTurn: body.callsPerTurn, body }
+}
+
+// C1) /stats 必须带 calls / callsPerTurn 两个顶层键（与 turns / dispatch 并列的追加键）
+const callMixed = await callsOf('sess-call-mixed')
+ok('stats 响应含 calls / callsPerTurn 两个顶层键',
+  callMixed.status === 200 && callMixed.body.ok === true
+  && Object.prototype.hasOwnProperty.call(callMixed.body, 'calls')
+  && Object.prototype.hasOwnProperty.call(callMixed.body, 'callsPerTurn'),
+  JSON.stringify({ status: callMixed.status, calls: callMixed.calls, callsPerTurn: callMixed.callsPerTurn }))
+
+// C2) calls 数的是 tool/call 条数（正整数），且与 session.toolCalls 同源：证明是复用同一次扫描，没另读一遍文件
+ok('calls=17（17 条 tool/call，正整数）且与 session.toolCalls 一致（同一次扫描，不额外读盘）',
+  callMixed.calls === 17 && Number.isInteger(callMixed.calls) && callMixed.calls > 0
+  && (callMixed.body.session || {}).toolCalls === callMixed.calls,
+  JSON.stringify({ calls: callMixed.calls, sessionToolCalls: (callMixed.body.session || {}).toolCalls }))
+
+// C3) 4 个可配对回合：17/4 = 4.25 → 4.3（按契约重算必须相等，且只留 1 位小数）
+const expectedPerTurn = Math.round(callMixed.calls / (callMixed.body.turns || {}).count * 10) / 10
+ok('callsPerTurn = round(calls/turns.count*10)/10 = 4.3（1 位小数，半进）',
+  Boolean(callMixed.body.turns) && callMixed.body.turns.count === 4
+  && callMixed.callsPerTurn === expectedPerTurn && callMixed.callsPerTurn === 4.3
+  && Math.round(callMixed.callsPerTurn * 10) / 10 === callMixed.callsPerTurn,
+  JSON.stringify({ calls: callMixed.calls, turns: (callMixed.body.turns || {}).count,
+    callsPerTurn: callMixed.callsPerTurn, expected: expectedPerTurn }))
+
+// C4) 有 tool/call 但一个回合都配不上（turns.count=0）→ callsPerTurn 必须是 null，不是 0.0
+const callNoTurn = await callsOf('sess-call-noturn')
+ok('turns.count=0 的会话：calls=5 但 callsPerTurn=null（不伪造成 0.0）',
+  callNoTurn.calls === 5 && Boolean(callNoTurn.body.turns) && callNoTurn.body.turns.count === 0
+  && callNoTurn.callsPerTurn === null,
+  JSON.stringify({ calls: callNoTurn.calls, turns: callNoTurn.body.turns, callsPerTurn: callNoTurn.callsPerTurn }))
+
+// C5) 空目录（没量到）→ 两个都是 null（本项目第一原则：不知道给 null，不给 0）
+const callEmpty = await callsOf('sess-empty')
+ok('空目录会话：calls=null / callsPerTurn=null（没量到 ≠ 0 次调用）',
+  callEmpty.status === 200 && callEmpty.calls === null && callEmpty.callsPerTurn === null,
+  JSON.stringify({ status: callEmpty.status, calls: callEmpty.calls, callsPerTurn: callEmpty.callsPerTurn }))
+
+// C6) 量到了但确实一次调用都没有 → calls=0（真实的 0），没有回合 → callsPerTurn 仍是 null
+const callPlain = await callsOf('sess-plain')
+ok('0 次调用的会话：calls=0（量到的真实 0）、callsPerTurn=null（0 回合不给比值）',
+  callPlain.calls === 0 && callPlain.callsPerTurn === null,
+  JSON.stringify({ calls: callPlain.calls, callsPerTurn: callPlain.callsPerTurn }))
+
+// C7) 不倒退：两个键都在顶层，session 对象里没有；turns / dispatch / rhythm 同响应仍在
+ok('calls / callsPerTurn 是顶层追加键，session 对象里没有（不污染原有协议）',
+  !Object.prototype.hasOwnProperty.call(callMixed.body.session || {}, 'calls')
+  && !Object.prototype.hasOwnProperty.call(callMixed.body.session || {}, 'callsPerTurn')
+  && Object.prototype.hasOwnProperty.call(callMixed.body, 'turns')
+  && Object.prototype.hasOwnProperty.call(callMixed.body, 'dispatch')
+  && Object.prototype.hasOwnProperty.call(callMixed.body, 'rhythm'),
+  JSON.stringify({ keys: Object.keys(callMixed.body).sort().join(',') }))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()

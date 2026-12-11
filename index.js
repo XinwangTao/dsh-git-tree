@@ -1270,6 +1270,23 @@ function turnDurationStats(starts, ends) {
   }
 }
 
+/**
+ * 每轮工具调用数：calls 复用 measureSession 里已经数好的 toolCalls（同一次流式扫描，
+ * 不为这个字段再读一遍会话文件），分母复用已发布的 turns.count —— 两边都不新算。
+ *   · callsPerTurn = round(calls / turns.count * 10) / 10，1 位小数；
+ *   · turns 缺失 / count 为 0（没有可配对回合）→ callsPerTurn = null，绝不给 0.0；
+ *   · calls 解不出来（空目录 / 本机解不动 zstd / 超预算）→ 两个都 null。
+ * 「没量到」与「真的 0 次调用」是两件事：量到 0 就是 0，量不到才是 null。
+ */
+function callsStats(toolCalls, turns) {
+  const calls = typeof toolCalls === 'number' && Number.isFinite(toolCalls) ? toolCalls : null
+  const turnCount = turns && typeof turns.count === 'number' && Number.isFinite(turns.count) ? turns.count : 0
+  return {
+    calls,
+    callsPerTurn: calls === null || turnCount <= 0 ? null : Math.round(calls / turnCount * 10) / 10,
+  }
+}
+
 /* rhythm 也必须是 null：空目录 / 本机解不动 zstd 时「不知道」，不是「steady」。
  * effectiveness 同理 —— 没读到记录就不猜成功率与收益。
  * dispatch 同理 —— 没量过就不伪造成 0 次派发 / 0% 并行。
@@ -1676,9 +1693,15 @@ export function apply(ctx) {
       /* 回合耗时：同样出自那一条 measureSession（同一份磁盘历史）。
        * 没量过就是 null —— 不伪造成「0 个回合 / 0 毫秒」。 */
       const turns = found.turns === undefined ? null : found.turns
+      /* 工具调用数 / 每轮工具调用数：calls 就是同一份 measureSession 里数好的 toolCalls
+       * （不为了这两个字段再读一遍会话文件，30MB 大会话读一次 ~0.85s）；
+       * 分母直接复用上面已发布的 turns.count，不新算一个「回合数」。
+       * 没量到就是 null —— 不伪造成「0 次调用 / 0.0 次每轮」。 */
+      const { calls, callsPerTurn } = callsStats(found.toolCalls, turns)
       // burn 与清单同一份分母（都按 value.all 算），点开单会话看到的分不会和列表里不一样
       sendJson(res, 200, {
         ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm, effectiveness, dispatch, turns,
+        calls, callsPerTurn,
       })
     },
   }), 'git-tree: GET /git-tree/stats')

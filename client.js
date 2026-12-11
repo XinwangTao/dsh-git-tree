@@ -261,6 +261,9 @@
       sessionsUncountedNote: '其中 {n} 个未统计',
       // 派发结构（/git-tree/stats 的 dispatch）：只在样本够（comparable）时上屏，不猜
       sessionsDispatch: '派发 {count} 次 · {batches} 批 · 并行 {parallelism}% · 最大并发 {maxConcurrency}',
+      /* 每轮调用数（/stats 顶层 callsPerTurn）：null = 没测出来 → 整条不渲染。
+       * 不并进派发那一条：实测 80 个会话里 71 个（89%）从没派发过，并进去等于把这个指标藏掉。 */
+      sessionsCallsPerTurn: '每轮 {callsPerTurn} 次调用',
       timeJustNow: '刚刚',
       timeMinutes: '{n} 分钟前',
       timeHours: '{n} 小时前',
@@ -477,6 +480,7 @@
       sessionsUncounted: 'not measured',
       sessionsUncountedNote: '{n} not measured',
       sessionsDispatch: '{count} dispatches · {batches} batches · {parallelism}% parallel · max {maxConcurrency}',
+      sessionsCallsPerTurn: '{callsPerTurn} calls/turn',
       timeJustNow: 'just now',
       timeMinutes: '{n} min ago',
       timeHours: '{n} h ago',
@@ -1124,6 +1128,23 @@
     return t(isLang(lang) ? lang : 'zh', 'sessionsDispatch', {
       count: count, batches: batches, parallelism: parallelism, maxConcurrency: maxConcurrency,
     });
+  }
+
+  /** 每轮调用数（/stats 顶层 callsPerTurn）的一句话文案。
+   *
+   * 契约：callsPerTurn = round(calls / turns.count * 10) / 10，turns.count 为 0 或 calls
+   * 解不出来时 Host 给 null。所以「不是有限数字」= 没测出来（老 Host 没这个字段 / 解不出来），
+   * 一律返回空串 → 调用方整条不渲染。
+   *
+   * 这里刻意不写 num(callsPerTurn, 0)：那会把「没测出来」画成「每轮 0 次调用」，
+   * 与本项目「不伪造 0」的第一原则冲突（同 dispatchSummaryText / formatPressure / burnLevel）。
+   * 但**实测的 0 是事实**（有轮次、一次工具都没调）不是伪造，照样上屏 —— 两者在数据层
+   * 就是 null 与 0，界面不该把 Host 说清楚的数字再抹掉。 */
+  function callsPerTurnText(callsPerTurn, lang) {
+    if (typeof callsPerTurn !== 'number' || !isFinite(callsPerTurn) || callsPerTurn < 0) return '';
+    let short = callsPerTurn.toFixed(1);
+    if (short.slice(-2) === '.0') short = short.slice(0, -2);
+    return t(isLang(lang) ? lang : 'zh', 'sessionsCallsPerTurn', { callsPerTurn: short });
   }
 
   /* 火花线几何：每根竖条 x ∝ 这次压缩在窗口里的 seq（铺满 120px），高度 ∝ 这次切掉的 tokens
@@ -3323,6 +3344,10 @@
     '.gt-sessions-state[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
     '.gt-sessions-note { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-state-warn-label,#f59e0b); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
     '.gt-sessions-dispatch { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-label-secondary,#6b7280); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
+    /* 每轮调用数：独立一行（派发摘要只在样本够时才出，并进去会把这个指标一起藏掉）。
+       两条同时出现时并成一块，不叠两条虚线。 */
+    '.gt-sessions-calls { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-label-secondary,#6b7280); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; font-variant-numeric:tabular-nums; }',
+    '.gt-sessions-calls + .gt-sessions-dispatch { border-top:0; padding-top:0; }',
     '.gt-sessions-foot { flex:0 0 auto; padding:4px 10px; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '@media (max-width: 320px) { .gt-session-meta, .gt-session-time { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
@@ -3658,8 +3683,10 @@
           const sessSelState = React.useState(null);
           const sessSel = sessSelState[0];
           const setSessSel = sessSelState[1];
-          /* 派发结构（/stats 的 dispatch）：{ id, dispatch } 或 null。带上 id 是为了换行时
-           * 旧会话的数字不会冒充新会话的（拿到的 id 不一致就整条不显示）。 */
+          /* 一次 /stats 拿到的会话级指标：{ id, dispatch, callsPerTurn } 或 null。带上 id 是为了
+           * 换行时旧会话的数字不会冒充新会话的（拿到的 id 不一致就整条不显示）。
+           * callsPerTurn 是同一次请求的顶层字段，新老 Host 差别就在这里：老 Host 没有这个键
+           * → undefined → 渲染函数返回空串 → 整条不渲染（不补 0、不占位）。 */
           const sessDispatchState = React.useState(null);
           const sessDispatch = sessDispatchState[0];
           const setSessDispatch = sessDispatchState[1];
@@ -3936,7 +3963,9 @@
             let cancelled = false;
             // 换行瞬间先把旧数字换成「还在拿」的空位（同 id 不重设，避免无谓重渲染）
             setSessDispatch(function (prev) {
-              return prev && prev.id === sessSel ? prev : { id: sessSel, dispatch: null };
+              return prev && prev.id === sessSel
+                ? prev
+                : { id: sessSel, dispatch: null, callsPerTurn: null };
             });
             if (typeof fetch !== 'function') return undefined;
             const url = '/git-tree/stats?sessionId=' + encodeURIComponent(sessSel);
@@ -3946,7 +3975,14 @@
                 .then(function (data) {
                   if (cancelled) return;
                   const d = data && typeof data === 'object' ? data.dispatch : null;
-                  setSessDispatch({ id: sessSel, dispatch: d && typeof d === 'object' ? d : null });
+                  /* callsPerTurn 原样传给渲染函数，**不在这里补默认值**：null / 缺失 / 坏形状
+                   * 由 callsPerTurnText 统一判空（补 0 就是把「没测出来」画成「每轮 0 次」）。 */
+                  const cpt = data && typeof data === 'object' ? data.callsPerTurn : undefined;
+                  setSessDispatch({
+                    id: sessSel,
+                    dispatch: d && typeof d === 'object' ? d : null,
+                    callsPerTurn: cpt,
+                  });
                 })
                 .catch(function () { /* 老 Host / 网络错：静默当成没有，不显示 */ });
             } catch (err) { /* fetch 同步抛错也不许穿透到渲染 */ }
@@ -5355,6 +5391,15 @@
             ? dispatchSummaryText(sessDispatch.dispatch, lang)
             : '';
 
+          /* 每轮调用数：与派发摘要同一条请求、同一个「数字必须属于这一行」的判据，
+           * 但**分开渲染**。实测 80 个会话里 71 个（89%）从没派发过，并进派发那一条的话，
+           * 绝大多数会话根本看不到这个指标。callsPerTurn 为 null / 缺失 / 坏形状时
+           * callsPerTurnText 返回空串 → 整条不渲染（不显示「每轮 0 次」）。 */
+          const sessCallsText = sessionsOpen
+            && sessDispatch && sessSel && sessDispatch.id === sessSel
+            ? callsPerTurnText(sessDispatch.callsPerTurn, lang)
+            : '';
+
           /* 行统计为 null 时显示「—」（见 sessNum），burn 同理：null = 未统计。
            * 这里不能用 num(s.burn, 0)：那会把「没算出来」画成「0 分，很轻」。 */
           const sessRowEls = sessVisible.map(function (s, i) {
@@ -5476,6 +5521,12 @@
               ? h('div', {
                 className: 'gt-sessions-note', 'data-gt': 'sessions-missing',
               }, tt('sessionsMissing', { n: sessInfo.missing }))
+              : null,
+            // 每轮调用数：只描述事实，不判好坏；没测出来就整条不出现
+            sessCallsText
+              ? h('div', {
+                className: 'gt-sessions-calls', 'data-gt': 'sessions-calls',
+              }, sessCallsText)
               : null,
             // 派发结构（并行度）：只描述事实，不判好坏
             sessDispatchText
@@ -6351,6 +6402,7 @@
       // 派发结构（Host /stats 的 dispatch 同口径）：纯函数给自测直接打
       subagentDispatchStats: subagentDispatchStats,
       dispatchSummaryText: dispatchSummaryText,
+      callsPerTurnText: callsPerTurnText,
       buildMarkdownExport: buildMarkdownExport,
       buildSvgExport: buildSvgExport,
       buildJsonExport: buildJsonExport,

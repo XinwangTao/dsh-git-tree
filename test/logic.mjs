@@ -969,7 +969,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 205;
+const EXTRA_TOTAL = 218;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3685,6 +3685,205 @@ testExtra('205 dispatchSummaryText 四数齐全才出文案（zh / en）', () =>
     'zh / en 必须是两套文案（同一套说明 STRINGS 的那套键没生效）');
 });
 
+
+/* ===== 206–212：版本提示的「生命周期」契约（与 179–185 不重复） =====
+ * 179–185 证的是「该显示时显示、点掉后不显示、键里带版本号」。这里补最容易悄悄退化的另一半：
+ * 什么输入**不该**显示（半截提示 / 假提示）、两个版本号相同时 Host 响应自相矛盾怎么办、
+ * 以及记忆键到底和版本号怎么绑（键退化成固定串 = 升级一次之后永远不再提示，界面上毫无异常）。
+ * 纯函数 + localStorage 两层，不依赖渲染 smoke。 */
+
+/* 206 stale 必须是布尔 true：字符串 "true" / "1" / 数字 / null 都不是 true（JSON 里 typeof 常错） */
+testExtra('206 stale 非布尔 true 一律空串', () => {
+  const values = [
+    ['字符串 "true"', 'true'],
+    ['字符串 "1"', '1'],
+    ['数字 1', 1],
+    ['数字 0', 0],
+    ['null', null],
+    ['undefined', undefined],
+    ['布尔 false', false],
+  ];
+  values.forEach((pair) => {
+    ['zh', 'en'].forEach((lang) => {
+      assert.strictEqual(
+        X.staleVersionText({ version: '1.9.0', repoVersion: '1.21.0', stale: pair[1] }, lang), '',
+        'stale=' + pair[0] + ' 不是布尔 true，却出了提示（' + lang + '）');
+    });
+  });
+});
+
+/* 207 stale=true 但版本号不是「非空字符串」→ 空串（绝不能拼出「更新到 null」这种半截提示） */
+testExtra('207 stale=true 但版本号不成形 → 空串', () => {
+  const bad = [
+    ['repoVersion 空串', { version: '1.9.0', repoVersion: '', stale: true }],
+    ['version 空串', { version: '', repoVersion: '1.21.0', stale: true }],
+    ['repoVersion 是数字', { version: '1.9.0', repoVersion: 121, stale: true }],
+    ['version 是数字', { version: 1.9, repoVersion: '1.21.0', stale: true }],
+    ['repoVersion 是对象', { version: '1.9.0', repoVersion: { v: '1.21.0' }, stale: true }],
+  ];
+  bad.forEach((pair) => {
+    ['zh', 'en'].forEach((lang) => {
+      assert.strictEqual(X.staleVersionText(pair[1], lang), '',
+        pair[0] + ' 时不许上屏（' + lang + '），半截提示比不提示更伤');
+    });
+  });
+});
+
+/* 208 stale=true 但两个版本号相同 → 按代码现行为照常提示（Host 的矛盾响应，UI 不替它猜）
+ * 记录真实口径：stale 是 Host 给的布尔诊断，面板只信它 + 两个非空版本号，不做「相等就压掉」。 */
+testExtra('208 stale=true 且两版本相同 → 照常提示（不猜 Host 意图）', () => {
+  const same = { version: '1.21.0', repoVersion: '1.21.0', stale: true };
+  const zh = X.staleVersionText(same, 'zh');
+  assert.ok(zh.length > 0, '现实现是照 stale 提示，不是按版本相等压掉；行为变了要同步改这里');
+  assert.strictEqual(zh.split('1.21.0').length - 1, 2, '两处版本号都应是同一个值，用户才看得出矛盾: ' + zh);
+  const en = X.staleVersionText(same, 'en');
+  assert.ok(en.length > 0, 'en 同样照提示');
+  assert.strictEqual(en.split('1.21.0').length - 1, 2, 'en 也是两处同一版本号: ' + en);
+});
+
+/* 209 记忆键与版本绑定：同一版本幂等、带空白归一、结构是「前缀 + 完整版本号」
+ * 若退化成固定串（忽略版本），升级后提示永远不再出现 —— 最隐蔽的失效方式。 */
+testExtra('209 dismiss 键幂等 / 去空白 / 前缀+完整版本号', () => {
+  const v = '1.21.0';
+  const k1 = X.staleDismissKey(v);
+  assert.ok(k1, '有版本号却拿不到键（等于每次都要重新弹）');
+  assert.strictEqual(X.staleDismissKey(v), k1, '同一版本调两次必须是同一个键（幂等）');
+  assert.strictEqual(X.staleDismissKey('  1.21.0  '), k1,
+    'Host 返回值带前后空白时必须归一，否则会另生一把键、点掉也不生效');
+  assert.ok(k1.startsWith(X.STALE_DISMISS_PREFIX), '键必须以固定前缀开头，实际 ' + k1);
+  assert.ok(k1.endsWith(v), '键必须以完整版本号结尾（否则升级边界会串版本）: ' + k1);
+});
+
+/* 210 前缀相似的版本号不许撞键（'1.2' / '1.21' / '1.21.0' / 预发布 / 构建元数据） */
+testExtra('210 前缀相似 / 预发布版本不撞键', () => {
+  const seen = new Map();
+  ['1.2', '1.21', '1.21.0', '1.21.0-rc.1', '1.21.0+build.7'].forEach((v) => {
+    const k = X.staleDismissKey(v);
+    assert.ok(k, v + ' 没产生键');
+    assert.strictEqual(seen.has(k), false,
+      v + ' 与 ' + seen.get(k) + ' 共用了同一个键（键没绑到完整版本号）');
+    seen.set(k, v);
+  });
+});
+
+/* 211 升级链路：点掉旧版本不能吞掉新版本的提示 */
+testExtra('211 点掉旧版本不吞新版本提示', () => {
+  const prefix = X.STALE_DISMISS_PREFIX;
+  ['1.20.0', '1.21.0', '1.21.0-rc.1'].forEach((v) => storage.delete(prefix + v));
+  try {
+    X.writeStaleDismissed('1.20.0');
+    assert.strictEqual(X.readStaleDismissed('1.20.0'), true, '点掉过的版本必须记得住');
+    assert.strictEqual(X.readStaleDismissed('1.21.0'), false,
+      '升级到 1.21.0 后必须重新提示，否则用户永远看不到新功能');
+    assert.strictEqual(X.readStaleDismissed('1.21.0-rc.1'), false, '预发布版同样不该被旧键吞掉');
+    X.writeStaleDismissed('1.21.0');
+    assert.strictEqual(X.readStaleDismissed('1.21.0'), true, '新版本也要能点掉');
+  } finally {
+    ['1.20.0', '1.21.0', '1.21.0-rc.1'].forEach((v) => storage.delete(prefix + v));
+  }
+});
+
+/* 212 localStorage 抛错（隐私模式 / 被策略禁用）→ 读当「没点掉过」、写不抛，面板不许挂 */
+testExtra('212 localStorage 抛错时读 false / 写不抛', () => {
+  const real = win.localStorage;
+  const boom = () => { throw new Error('SecurityError: localStorage 不可用'); };
+  try {
+    win.localStorage = { getItem: boom, setItem: boom };
+    let read;
+    assert.doesNotThrow(() => { read = X.readStaleDismissed('9.9.9'); },
+      '读 localStorage 抛错时把面板打挂了');
+    assert.strictEqual(read, false, '读失败一律当「没点掉过」，实际 ' + read);
+    assert.doesNotThrow(() => { X.writeStaleDismissed('9.9.9'); },
+      '写失败不许抛（隐私模式下点「知道了」不能崩）');
+  } finally {
+    win.localStorage = real;
+  }
+});
+
+/* ===== 213–218：每轮调用数（/stats 顶层 callsPerTurn）的空串契约 =====
+ * 与 200–205（dispatch）同一条规矩：Host 没给 / 解不出来 / 形状不对 → 整条不渲染。
+ * 多出来的一条边界是「实测 0」：有轮次但一次工具都没调，Host 会明确给 0。
+ * 0 是事实、null 才是空白 —— 把 0 一起压掉同样是在改数据，所以两种都要钉住。 */
+
+/* 213 null / undefined（turns.count 为 0、calls 解不出来、老 Host 没这个字段）→ 空串 */
+testExtra('213 callsPerTurnText null / undefined → 空串', () => {
+  ['zh', 'en'].forEach((lang) => {
+    assert.strictEqual(X.callsPerTurnText(null, lang), '', 'null 被画成了文案（' + lang + '）');
+    assert.strictEqual(X.callsPerTurnText(undefined, lang), '', 'undefined 被画成了文案（' + lang + '）');
+  });
+});
+
+/* 214 缺字段 / 坏形状一律空串，且不许抛 —— 字符串 "48.8" 绝不能被当数字用 */
+testExtra('214 callsPerTurnText 缺字段 / 坏形状 → 空串', () => {
+  const bad = [
+    ['缺字段', ({}).callsPerTurn],
+    ['字符串 "48.8"', '48.8'],
+    ['数字字符串 "0"', '0'],
+    ['布尔 true', true],
+    ['空对象', {}],
+    ['数组', [48.8]],
+    ['NaN', NaN],
+    ['Infinity', Infinity],
+    ['负数', -1],
+  ];
+  bad.forEach((pair) => {
+    ['zh', 'en'].forEach((lang) => {
+      let out;
+      assert.doesNotThrow(() => { out = X.callsPerTurnText(pair[1], lang); },
+        pair[0] + ' 把 callsPerTurnText 抛挂了（' + lang + '）');
+      assert.strictEqual(out, '', pair[0] + ' 不是有限数字却出了文案：' + out);
+    });
+  });
+});
+
+/* 215 正常值 48.8：中英各一句，串里必须带 48.8（只断数字，不断整句） */
+testExtra('215 callsPerTurnText 正常值中英都带 48.8', () => {
+  const zh = X.callsPerTurnText(48.8, 'zh');
+  const en = X.callsPerTurnText(48.8, 'en');
+  assert.ok(zh.length > 0, '正常值 zh 不出文案');
+  assert.ok(en.length > 0, '正常值 en 不出文案');
+  assert.ok(zh.indexOf('48.8') >= 0, 'zh 文案丢了数字: ' + zh);
+  assert.ok(en.indexOf('48.8') >= 0, 'en 文案丢了数字: ' + en);
+  assert.notStrictEqual(zh, en, '中英文案不该相同');
+  // 语言缺失 / 未知按 zh（与 dispatchSummaryText / t() 一致）
+  assert.strictEqual(X.callsPerTurnText(48.8, null), zh);
+  assert.strictEqual(X.callsPerTurnText(48.8, 'fr'), zh);
+});
+
+/* 216 一位小数口径；实测 0 上屏、null 不上屏（两者在数据层就不是一回事） */
+testExtra('216 callsPerTurnText 一位小数；实测 0 上屏、null 不上屏', () => {
+  const rounded = X.callsPerTurnText(48.84, 'en');
+  assert.ok(rounded.indexOf('48.8') >= 0, 'Host 契约是一位小数，实际: ' + rounded);
+  assert.strictEqual(rounded.indexOf('48.84'), -1, '四位小数被原样画出来了: ' + rounded);
+  const whole = X.callsPerTurnText(50, 'en');
+  assert.strictEqual(whole.indexOf('50.0'), -1, '整数不该补成 50.0: ' + whole);
+  assert.ok(whole.indexOf('50') >= 0, '整数 50 丢了数字: ' + whole);
+  const zero = X.callsPerTurnText(0, 'zh');
+  assert.ok(zero.length > 0, '实测 0（有轮次、一次工具没调）是事实，不该被压成空白');
+  assert.ok(zero.indexOf('0') >= 0, '实测 0 的文案里没有 0: ' + zero);
+  assert.strictEqual(X.callsPerTurnText(null, 'zh'), '', 'null 才是没测出来，必须空白');
+});
+
+/* 217 两套 STRINGS 都有这个键，且都带 {callsPerTurn} 占位（键集相等由 extra 1 守着） */
+testExtra('217 STRINGS 中英都有 sessionsCallsPerTurn', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    assert.ok(table && typeof table === 'object', lang + ' 文案表缺失');
+    assert.ok(Object.prototype.hasOwnProperty.call(table, 'sessionsCallsPerTurn'),
+      lang + ' 缺少 sessionsCallsPerTurn');
+    const raw = table.sessionsCallsPerTurn;
+    assert.strictEqual(typeof raw, 'string', lang + ' 的 sessionsCallsPerTurn 不是字符串');
+    assert.ok(raw.indexOf('{callsPerTurn}') >= 0, lang + ' 的文案没有 {callsPerTurn} 占位: ' + raw);
+  });
+});
+
+/* 218 渲染侧：拿不到 /stats（老 Host / 没有 fetch）时这一行整条不出现 */
+testExtra('218 渲染 smoke 无 /stats 时不出现每轮调用数', () => {
+  const cap = smokeResult && smokeResult.sessionsCapture;
+  assert.ok(cap, '缺少会话视图渲染捕获');
+  const n = cap.nodes.filter((x) => x.props && x.props['data-gt'] === 'sessions-calls').length;
+  assert.strictEqual(n, 0, '拉不到 callsPerTurn 时不许出现占位行，实际 ' + n);
+});
 
 if (extraFailures.length) {
   console.error('FAIL extras ' + extraPassed + '/' + EXTRA_TOTAL);
