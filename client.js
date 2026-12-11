@@ -248,6 +248,10 @@
        * 名字里点明「方向」，与「工具均匀度（分布）」用同一套括号写法区分维度。
        * 10 个字，能放进 144px 的下拉框（同 283 那条尺子）。 */
       sessionsSortCallDensityTrend: '工具密度趋势（方向）',
+      /* 比值型，单位就在名字里（事件 ÷ 调用），所以不加括号后缀。
+       * 只描述「每次调用背后有多少件事」，**不判好坏**：比值高可能是一次调用前后夹了一堆
+       * 重试，也可能是大量思考/派发 —— 方向完全相反，所以不带「密度 / 丰富度 / 活跃度」。 */
+      sessionsSortEventsPerCall: '事件/调用',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
       sessionsEmpty: '没有会话',
@@ -558,6 +562,8 @@
       sessionsSortToolEvenness: 'Tool evenness (spread)',
       // Same parenthetical convention as the zh table: this one is a direction, not a level.
       sessionsSortCallDensityTrend: 'Density trend (direction)',
+      // Same caliber as the zh table: the unit is in the name (events per call), no verdict.
+      sessionsSortEventsPerCall: 'Events per call',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
       sessionsEmpty: 'No sessions',
@@ -781,7 +787,10 @@
    * SESSION_SORT_KEYS（index.js），sortValue 里也有显式分支（null 排末尾），但客户端漏了它 ——
    * 行上显示了数字，下拉框却不给入口 = UI 让用户少一个动作（v1.19.0 的反面：不是承诺做不到，
    * 而是做到了没给入口）。两份表必须逐字一致，否则 Host 能排、界面排不了。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend'];
+  /* eventsPerCall 也必须在这份表里：Host 的 SESSION_SORT_KEYS（index.js）把它列进去、
+   * sortValue 里有显式分支（null 排末尾），客户端少一条 = 行上有数字、下拉框不给入口。
+   * 两份表必须逐字一致（test/logic.mjs 278 号断言逐项 deepEqual）。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -796,6 +805,9 @@
     /* 密度趋势也是排序键：它和 toolEvenness 都能排，但方向不同 —— 均匀度问「平不平」，
      * 趋势问「越跑越密还是越疏」。两者的判据都只看会话自己的数据，null 一律排末尾。 */
     callDensityTrend: 'sessionsSortCallDensityTrend',
+    /* 每次调用的事件数：只描述「平均每次工具调用之间有多少件事」，不判好坏 ——
+     * 比值高可能是一次调用前后夹了一堆重试，也可能是大量思考/派发，方向完全相反。 */
+    eventsPerCall: 'sessionsSortEventsPerCall',
   };
   /* 燃烧分色条：复用现有泳道色板（绿 = 正常 / 蓝 = 偏高 / 粉 = 烧得最凶），不新造颜色 */
   const BURN_COLORS = { low: LANE_COLORS[2], mid: LANE_COLORS[0], high: LANE_COLORS[3] };

@@ -1357,6 +1357,121 @@ ok('stats 的 session 里也有 callDensityTrend=5（与清单同一份投影）
   trendStats.status === 200 && (trendStats.body.session || {}).callDensityTrend === 5,
   JSON.stringify((trendStats.body || {}).session))
 
+// ===== 每次工具调用的事件数 eventsPerCall = 事件总数 ÷ 工具调用数 =====
+/* 为什么单独造一组：已发布的指标要么是**总量**（records / toolCalls / bytes），要么是别的口径的
+ * 比值（pressure 看压缩、toolEvenness 看工具用得平不平、callDensityTrend 看内部在加速还是减速），
+ * 没有一条回答「平均每次工具调用之间发生了多少件事」。两个会话 toolCalls 与 records 完全相同，
+ * 「空隙」仍可能差一倍（大量思考/消息 vs 几乎全是工具调用）。
+ * 全部纯 .jsonl（不依赖 zstd，Node 20 上也能跑），把公式与 null 边界钉死：
+ *   percall-fixed    100 条事件 / 20 次调用 → 5       （整除，2 位小数口径不丢精度）
+ *   percall-round    100 条事件 /  3 次调用 → 33.33   （2 位小数，不是 33.3 / 33）
+ *   percall-notools   10 条事件 /  0 次调用 → null    （分母为 0，比值无定义）
+ *   percall-noevents  0 条事件  /  0 次调用 → null    （分子为 0，同样无定义）
+ *   percall-one        1 条事件  /  1 次调用 → 1       （下边界：1 件事 / 1 次调用可算） */
+const PERCALL_ROOT = join(FIXTURE_DIR, 'sessions-percall')
+const PERCALL_PROJECT = join(PERCALL_ROOT, '--percall-project--')
+/** 造 events 条事件，其中前 calls 条是 tool/call，其余用 step/start 占位（同样是事件，计入分子）。 */
+const percallRecords = (events, calls) => Array.from({ length: events }, (_, i) => (
+  i < calls ? { type: 'tool/call', data: { name: 'pwsh' } } : { type: 'step/start', data: {} }
+))
+const PERCALL_SESSIONS = [
+  ['percall-fixed', 100, 20, 6000],
+  ['percall-round', 100, 3, 5000],
+  ['percall-notools', 10, 0, 4000],
+  ['percall-noevents', 0, 0, 3000],
+  ['percall-one', 1, 1, 2000],
+]
+mkdirSync(PERCALL_PROJECT, { recursive: true })
+for (const [id, events, calls, ago] of PERCALL_SESSIONS) {
+  writePlainSession(join(PERCALL_PROJECT, id), percallRecords(events, calls), new Date(NOW - ago))
+}
+process.env.GITTREE_SESSIONS_ROOT = PERCALL_ROOT
+mod.resetSessionsCache()
+
+const percallRes = await call('/git-tree/sessions')
+const percallRows = (percallRes.body || {}).sessions || []
+const percallById = Object.fromEntries(percallRows.map(s => [s.id, s]))
+const percallIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// 106) 字段契约：5 行都**有**这个键（不是缺省 undefined），类型只允许 number|null，且都是 2 位小数
+ok('每行都有 eventsPerCall(number|null) 键，数值都只有 2 位小数',
+  percallRows.length === 5
+  && percallRows.every(s => Object.prototype.hasOwnProperty.call(s, 'eventsPerCall')
+    && (s.eventsPerCall === null || typeof s.eventsPerCall === 'number'))
+  && percallRows.every(s => s.eventsPerCall === null
+    || Math.round(s.eventsPerCall * 100) / 100 === s.eventsPerCall),
+  JSON.stringify(percallRows.map(s => s.id + ':' + s.eventsPerCall)))
+
+// 107) 公式：100 条事件 / 20 次调用 = 5（分子分母都来自同一趟扫描，不额外读盘）
+ok('100 条事件 / 20 次调用 → eventsPerCall === 5',
+  (percallById['percall-fixed'] || {}).records === 100
+  && (percallById['percall-fixed'] || {}).toolCalls === 20
+  && (percallById['percall-fixed'] || {}).eventsPerCall === 5,
+  JSON.stringify(percallById['percall-fixed']))
+
+// 108) 2 位小数：100/3 = 33.3333… → 33.33（1 位会压成 33.3，整数会压成 33）
+ok('100 / 3 → eventsPerCall === 33.33（2 位小数，不是 33.3 / 33）',
+  (percallById['percall-round'] || {}).eventsPerCall === 33.33,
+  JSON.stringify(percallById['percall-round']))
+
+// 109) 关键边界：toolCalls === 0 → null。绝不能是 0（读起来是「零空隙」）、也不能是 Infinity
+const percallNoTools = (percallById['percall-notools'] || {}).eventsPerCall
+ok('toolCalls=0（10 条事件）→ eventsPerCall === null（不是 0、不是 Infinity）',
+  (percallById['percall-notools'] || {}).toolCalls === 0
+  && percallNoTools === null
+  && percallNoTools !== 0
+  && !Object.is(percallNoTools, Number.POSITIVE_INFINITY),
+  String(percallNoTools))
+
+// 110) 关键边界：events === 0 → null（分子为 0 时「平均空隙」没有意义）
+const percallNoEvents = (percallById['percall-noevents'] || {}).eventsPerCall
+ok('events=0 → eventsPerCall === null（不是 0、不是 Infinity）',
+  (percallById['percall-noevents'] || {}).records === 0
+  && percallNoEvents === null
+  && percallNoEvents !== 0
+  && !Object.is(percallNoEvents, Number.POSITIVE_INFINITY),
+  String(percallNoEvents))
+
+/* 111) 公式直测 + Infinity 陷阱。
+ * 为什么必须直测返回值：JSON.stringify(Infinity) 是 'null'，所以「HTTP 响应里是 null」
+ * 分不清是「null」还是「漏出去的 Infinity」。这里直接拿函数返回值判 Object.is。 */
+const percallInf = mod.eventsPerCallOf(100, 0)
+ok('eventsPerCallOf：100/20=5 / 100/3=33.33 / 分母 0=null / 分子 0=null / NaN=null / 负数=null，且返回值不是 Infinity',
+  mod.eventsPerCallOf(100, 20) === 5
+  && mod.eventsPerCallOf(100, 3) === 33.33
+  && mod.eventsPerCallOf(1, 1) === 1
+  && percallInf === null
+  && !Object.is(percallInf, Number.POSITIVE_INFINITY)
+  && mod.eventsPerCallOf(0, 5) === null
+  && mod.eventsPerCallOf(NaN, 20) === null
+  && mod.eventsPerCallOf(100, -1) === null,
+  JSON.stringify([mod.eventsPerCallOf(100, 20), mod.eventsPerCallOf(100, 3),
+    mod.eventsPerCallOf(1, 1), percallInf, mod.eventsPerCallOf(0, 5)]))
+
+// 112) 排序键真的生效：降序 33.33 → 5 → 1，两个 null 在末尾（sort 不报错、不 400）
+const percallDesc = await call('/git-tree/sessions?sort=eventsPerCall&order=desc')
+const percallDescIds = percallIds(percallDesc.body)
+ok('sort=eventsPerCall&order=desc：33.33 → 5 → 1，两个 null 在末尾',
+  percallDesc.status === 200
+  && percallDescIds.slice(0, 3).join(',') === 'percall-round,percall-fixed,percall-one'
+  && new Set(percallDescIds.slice(3)).size === 2
+  && percallDescIds.slice(3).every(id => (percallById[id] || {}).eventsPerCall === null),
+  percallDescIds.join(','))
+
+// 113) 关键反例：升序时 null 仍然在末尾（不能被当成最小值排到最前）
+const percallAsc = await call('/git-tree/sessions?sort=eventsPerCall&order=asc')
+const percallAscIds = percallIds(percallAsc.body)
+ok('sort=eventsPerCall&order=asc：1 → 5 → 33.33，null 仍在末尾',
+  percallAscIds.slice(0, 3).join(',') === 'percall-one,percall-fixed,percall-round'
+  && percallAscIds.slice(3).every(id => (percallById[id] || {}).eventsPerCall === null),
+  percallAscIds.join(','))
+
+// 114) /stats 与清单走同一份投影（publicSession），字段不会只在一处出现
+const percallStats = await call('/git-tree/stats?sessionId=percall-fixed')
+ok('stats 的 session 里也有 eventsPerCall=5（与清单同一份投影）',
+  percallStats.status === 200 && (percallStats.body.session || {}).eventsPerCall === 5,
+  JSON.stringify((percallStats.body || {}).session))
+
 // ===== limit 上限 = 200（与扫盘统计上限 SESSIONS_LIMIT 一致） =====
 // 205 个会话：前 3 个有真实统计（mtime 最新，必进前 200），其余 202 个是空目录。
 const CAP_ROOT = join(FIXTURE_DIR, 'sessions-cap')

@@ -407,8 +407,10 @@ const SESSIONS_MAX_OFFSET = 100000
  *  而 pressure 是「单位工作量里谁最吃力」（每千条记录的压缩次数）。
  *  toolEvenness 补的是另一侧：pressure 看压缩，它看**工具用得平不平**（越小越偏科）。
  *  callDensityTrend 与上面几个都不同：它们全是**水平量**（总共多少次、多长），它是**方向量**
- *  （会话内部在加速还是减速）。两个会话可以 toolCalls / records 完全相同，一个在加速一个在减速。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend']
+ *  （会话内部在加速还是减速）。两个会话可以 toolCalls / records 完全相同，一个在加速一个在减速。
+ *  eventsPerCall 补的是「工具调用之间的空隙有多大」：同样是 100 次调用，有的会话中间发生了
+ *  300 件事（大量思考 / 消息 / 派发），有的只发生了 110 件（几乎全是工具调用）。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -480,6 +482,7 @@ function makeSession(id, project, dir, files) {
     toolCalls: null,
     toolEvenness: null,
     callDensityTrend: null,
+    eventsPerCall: null,
   }
 }
 
@@ -589,6 +592,36 @@ export function callDensityTrendOf(events, callsFirst, callsSecond) {
   return Math.round(value * 100) / 100
 }
 
+/* ── 每次工具调用的事件数 eventsPerCall = 事件总数 ÷ 工具调用数 ────────────────
+ * 已发布的指标要么是**总量**（records / toolCalls / bytes），要么是别的口径的比值
+ * （pressure = 每千条记录压缩几次、toolEvenness = 工具用得平不平、callDensityTrend = 会话内部
+ * 在加速还是减速）。没有一条回答「平均每次工具调用之间发生了多少件事」。
+ *
+ * 语义：同样是 100 次工具调用，有的会话中间发生了 300 件事（大量思考 / 消息 / 派发），
+ * 有的只发生了 110 件（几乎全是工具调用）。这是「调用之间的空隙有多大」的直接度量，
+ * 与 toolCalls 的相关性只有 0.4550 —— 总量相同、空隙完全不同的会话能被它分开。
+ *
+ * 为什么不需要第二次读盘：分子（records）与分母（toolCalls）都来自 makeCounter 的**同一趟**
+ * 流式扫描，这里只做一次除法。
+ *
+ * 边界一律 null，绝不伪造（也不让浮点除零的 Infinity 漏出去）：
+ *  · toolCalls === 0：分母为 0，比值无定义 —— **绝不填 0（读起来是「零空隙」）或 Infinity**；
+ *  · events === 0：分子为 0，同样没有「平均空隙」可言；
+ *  · 参数不是有限数 / 算出来不是有限数：算不出来。
+ * 2 位小数：与 callDensityTrend 同一个口径（这个量实测集中在个位数到两位数，
+ * 1 位会把 33.33 与 33.6 压成同一档）。
+ */
+export function eventsPerCallOf(events, toolCalls) {
+  if (!Number.isFinite(events) || !Number.isFinite(toolCalls)) return null
+  if (events <= 0) return null
+  if (toolCalls <= 0) return null
+  const value = events / toolCalls
+  /* 双保险：上面已经挡掉 0 分母，但将来若有人放宽判据，这一行仍然不会把 Infinity 放出去
+   * （JSON.stringify(Infinity) 是 null，漏出去的症状是「静默变成 null」，极难查）。 */
+  if (!Number.isFinite(value)) return null
+  return Math.round(value * 100) / 100
+}
+
 /** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。
  *  字段形状：{ id, project, title, mtime, bytes, records|null, compactions|null, toolCalls|null,
  *  burn|null, pressure|null, pressureHeavy, toolEvenness|null }
@@ -620,6 +653,9 @@ function publicSession(session, burn) {
     /* 工具密度趋势（2 位小数，方向量）：同一条 measureSession 算好。null = 事件太少（< 20）、
      * 前 half 一次调用都没有（比值无定义）、或根本没量到 —— 绝不退回 0 或 Infinity。 */
     callDensityTrend: typeof session.callDensityTrend === 'number' ? session.callDensityTrend : null,
+    /* 每次工具调用的事件数（2 位小数）：同一条 measureSession 一次除法算好。null = 0 次调用
+     * （分母无定义）/ 0 条事件 / 没量到 —— 绝不退回 0 或 Infinity。 */
+    eventsPerCall: typeof session.eventsPerCall === 'number' ? session.eventsPerCall : null,
   }
 }
 
@@ -1492,6 +1528,7 @@ const NO_STATS = {
   turns: null,
   retries: null,
   callDensityTrend: null,
+  eventsPerCall: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1548,6 +1585,8 @@ async function measureSession(session, deadline) {
     toolEvenness: toolEvennessOf(counter.toolNames),
     // 密度趋势（方向量）：同一趟扫描收齐的事件下标按 half 切出来的前后调用密度之比
     callDensityTrend,
+    // 每次调用的事件数：分子 records / 分母 toolCalls 都是上面那一趟扫描数好的，不再读盘
+    eventsPerCall: eventsPerCallOf(counter.records, counter.toolCalls),
     rhythm,
     effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
     // 派发结构：与 toolCalls 同一次流式扫描里收齐，不额外读盘
@@ -1689,6 +1728,9 @@ function sortValue(session, key, scores) {
   /* 密度趋势：与 publicSession 同一个字段（已经 2 位小数）。null（事件 < 20 / 前 half 0 次调用 /
    * 没量到）同样交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「急速减速」。 */
   if (key === 'callDensityTrend') return typeof session.callDensityTrend === 'number' ? session.callDensityTrend : null
+  /* 每次调用的事件数：与 publicSession 同一个字段（已经 2 位小数）。null（0 次调用 /
+   * 0 条事件 / 没量到）同样交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「零空隙」。 */
+  if (key === 'eventsPerCall') return typeof session.eventsPerCall === 'number' ? session.eventsPerCall : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }
