@@ -27,6 +27,11 @@ const PLUGIN_NAME = "@local/dsh-git-tree";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const IS_WIN = process.platform === "win32";
 const DEP_VALUE = `link:${toPosix(REPO_ROOT)}`;
+// 链接是否有效，只看「GitTree 仓库本身的不变量」：client.js（插件浏览器半边）与 index.js（Host 半边），
+// 外加 package.json 证明这是个 npm 包。
+// 特意**不含 apps.json**：它是每个人本机的软件路径配置，.gitignore 明确排除，全新 clone 永远没有，
+// 而 Host 在它缺失时会回退 apps.example.json。把它当安装成功的必要条件 = 「新用户一律装不上」。
+const REQUIRED_LINK_FILES = ["client.js", "index.js", "package.json"];
 
 function toPosix(p) {
   return p.replace(/\\/g, "/");
@@ -135,6 +140,20 @@ function backupFile(pkgPath) {
   const backup = `${pkgPath}.bak-${stamp}`;
   copyFileSync(pkgPath, backup);
   return backup;
+}
+
+// 成功收尾时删掉**本次运行自己创建的那个**备份：它只在失败回滚时有意义，留着会无限累积
+// （实测 desktop profile 积了 3 个 .bak-*）。只认传进来的这条路径，绝不通配符扫目录，
+// 免得把别的工具留下的 .bak-* 当垃圾删掉。
+// 失败路径不调用它：那时备份是回滚证据，必须保留并在输出里报出路径。
+function dropBackup(backupPath) {
+  if (!backupPath) return;
+  try {
+    unlinkSync(backupPath);
+    ok(`已清理本次备份：${backupPath}`);
+  } catch (err) {
+    warn(`备份清理失败，可手动删除 ${backupPath}：${err.message}`);
+  }
 }
 
 function removeLink(linkPath) {
@@ -309,15 +328,17 @@ function install(opts, paths) {
     if (!Array.isArray(reread.dsh?.profile?.bundles) || !reread.dsh.profile.bundles.includes(PLUGIN_NAME)) {
       throw new Error("回读校验失败：dsh.profile.bundles 里没有插件条目");
     }
-    if (!existsSync(join(linkPath, "apps.json")) || !existsSync(join(linkPath, "client.js"))) {
-      throw new Error(`回读校验失败：${linkPath} 解析不到 apps.json / client.js，链接无效`);
+    // 逐个点名缺了哪个文件，排查时才能直接定位（别说笼统的「解析不到」）
+    const missing = REQUIRED_LINK_FILES.filter((name) => !existsSync(join(linkPath, name)));
+    if (missing.length > 0) {
+      throw new Error(`回读校验失败：${linkPath} 里缺少 ${missing.join("、")}，链接没有指向 GitTree 仓库`);
     }
     ok("回读校验通过：依赖、bundles、目录链接均可解析");
   } catch (err) {
     fail(`安装失败：${err.message}`);
     if (backup) {
       copyFileSync(backup, pkgPath);
-      warn(`已用备份还原 package.json：${backup}`);
+      warn(`已用备份还原 package.json，备份保留作证据：${backup}`);
     }
     if (linkCreated) {
       try {
@@ -331,6 +352,8 @@ function install(opts, paths) {
     process.exit(1);
   }
 
+  // 走到这里说明安装成功，本次备份已完成使命：删掉，别让它像以前那样一直堆
+  dropBackup(backup);
   ok(`安装完成：${PLUGIN_NAME} → ${toPosix(REPO_ROOT)}`);
   printNextSteps();
   console.log("RESULT=ok");
@@ -400,12 +423,14 @@ function uninstall(opts, paths) {
     fail(`卸载失败：${err.message}`);
     if (backup) {
       copyFileSync(backup, pkgPath);
-      warn(`已用备份还原 package.json：${backup}`);
+      warn(`已用备份还原 package.json，备份保留作证据：${backup}`);
     }
     console.log("RESULT=failed");
     process.exit(1);
   }
 
+  // 同安装：成功即删本次备份，往返不留新 .bak-*
+  dropBackup(backup);
   ok("卸载完成，重启 DSH 后插件不再加载");
   console.log("RESULT=ok");
 }
