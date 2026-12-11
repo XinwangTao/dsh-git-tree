@@ -3870,6 +3870,11 @@
     '.gt-lane { all:unset; cursor:pointer; box-sizing:border-box; display:flex; flex-direction:column; gap:1px; flex:0 0 auto; width:104px; padding:4px 6px 4px 7px; border-left:2px solid var(--lc,#3B82F6); border-radius:6px; background: var(--dsw-alias-bg-layer-2,rgba(127,127,127,.09)); }',
     '.gt-lane:hover { background: var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16)); }',
     '.gt-lane[data-on="1"] { background: var(--dsw-alias-interactive-bg-active,rgba(59,130,246,.16)); }',
+    /* all:unset 会把浏览器默认的焦点轮廓一起抹掉（它就包含在「所有属性」里），
+     * 所以每个用了 all:unset 的可聚焦类都必须自己补 :focus-visible；
+     * 用 :focus-visible 而不是 :focus —— 鼠标点击不该出现焦点环，键盘才该。
+     * outline 不占空间（offset 取负值，环画在盒内，不会撑破相邻元素）。 */
+    '.gt-lane:focus-visible { outline:2px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-1px; }',
     '.gt-lane-name { display:block; font-size:11px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
     '.gt-lane-state { display:flex; align-items:center; gap:4px; font-size:10px; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-lane-dot { width:5px; height:5px; border-radius:50%; background:#22c55e; flex:0 0 auto; }',
@@ -3939,6 +3944,7 @@
     '.gt-app { all:unset; cursor:pointer; position:relative; display:flex; flex-direction:column; align-items:center; gap:2px; flex:0 0 auto; width:44px; padding:3px 2px; border-radius:7px; }',
     '.gt-app:hover { background: var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16)); }',
     '.gt-app:active { transform: translateY(1px); }',
+    '.gt-app:focus-visible { outline:2px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-1px; }',
     '.gt-app-ico { width:22px; height:22px; border-radius:6px; display:grid; place-items:center; color:#fff; font-size:9px; font-weight:700; overflow:hidden; box-shadow:0 1px 2px rgba(0,0,0,.25); }',
     '.gt-app-ico img { width:100%; height:100%; object-fit:cover; }',
     '.gt-app-name { font-size:9px; line-height:1.1; max-width:44px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color: var(--dsw-alias-label-tertiary,#8b919c); }',
@@ -3950,6 +3956,7 @@
     '.gt-apps-notice-text { flex:1 1 auto; min-width:0; }',
     '.gt-apps-notice-close { all:unset; flex:0 0 auto; cursor:pointer; padding:1px 6px; border-radius:5px; font-size:10px; line-height:1.5; opacity:.75; border:1px solid currentColor; }',
     '.gt-apps-notice-close:hover { opacity:1; background: var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16)); }',
+    '.gt-apps-notice-close:focus-visible { outline:2px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-1px; }',
     /* 工具条 + 项目菜单的定位锚点（菜单是该行的绝对定位子元素，不掺面板偏移） */
     '.gt-apps-wrap { position:relative; flex:0 0 auto; }',
     '.gt-app-dot { position:absolute; top:3px; right:5px; width:5px; height:5px; border-radius:50%; background: currentColor; opacity:.55; }',
@@ -3958,6 +3965,7 @@
     '.gt-app-menu-head { padding:3px 7px 5px; font-size:10.5px; opacity:.62; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
     '.gt-app-menu-item { all:unset; cursor:pointer; display:flex; align-items:center; gap:7px; padding:5px 8px; border-radius:6px; font-size:11.5px; }',
     '.gt-app-menu-item:hover { background: var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.18)); }',
+    '.gt-app-menu-item:focus-visible { outline:2px solid var(--dsw-alias-brand-primary,#3B82F6); outline-offset:-1px; }',
     '.gt-app-menu-dot { flex:0 0 auto; width:6px; height:6px; border-radius:2px; }',
     '.gt-app-menu-dot-plain { background:transparent; border:1px solid currentColor; opacity:.5; }',
     '.gt-app-menu-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',

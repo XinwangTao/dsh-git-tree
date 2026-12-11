@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 318;
+const EXTRA_TOTAL = 324;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -5896,6 +5896,124 @@ testExtra('318 接入：Enter 走 startPreview、current 分支先 return、不�
   // 反馈不许用阻塞式对话框
   assert.strictEqual(/\b(alert|confirm)\s*\(/.test(src), false, '不许用 alert/confirm 做反馈');
 });
+/* ===== 焦点可见性（all:unset 副作用，v1.44.0）=====
+ * 实测（真实浏览器 + 真实 Tab，检测器带阳性对照）：
+ *   .gt-app ×4 / .gt-apps-notice-close ×2 / .gt-lane ×1 / .gt-app-menu-item ×1
+ *   全部 :focus-visible=True，但 outline=none 0px、box-shadow=none —— 键盘焦点完全不可见。
+ * 根因：all:unset 把「所有属性」还原掉，浏览器默认的焦点轮廓也在里面；
+ *       而这几类都没有配套的 :focus-visible。
+ * 这组是静态 CSS 契约（同 295–300 / 309 的判据思路）：焦点环是样式计算的结果，
+ * vm 沙箱里量不出来，所以只咬住「all:unset 的类必须有 :focus-visible，且环不为 none」。
+ */
+/** 从 CSS 字符串里取出所有用了 all:unset 的类名（顺序即出现顺序，可含重复，按出现去重）。 */
+function allUnsetClasses() {
+  const re = /\.([A-Za-z][A-Za-z0-9_-]*)\s*\{\s*all:\s*unset\b/g;
+  const out = [];
+  let m;
+  while ((m = re.exec(src))) {
+    if (out.indexOf(m[1]) < 0) out.push(m[1]);
+  }
+  return out;
+}
+
+/* 每个 :focus-visible 规则体都取一遍（任何一条退化成 none 都变红）。 */
+function focusVisibleBodies() {
+  const out = [];
+  allUnsetClasses().forEach((c) => {
+    cssRuleBodies('.' + c + ':focus-visible').forEach((b) => out.push({ cls: c, body: b }));
+  });
+  return out;
+}
+
+/* 319 用了 all:unset 的可聚焦类，必须自己补 :focus-visible（浏览器默认环已被抹掉）。 */
+testExtra('319 所有 all:unset 的可聚焦类都有 :focus-visible 规则', () => {
+  const classes = allUnsetClasses();
+  assert.ok(classes.length >= 5,
+    'all:unset 的类少于 5 个（正则没咬住，断言会空转）。实际: ' + JSON.stringify(classes));
+  ['gt-app', 'gt-lane', 'gt-apps-notice-close', 'gt-app-menu-item', 'gt-btn'].forEach((c) => {
+    assert.ok(classes.indexOf(c) >= 0,
+      c + ' 已经不用 all:unset 了 —— 本用例的前提变了，别让它静默失效（先确认真实焦点行为再改断言）');
+  });
+  classes.forEach((c) => {
+    const bodies = cssRuleBodies('.' + c + ':focus-visible');
+    assert.ok(bodies.length >= 1,
+      '.' + c + ' 用了 all:unset 却没有 :focus-visible —— 键盘用户看不到焦点（实测 outline:none 0px）');
+  });
+});
+
+/* 320 环必须真的看得见：outline 非 none 且宽度 > 0，或 box-shadow 非 none。 */
+testExtra('320 每个 all:unset 类的焦点环都不是 none（outline 有宽度或 box-shadow）', () => {
+  const bodies = focusVisibleBodies();
+  assert.ok(bodies.length >= 5, '取到的 :focus-visible 规则少于 5 条。实际 ' + bodies.length);
+  bodies.forEach((b) => {
+    const name = '.' + b.cls + ':focus-visible';
+    assert.ok(!/(?:^|;|\s)outline\s*:\s*none\s*(?:;|$)/.test(b.body),
+      name + ' 里写了 outline:none —— 焦点环被关掉: ' + b.body.trim());
+    const hasOutline = /(?:^|;|\s)outline\s*:\s*\d+(?:\.\d+)?px\s+(?:solid|dashed|dotted|double)\b/.test(b.body)
+      || /(?:^|;|\s)outline-width\s*:\s*[1-9]/.test(b.body);
+    const hasShadow = /(?:^|;|\s)box-shadow\s*:\s*(?!none\b)\S/.test(b.body);
+    assert.ok(hasOutline || hasShadow,
+      name + ' 既没有带宽度 > 0 的 outline，也没有 box-shadow —— 环等于不存在: ' + b.body.trim());
+  });
+});
+
+/* 321 不许用「:focus { outline:none }」一刀切 —— 那正是本 bug 的制造方式。 */
+testExtra('321 没有 :focus{outline:none} 一刀切，源码里也没有 outline:none', () => {
+  const focusBodies = cssRuleBodies(':focus');
+  assert.ok(focusBodies.length >= 1, ':focus 规则一条都没取到（正则没咬住，断言会空转）');
+  focusBodies.forEach((b) => {
+    assert.ok(!/(?:^|;|\s)outline\s*:\s*(?:none|0(?:px)?)\s*(?:;|$)/.test(b),
+      ':focus 规则把 outline 关掉了（会重新制造「焦点不可见」）: ' + b.trim());
+  });
+  assert.strictEqual(/outline\s*:\s*(?:none|0(?:px)?)\b/.test(src), false,
+    '全仓库出现了 outline:none —— 任何一处都可能吃掉某个可聚焦元素的焦点环');
+});
+
+/* 322 颜色必须走 --dsw- 变量：本插件支持深浅主题，硬编码颜色总有一边看不清。 */
+testExtra('322 焦点环颜色取自 --dsw- 变量（不硬编码色值）', () => {
+  const bodies = focusVisibleBodies();
+  assert.ok(bodies.length >= 5, '取到的 :focus-visible 规则少于 5 条。实际 ' + bodies.length);
+  bodies.forEach((b) => {
+    const name = '.' + b.cls + ':focus-visible';
+    assert.ok(/var\(--dsw-[A-Za-z0-9-]+/.test(b.body),
+      name + ' 的焦点环没走 --dsw- 变量（硬编码颜色在深浅主题下必有一边看不清）: ' + b.body.trim());
+    const decl = /(?:^|;|\s)(?:outline|outline-color)\s*:\s*([^;]+)/.exec(b.body);
+    if (decl) {
+      assert.ok(/var\(--dsw-/.test(decl[1]),
+        name + ' 的 outline 颜色不是 --dsw- 变量: ' + decl[1].trim());
+    }
+  });
+});
+
+/* 323 焦点环不许改尺寸/布局：只允许不占空间的属性（outline 系 + box-shadow）。 */
+testExtra('323 焦点规则只用不占空间的属性（不改元素尺寸与布局）', () => {
+  const ALLOW = ['outline', 'outline-width', 'outline-style', 'outline-color', 'outline-offset', 'box-shadow'];
+  const bodies = focusVisibleBodies();
+  assert.ok(bodies.length >= 5, '取到的 :focus-visible 规则少于 5 条。实际 ' + bodies.length);
+  bodies.forEach((b) => {
+    b.body.split(';').forEach((decl) => {
+      const d = decl.trim();
+      if (!d) return;
+      const prop = d.split(':')[0].trim().toLowerCase();
+      assert.ok(ALLOW.indexOf(prop) >= 0,
+        '.' + b.cls + ':focus-visible 用了占空间的属性 ' + prop
+        + '（聚焦时元素会变形/挤动相邻元素）: ' + d);
+    });
+  });
+});
+
+/* 324 回归保护：这次只加焦点规则，v1.38.0 的容器查询与容器本体必须原样还在。 */
+testExtra('324 回归：焦点改动没波及 v1.38.0 的 @container 与 container-type', () => {
+  [
+    '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
+    '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
+    '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
+  ].forEach((r) => assert.ok(src.includes(r), 'v1.38.0 的容器查询被删/被改写：' + r));
+  const list = cssRuleBodies('.gt-sessions-list');
+  assert.ok(list.some((b) => /(?:^|;|\s)container-type\s*:\s*inline-size\s*(?:;|$)/.test(b)),
+    '.gt-sessions-list 丢了 container-type:inline-size —— 窄侧栏降级规则永远不触发');
+});
+
 if (extraFailures.length) {
   console.error('FAIL extras ' + extraPassed + '/' + EXTRA_TOTAL);
   extraFailures.forEach((f) => console.error(' - ' + f));
