@@ -2,6 +2,32 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.27.0] - 2026-12-11
+
+这一版只修一处**存在了 22 个版本、任何测试都不会变红**的布局 bug：会话总览视图的每一行右侧被裁掉 345px。被裁掉的正是记录数、压缩数、工具调用数、燃烧条 —— 这个视图存在的理由。
+
+### Added
+
+- **`docs/ARCHITECTURE.md` 新增第 36 节「布局 bug 不会让测试变红」**：1680×1050 视口的实测数字表（`.gt-root` / `.gt-body` 的 right = 1680，`.gt-sessions` / `.gt-session` 的 right = 2025）、flexbox `min-width:auto` 的成因、为什么 22 个版本都没发现（单元测试测不到布局 / 探针采到了正确数字却没被追问 / 检查工具从不报「超出视口」），以及那条可复用判断 —— UI 探针必须有一条无条件几何断言：任何渲染块的 `getBoundingClientRect().right` 必须 `<= window.innerWidth`，除非它故意横向滚动。
+
+### Changed
+
+- **`.gt-sessions` 增加 `min-width:0`**：父级 `.gt-body` 是 `display:flex`，而 flex 项默认 `min-width:auto`，不允许收缩到内容宽度以下 —— 容器 755px、子项撑到 1100px。加上 `min-width:0` 后子项可收缩：修复前 `w=1100 right=2025`，修复后 `w=755 right=1680`。
+- **不改布局结构本身**：不改列宽、不改排序、不改任何字段的渲染逻辑；只让容器允许收缩。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS、失败 0 条。
+- 文档自检：`CHANGELOG.md` 的 `[1.27.0]` 段含 `### Added` / `### Changed` / `### Verified` 三个小节；`docs/ARCHITECTURE.md` 含「布局 bug 不会让测试变红」；`package.json` 的 `version` 为 `1.27.0`。
+- **1680×1050 那组数字不是本切片测的**：修复前后的 `w` / `right` 来自实现方的浏览器实测，本切片只把它写进文档，没有重跑；本切片也没有跑 `npm test` 与 `test/*.mjs`（并发纪律）。
+
+### 已知限制
+
+- **只修了 `.gt-sessions` 这一处**：其它视图（`/sessions` 列表、事件表、派发摘要等）是否也有同类 `min-width:auto` 问题，**没有系统排查** —— 这次的修法是「按现象定点」，不是「把 flex 项扫一遍」。
+- **严重程度依赖窗口宽度**：溢出量 = 内容宽度 − 容器宽度。侧栏窄、屏幕宽时可能整列都在视口内（不裁）；反之把侧栏拖窄或屏幕变宽，同一个 bug 会重新可见。所以「这次没裁」不等于「修过了」。
+- **几何断言没有变成常驻闸门**：第 36 节写的 `right <= innerWidth` 是一条探针规范，尚未落进任何自动化脚本；不写这条断言的探针依然发现不了同类问题。
+
 ## [1.26.0] - 2026-12-11
 
 这一版只改一处显示文案背后的数字：面板底部「已折叠更早的 N 个事件」里的 N，一直是**折叠后的行数**而不是事件数。受控实验证明，它能把 800 条说成 208 条。
