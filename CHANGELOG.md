@@ -2,6 +2,66 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.17.0] - 2026-12-11
+
+这一版修的是**文档说错了自己的测试**：`README.md` 把 `npm test` 写成 4 步，实际是 11 步。
+
+实测（`package.json` 的 `test` 脚本）：6 条 `node --check` + 四套测试 + CHANGELOG 完整性闸门，共 11 条命令。README 只写了 `node --check client.js`、`node --check index.js`、`node test/logic.mjs`、`node test/apps-host.mjs` 这 4 步，漏了 3 条 `--check`（`scripts/verify-live.mjs`、`scripts/verify-history-real.mjs`、`scripts/check-changelog-completeness.mjs`）、`test/examples.mjs`、`test/install.mjs` 与 CHANGELOG 闸门。同一段过时描述在 README 出现 **3 处**（270 / 273 / 317 行）。外部贡献者据此以为 `npm test` 只测两个文件，不知道它还会跑安装测试与 CHANGELOG 闸门。
+
+这是 v1.14.0、v1.15.0、v1.16.0 同一个错误的**第四次**：拿「存在」当「有效」。前三次是拿 `apps.json` 的、`index.js` 的、验证脚本的**存在**当有效性证明，这次是拿**文档的存在**当「文档准确」。
+
+### 颜色修正：泳道恢复原始色彩 / Lane colors restored
+
+用户反馈「子 agent 的颜色都淡了，改回来，要原始色彩」。查证结论：**色值本身没问题，是渲染时层层打折**。
+
+`LANE_COLORS` 一直是饱和的（`#3B82F6` 蓝 / `#8B5CF6` 紫 / `#10B981` 绿 / `#DB2777` 粉），淡的是下面四处透明度折扣。这四处从 v1.0.0 基线导入时就存在 —— 不是回归，是一直如此。
+
+| 位置 | 改前 | 改后 | 说明 |
+| --- | --- | --- | --- |
+| 泳道竖线 | `dimmed ? 0.18 : 0.8` | `dimmed ? 0.3 : 1` | 竖线是泳道最直接的标识 |
+| 分叉虚线 | `dimmed ? 0.18 : 0.9` | `dimmed ? 0.3 : 1` | 同上 |
+| `.gt-lane-bar`（泳道卡片进度条） | `opacity:.85` | 去掉 opacity | 全色 |
+| `.gt-g.tool`（工具节点圆点） | `opacity:.75` | 去掉 opacity | 全色 |
+
+另有一处不是透明度、效果相同：光束 glow 的 `feGaussianBlur` 从 `stdDeviation: 2.2` 收到 `1.2` —— 高斯模糊会把 2.2px 描边的饱和色摊薄，看起来发灰。
+
+**聚焦态仍然压暗**：`focusLane` 下其余泳道从 0.18 抬到 0.3，但没有取消。那是「其余泳道是背景」的**信息层级**，不是装饰；0.3 是「看得见、但明确是背景」的分界。
+
+**为什么之前没人发现**：每处单看都只是「稍微淡一点」，四层叠起来才是用户看到的「颜色都淡了」。单点检查看不出来 —— 要问的是「这些折扣加起来是什么效果」，而折扣是按**乘积**叠加的。
+
+### Added
+
+- **新增 `scripts/docs-check.mjs`（零依赖）**：让文档漂移能被 CI 抓住，而不是靠发布前人工扫一眼。四类检查 —— 文档里的 `npm run <x>` 必须在 `package.json` 的 `scripts` 里存在；文档里的 `scripts/*.mjs` / `test/*.mjs` / `docs/*.md` 路径必须存在；**文档里对 `npm test` 组成的描述必须与实际逐项一致**（漏了哪几条、多了哪几条都打印出来）；文档里的版本号不得高于 `package.json` 的版本（**WARN，不是 FAIL**）。
+- **泳道配色恢复原始饱和度（只改渲染，不改色值）**：`LANE_COLORS` 的四个色值一个没动（`#3B82F6` / `#8B5CF6` / `#10B981` / `#DB2777`），动的是渲染层的折扣 —— 泳道竖线与分叉虚线的非聚焦态从 `0.8` / `0.9` 收到 `1`、聚焦态从 `0.18` 抬到 `0.3`；`.gt-lane-bar` 的 `opacity:.85` 与 `.gt-g.tool` 的 `opacity:.75` 直接去掉；光束 glow 的 `stdDeviation` 从 `2.2` 收到 `1.2`。
+- **`docs/ARCHITECTURE.md` 新增第 25 节「文档也会骗人」**：现象、同一个错误模式的第四次、人工全量审计的发现（引用全对、错的只有描述）、为什么检查要分「引用存在性」与「内容准确性」两层、四类检查的取舍、为什么版本号那条只做 WARN。
+
+### Changed
+
+- **`package.json` 接进 `npm test`**：新增 `docs-check` 脚本（= `node scripts/docs-check.mjs`），并在 `test` 脚本末尾追加 `&& node scripts/docs-check.mjs`；同时把 `version` 从 `1.16.0` 升到 `1.17.0`。
+- **`README.md` 的 3 处 `npm test` 描述按实现改写**：改成「6 个入口的 `--check` + 四套测试 + CHANGELOG 完整性闸门」，并补上 `test/install.mjs`。
+- **`docs/APPS.md` 未改**：本版没有 HTTP 接口或 `apps.json` 字段变化，不为对齐版本号而凑改动。
+- **泳道与光束去掉透明度折扣，恢复原始色彩**：把「色值饱和、渲染发灰」这件事按渲染层修掉，而不是去调 `LANE_COLORS` 的色值 —— 色值本来就是对的，改色值只会把「本来就正确的东西」当问题。聚焦态的压暗保留，只从 0.18 抬到 0.3。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.17.0`；`/docs-check/.test(package.json.scripts.test)` → `true`。
+- 文档自检：`CHANGELOG.md` 含 `[1.17.0]` 段且位于 `[1.16.0]` 之前；`docs/ARCHITECTURE.md` 含「文档也会骗人」一节。
+- 文档自检：`git diff -- package.json` 只动三处 —— `version`、`scripts` 新增 `docs-check`、`test` 末尾追加一条命令；别的键一个没动。
+- 渲染改动自检：`git diff -- client.js` 里颜色相关的行只有五处（两处 `opacity: dimmed(...) ? ... : 1`、两条 CSS 去 `opacity`、一处 `stdDeviation: '1.2'`），`LANE_COLORS` 的四个色值未改；**未做像素级视觉回归**，观感靠人眼确认。
+- **本节不声明「测试通过」**：本版改的是文档与版本号。`npm test` 未在本机运行（并发改动期间有配置锁），`scripts/docs-check.mjs` 的实跑结论也不由本节声明。
+
+### 已知限制
+
+- **`docs-check` 只能查机械可判的东西**：引用是否存在、`npm test` 组成是否逐项一致、版本号是否越界。它**查不出「描述性文字说错了事实」** —— 散文里写错的行为描述（例如「某条路由返回 X」而实际返回 Y）、或者语义正确但措辞不同的说法被判不一致，都在这条防线之外；文档准确性仍然要靠人读。
+- **版本号那条只做 WARN 是故意的**：历史叙述里出现旧版本号（如「v1.9 的 `/health`」）是正常现象，判红只会逼人去改历史记录，最后演变成删内容换绿灯。
+- **`test` 末尾多了 `docs-check` 一步，文档里的组成描述要跟着对**：本版的 README 描述是「6 个入口 + 四套测试 + CHANGELOG 闸门」，没有点出末尾这一步。若组成比对按字面逐条比，就会自红 —— 要么脚本排除自身，要么描述补一句，属于同一条防线的第一批使用反馈。
+- **打 tag 之前 `scripts/check-changelog-completeness.mjs` 的 F3 必然是红的**：它要求「CHANGELOG 顶部版本 == `package.json` 版本 == 最新 tag」，而本仓库最新 tag 仍是 `v1.16.0`。这不是回归，打完 `v1.17.0` tag 后该判据才成立。
+- **聚焦态下其余泳道仍会压暗到 0.3**：这是 `focusLane` 的层级语义（其余泳道是背景），不是漏改的折扣；调到 1 等于取消聚焦的信息层级。0.3 是「看得见、但明确是背景」的取值，不是随手挑的中间值。
+- **颜色修正只修了四处透明度折扣与一处 glow 模糊**：树里别处的 `opacity`（历史提示、节奏与效果标签等）是文字次要度，不属泳道标识，未动。若后续再觉得某处发灰，先按「几层折扣乘起来是多少」去算，别直接调色值。
+
+---
+
 ## [1.16.0] - 2026-12-11
 
 这一版修的是**验证脚本跟不上功能**：两个随源码发布的验证脚本还躺在仓库里，断言却停在旧契约上。
