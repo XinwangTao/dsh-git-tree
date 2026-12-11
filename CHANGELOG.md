@@ -2,6 +2,35 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.46.0] - 2026-12-12
+
+这一版**不加功能、不改行为**：把 v1.43.0–v1.45.0 三轮无障碍工作**补进文档**。此前这三轮的用户可感知变化在 `README.md` 里**一个字都没有** —— `Enter` 全文 0 命中，读文档的人会以为只能用鼠标。
+
+### Added
+
+- **`README.md` 新增「键盘与无障碍 / Keyboard & accessibility」小节**：换行键（`↑` / `↓` / `j` / `k`）、`Enter` 预览、焦点可见（`:focus-visible` + 盒内 `outline`，鼠标点击不出环）、两条 ARIA 通道（会话列表 `aria-activedescendant`，树视图 roving tabindex），并如实写两条已知限制。
+- **`README.md` 的「看树」两段补键盘路径**：中文段说明「选中一行后按 `Enter` 走同一条路径」，英文段同步；两段都写明**对当前会话按 `Enter` 不预览、只给一次性提示条**（它本来就在看实时树）。
+- **`docs/ARCHITECTURE.md` 新增第 54 节「无障碍不是一个功能，是一串没人测的默认值」**：三个现象（`Enter` 调错函数 / 7 个元素焦点不可见 / 焦点与选中之间没通道）、三个论点（默认值不报错、只会被「换个人用」发现 / 44 个版本一次没测过 / 文档滞后本身是缺陷）、一条可复用判断。
+
+### Changed
+
+- **只改文档**：`README.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md` 三个文件；`client.js` / `index.js` / `test/` / `scripts/` / `package.json` 一行未动。
+- **不写夸大的承诺**：README 与架构节都没有出现「完全无障碍」「WCAG AA 合规」这类说法，只写实际做到的四件事（焦点可见、方向键可用、`Enter` 可用、ARIA 通道已接）。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS、失败 0 条 / 警告 0 条，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 54 节后重跑仍全绿）。
+- `[1.46.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含第 54 节标题；`README.md` 含 `Enter`（三条 `node -e`，各 exit 0）。
+- **本节只写文档，不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`；三轮的断言数与浏览器实测（21/21、焦点 7 → 0、焦点 1→2）由实现方实测，本节只如实转述，**没有重新跑**。
+
+### 已知限制
+
+- **没跑真实读屏器（NVDA / VoiceOver）** —— 只测了 DOM / ARIA 属性与真实按键下的焦点位置。
+- **树视图的 roving tabindex 仍需要「先建立一次选中」才能 Tab 进去**（无选中时全部 `tabindex=-1`）。这是 roving 模型的固有行为，但对第一次进入的用户来说仍是「要先用方向键」。
+- **`.gt-sessions` 容器（`role="group"`、`tabindex=0`）仍是一个独立 Tab 停点**，焦点先进它再进 `listbox` —— 这是两跳，不是典型 listbox 模型。
+
 ## [1.45.0] - 2026-12-12
 
 这一版**不新增指标、不加字段**：修的是一个无障碍缺口 —— 会话列表（`role="listbox"`）与树视图（`role="tree"`）都是「焦点不动而选中动」，`aria-selected` 变了，**却没有任何东西告诉辅助技术「选中变成谁了」**。
