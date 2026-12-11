@@ -2,6 +2,35 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.35.0] - 2026-12-11
+
+`/git-tree/health` 是诊断端点：用户面板空白时，第一件事就是查它。冷缓存（DSH 刚重启）时它回 `sessions: { scanned: 0, total: 0, partial: false }`，而同一时刻 `/git-tree/sessions` 如实报出 972 个会话 —— `total: 0` 的真实含义是「不知道」，读起来却是「一个会话都没有」。**它把「缓存还没预热」伪装成「没有数据」，把人引去查一个不存在的问题。** 这是本仓库第 4 次修同一类错误（`burn` v1.5.1 / `pressure` v1.11.0 / `callsPerTurn` v1.22.0 之后）：**算不出来就给 `null`，绝不伪造 `0`。**
+
+### Added
+
+- **`/git-tree/health` 的 `sessions` 新增 `cached`（布尔）**：`true` 表示这次响应读到的是上一次扫盘的缓存摘要；`false` 表示还没扫过盘，此时 `scanned` / `total` / `partial` **三个都是 `null`**。消费者不用再靠 `total === null` 去猜。
+- **`test/apps-host.mjs` 新增断言覆盖这条区分**：冷缓存 → 三个统计量全为 `null` 且 `cached: false`；连着再调一次 `/health` 仍是 `cached: false`（health 确实不扫盘）；**空会话根先扫一次盘、再查 health → `total: 0` + `cached: true`** —— 「真的 0」与「未知」必须能分开，修法没有把「确实是 0」连坐成 `null`。
+
+### Changed
+
+- **冷缓存不再伪造 0**：`sessionsCacheSummary()` 无缓存时返回 `{ scanned: null, total: null, partial: null, cached: false }`；有缓存时返回 `{ scanned: value.sessions.length, total: value.total, partial: value.partial, cached: true }`。
+- **`/health` 仍然绝不扫盘**：它只读 `/git-tree/sessions` 留下的缓存（30 秒 TTL），扫盘仍只由 `/sessions` 发起 —— 扫一次要解压几百个会话，诊断端点必须轻量。这条约束没有为了「让 `/health` 自证有数据」而让步。
+- **`docs/APPS.md` 改准**：`sessions` 形状补 `cached`，并删掉「没扫过就是 `0 / 0 / false`」那一句 —— 原文把错误行为写成了契约。**文档记录了一个错误行为，不等于它是对的**；这一版连同文档一起改。
+- **不新增路由、不改隐私清单**：仍是七条路由，`cached` 是既有诊断路由上的新字段。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS。
+- 文档自检：`[1.35.0]` 段含 `### Added` / `### Changed` / `### Verified` 三个小节；`docs/APPS.md` 含 `cached`，且不再含 `0 / 0 / false`。
+- **本节只写不测**：`test/apps-host.mjs` 的断言条数、`269 ok` 与「改回 `0` 会红」由实现方与 Lead 实测，本节如实转述；按并发纪律，本节**没有跑 `npm test` 与 `test/` 下任何脚本**。
+
+### 已知限制
+
+- **这是一次破坏性的字段变化**：冷缓存时 `sessions.total` 从 `0` 变成 `null`。若有外部脚本靠 `total === 0` 判断「没有会话」，需要改成 `total === 0 && cached === true`（或显式判 `null`）—— 旧判断在冷缓存下会把「未知」当成「空」。
+- **活 Host 未重启**：当前运行的实例仍是旧代码，`cached` 字段要重启 DSH 之后才会出现在 `/health` 响应里；刷新页面解决不了。
+- **`cached` 只表示「有没有扫过」，不表示「扫得新不新」**：缓存有 30 秒 TTL，`cached: true` 不代表数据是此刻的。
+
 ## [1.34.0] - 2026-12-11
 
 上一轮把「全新安装」手工验了一遍：没有会话根、没有 `apps.json` 时五条路由都给出诚实答案；另一个干净 clone 上 `npm test` exit 0（271 条断言全过）、`PII clean`（37 文件 0 命中）、`test/install.mjs` 通过、没有 `apps.json` 被提交。**这一轮普查没有发现缺陷 —— 本版没有修 bug。** 问题不在代码，在证据的寿命：那次全绿只活在一次会话里，`ENOENT` 分支哪天被并回 `missing`，全新用户又会看到「1 个会话目录读不到」，而不会有任何东西变红。这一版把这份契约固化成 `test/fresh.mjs`（31 条断言，已接进 `npm test`），推理记进架构第 43 节。
