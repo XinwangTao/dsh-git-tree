@@ -2,6 +2,34 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.28.0] - 2026-12-11
+
+上一版 release notes 里留了一句自我批评：「真正的兜底是那条几何断言，还没写进 CI。」这一版就是把它做出来：一条能进 CI 的静态检查、一次人工几何体检，以及体检过程中发现并修掉的**检查工具自己的谎**。
+
+### Added
+
+- **`scripts/lint-css-geometry.mjs`：CSS 几何静态检查（不需要浏览器，可进 CI）**。判据：一条 CSS 规则若 `flex-grow > 0`、且没有 `overflow`（`auto` / `hidden` / `scroll`）、且没有 `min-width:0`，则报**警告**；带 `overflow` 不报，因为按规范滚动容器的自动最小尺寸是 0。输出策略：警告不阻断（exit 0），`--strict` 下警告算失败（exit 1），脚本自身出错 exit 2。`--self-test` 用 9 条断言（2 条提取 + 7 条规则样例，含模拟修复前的 `.gt-sessions`）验证检查器本身；`--file <path>` 可检查别的文件。
+- **`docs/ARCHITECTURE.md` 新增第 37 节「检查工具的谎更危险」**：静态检查与人工体检各自覆盖什么、为什么工具文案不能替自己没做的事背书、阳性对照为什么是「全部 0」的前提，以及那条可复用判断 —— 任何「检查通过」的结论，先问它有没有能力报错。
+- **`npm test` 增加两步**：`node --check scripts/lint-css-geometry.mjs` 与 `node scripts/lint-css-geometry.mjs`（非 strict，有警告也不红）。
+
+### Changed
+
+- **lint 脚本的警告文案改口，去掉一句假话**：第一版写的是「…且无 `min-width:0`（**当前实测未溢出**，属同类风险…）」，而它是纯静态分析，从不渲染、从不测量任何矩形；`.gt-sessions` 修复前实测就是溢出 345px。现在改成「…且无 `min-width:0`、也没有 overflow 兜底（静态判断：父级是 flex 且内容变宽时会撑破容器；**是否真的溢出不归本脚本管**）」。
+- **不改任何布局**：这一版只加检查与文档，`client.js` 的 CSS 与渲染逻辑一行没动。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类全 PASS、失败 0 条。
+- 文档自检：`CHANGELOG.md` 的 `[1.28.0]` 段含 `### Added` / `### Changed` / `### Verified` 三个小节；`docs/ARCHITECTURE.md` 含「检查工具的谎」；`package.json` 的 `version` 为 `1.28.0`。
+- **本节只写不测**：受控实验表、五个视图 3700+ 元素的体检、阳性对照、`--self-test` 的 9 条断言，均由实现方实测，本节只如实转述，没有重跑；本节也没有跑 `npm test` 与 `test/` 下的任何脚本（并发纪律）。
+
+### 已知限制
+
+- **静态检查只覆盖 CSS 里能看到的规则**：运行时动态设置的宽度（内联 style、JS 计算、内容驱动的自然宽度）不在它的能力范围内。
+- **几何体检是人工脚本，没进 CI**：CI 里没有运行的 DSH 实例可量，所以「有没有元素真的跑到视口外」至今只能靠人工跑 —— 这条断言仍未成为常驻闸门。
+- **当前 2 条警告（`.gt-body` / `.gt-sessions-state`）保留不修**：它们实测不溢出，加 `min-width:0` 属于无证据的预防性改动，不做；警告留着记录的是「同类风险」，不是「已知 bug」。
+
 ## [1.27.0] - 2026-12-11
 
 这一版只修一处**存在了 22 个版本、任何测试都不会变红**的布局 bug：会话总览视图的每一行右侧被裁掉 345px。被裁掉的正是记录数、压缩数、工具调用数、燃烧条 —— 这个视图存在的理由。
