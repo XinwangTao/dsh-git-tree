@@ -267,10 +267,10 @@ GitTree 是 DSH 桌面版的一个插件（不是独立应用），装好后会�
 
 ## 开发 / Development
 
-> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` plus both test suites, `npm run pii` runs the PII scan, and `npm run verify:live` probes the Host routes on a running DSH. The `examples/` directory ships three ready-to-copy `apps.json` presets (desktop apps, web links, mixed).
+> English: Zero build — edit `client.js` and refresh the page; edit `index.js` and restart DSH. `npm test` runs `node --check` over six entry files plus four test files and two gates (CHANGELOG completeness, docs consistency), `npm run pii` runs the PII scan, and `npm run verify:live` probes the Host routes on a running DSH. The `examples/` directory ships three ready-to-copy `apps.json` presets (desktop apps, web links, mixed).
 
 - **零构建**：`client.js` 是被 DSH 原样拼接进浏览器的经典脚本，改完**刷新页面**即可；`index.js` 是 Host 模块，改完要**重启 DSH**。
-- **跑测试**（Node ≥ 20）：`npm test` = `node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs`；也可以分开跑 `npm run test:logic` / `npm run test:host`。
+- **跑测试**（Node ≥ 20）：`npm test` = 语法检查（`node --check`，覆盖 6 个入口：`client.js`、`index.js`、两个验证脚本、changelog 脚本、`test/examples.mjs`）+ 四套测试（`test/logic.mjs` 纯逻辑、`test/apps-host.mjs` Host 路由、`test/examples.mjs` 预设、`test/install.mjs` 安装器）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG、`scripts/docs-check.mjs` 校验文档与实现是否一致）；也可以分开跑 `npm run test:logic` / `npm run test:host` / `npm run test:examples`。
 - **PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
 - **活体验证**：`npm run verify:live`（= `node scripts/verify-live.mjs`）对运行中的 DSH 打一遍 Host 路由，需要 `--url` 指到端口、401 时再补 Cookie；完整用法见下方「验证」一节。
 - **安装器**：`node scripts/install.mjs --profile desktop --dry-run` 先看计划，去掉 `--dry-run` 真装。
@@ -310,11 +310,11 @@ dsh-git-tree/
 
 ## 验证 / Verification
 
-> English: Four layers, fastest first — `npm test` (syntax plus both suites), `npm run pii` (pre-publish scan), `npm run verify:live` (probes the Host routes on a running DSH), and `npm run verify:history` (replays a real on-disk session file; deliberately not part of `npm test`).
+> English: Four layers, fastest first — `npm test` (syntax over six entry files, plus four test files and two gates), `npm run pii` (pre-publish scan), `npm run verify:live` (probes the Host routes on a running DSH), and `npm run verify:history` (replays a real on-disk session file; deliberately not part of `npm test`).
 
 由快到慢四层，前两层进 CI，后两层都要真环境（一台开着 DSH 的机器 / 一份真实会话文件）：
 
-1. **语法 + 单测**：`npm test` = `node --check client.js && node --check index.js && node test/logic.mjs && node test/apps-host.mjs`。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把四条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
+1. **语法 + 单测**：`npm test` = 语法检查（`node --check`，6 个入口）+ 四套测试（`test/logic.mjs` / `test/apps-host.mjs` / `test/examples.mjs` / `test/install.mjs`）+ 两个闸门（`scripts/check-changelog-completeness.mjs` 校验 CHANGELOG，`scripts/docs-check.mjs` 校验文档与实现一致，细节见第 2 条）。`test/logic.mjs` 用 `node:vm` 跑 `client.js` 的纯函数；`test/apps-host.mjs` 用假 `ctx` 把四条路由的 handler 抓出来直接喂请求——所以**改 Host 也不用重启 DSH 就能验**。CI 在 Windows + Ubuntu × Node 20/22/24 上跑这一套。
 2. **发布前 PII 扫描**：`npm run pii`（= `node scripts/pii-scan.mjs`）扫 git 视角下会被提交的文件，命中本机绝对路径 / 用户目录 / token / 私钥 / 硬编码凭据即 exit 1；行尾写 `// pii-allow` 或 `# pii-allow` 可豁免单行。
    **CHANGELOG 完整性**（`npm run changelog`，也已接进 `npm test`）：核对每个 release 区间的提交在 CHANGELOG 里有没有交代。判据分两层——**FAIL 层只放机器能确定判断的事**（每个 tag 有 `## [x.y.z]` 条目 / 条目有必需小节且非空壳 / 顶部版本 == `package.json` == 最新 tag / 版本降序），**WARN 层**才做逐提交关键词匹配。第一版把逐提交匹配写成硬判据，在本仓库产生 17 条假红（提交信息是中文、CHANGELOG 是散文，抽不出英文标识符）——假红会教人忽略闸门，所以降到 WARN，并明说「不等于漏记，也不等于已记载」。`--strict` 才把 WARN 当失败。
 3. **对运行中的 DSH 验真实路由**：`npm run verify:live`（= `node scripts/verify-live.mjs`），用 `--url http://127.0.0.1:<端口>` 指向正在运行的实例，验三组判据——`/git-tree/health` 返回 200 且 `{ok, source, count, error, version}` 形状对；`/git-tree/apps` 返回 200、条数与 health 的 `count` 一致、响应里没有 `target` / `args` / `cwd` 与盘符路径、用户目录；对 `health` / `apps` 发 POST 要 405 且 `allow` 含 GET。DSH 的 Web 载体要签名 cookie，裸打是 401，脚本会按提示让你从 DevTools 复制一条 `dsh-auth-*`，用 `--cookie` 或环境变量 `GITTREE_COOKIE` 传进去（脚本不自造签名）；拿不到 cookie 时 exit 2 = 「测不了」，与「检查失败」的 exit 1 分开。`node scripts/verify-live.mjs --help` 有完整用法。

@@ -3175,7 +3175,7 @@
     '.gt-lane-dot { width:5px; height:5px; border-radius:50%; background:#22c55e; flex:0 0 auto; }',
     '.gt-lane-dot.idle { background: var(--dsw-alias-label-tertiary,#8b919c); }',
     /* 泳道耗时条：宽度百分比内联，颜色取泳道色，只加一个 inline span，不加嵌套层 */
-    '.gt-lane-bar { display:block; height:2px; border-radius:1px; margin-top:1px; opacity:.85; }',
+    '.gt-lane-bar { display:block; height:2px; border-radius:1px; margin-top:1px; }',
     /* 总览：压扁成点阵，只留图形 */
     '.gt-root.dense .gt-title, .gt-root.dense .gt-meta { display:none; }',
     '.gt-root.dense .gt-g-holder { transform: scale(.62); transform-origin: center; }',
@@ -3228,7 +3228,7 @@
     '.gt-g.retry { width:13px;height:13px;border-radius:50%;border:1.5px solid #ef4444;color:#ef4444;font-size:9px; }',
     '.gt-g.artifact { width:12px;height:12px;border:1.5px solid var(--lc);border-radius:2px;position:relative; }',
     '.gt-g.artifact::after { content:\'\';position:absolute;right:-1.5px;top:-1.5px;width:5px;height:5px;background:var(--dsw-alias-bg-base,#14161a);border-left:1.5px solid var(--lc);border-bottom:1.5px solid var(--lc); }',
-    '.gt-g.tool { width:4px;height:4px;border-radius:50%;background:var(--lc);opacity:.75; }',
+    '.gt-g.tool { width:4px;height:4px;border-radius:50%;background:var(--lc); }',
     '.gt-g.wait { width:12px;height:12px;border-radius:50%;border:2px solid #f59e0b;background:transparent; }',
     '.gt-g.xref { width:11px;height:11px;border-radius:50%;border:1.5px dashed var(--lc);background:transparent; }',
     /* 工具条调用节点：方形品牌徽标 */
@@ -4778,13 +4778,15 @@
                 key: 'lane-' + lane.index,
                 d: 'M ' + x + ' ' + y0 + ' L ' + x + ' ' + y1,
                 stroke: lane.color, strokeWidth: 1.4, fill: 'none',
-                opacity: dimmed(lane.index) ? 0.18 : 0.8,
+                /* 全色：竖线是泳道最直接的标识，压到 0.8 会让每个子 Agent 的颜色看着发灰。
+                 * 聚焦态仍然压暗（语义是「其余泳道是背景」），但不压到看不见。 */
+                opacity: dimmed(lane.index) ? 0.3 : 1,
               }));
             });
 
             lanes.forEach(function (lane) {
               if (lane.index === 0) return;
-              const opacity = dimmed(lane.index) ? 0.18 : 0.9;
+              const opacity = dimmed(lane.index) ? 0.3 : 1;
               const fork = lane.forkRowId ? byId.get(lane.forkRowId) : null;
               const start = lane.startRowId ? byId.get(lane.startRowId) : null;
               if (fork && start) {
@@ -5789,7 +5791,7 @@
                   h('svg', { className: 'gt-lines', width: canvasW, height: canvasH },
                     h('defs', null,
                       h('filter', { id: 'gt-glow', x: '-60%', y: '-60%', width: '220%', height: '220%' },
-                        h('feGaussianBlur', { stdDeviation: '2.2' })
+                        h('feGaussianBlur', { stdDeviation: '1.2' })
                       ),
                       h('mask', { id: 'gt-node-mask', maskUnits: 'userSpaceOnUse', x: 0, y: 0, width: canvasW, height: canvasH },
                         h('rect', { x: 0, y: 0, width: canvasW, height: canvasH, fill: '#fff' }),

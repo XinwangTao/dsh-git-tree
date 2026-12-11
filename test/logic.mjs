@@ -969,7 +969,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 185;
+const EXTRA_TOTAL = 192;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3373,6 +3373,120 @@ testExtra('185 lastDiag 暴露 staleVersion', () => {
   assert.equal(off.staleVersion, null, '不提示时 staleVersion 应为 null，实际 ' + off.staleVersion);
   // 不猜：stale=true 但缺 repoVersion 时也不上屏
   assert.equal(X.staleVersionText({ version: '1.9.0', repoVersion: null, stale: true }, 'zh'), '');
+});
+
+/* ================= 泳道「必须全色」的源码契约（186–192） =================
+ * 用户反馈「子 agent 的颜色都淡了」。下面是**源码契约**断言，不是渲染验证：
+ * vm sandbox 里 CSS 字符串不参与样式计算，JSX 的 opacity 也不进 lastDiag，
+ * 所以「渲染出来一定是 1.0」这种断言只能造假 —— 假断言比没有更糟，故不做。
+ * 这里只咬住 client.js 源码里的字面量：谁把透明度折扣加回去，谁在这里变红。
+ * 具体数值一律以源码为准，不硬编码任务书里的写法。
+ */
+
+/** 按选择器取 CSS 规则块正文。选择器后允许空白，但必须紧跟左花括号，
+ *  因此引号里的 className（.gt-lane-bar 出现在 JSX 里）不会被误命中。 */
+function cssRuleBodies(selector) {
+  const bodies = [];
+  let from = 0;
+  for (;;) {
+    const at = src.indexOf(selector, from);
+    if (at < 0) return bodies;
+    let j = at + selector.length;
+    while (j < src.length && /\s/.test(src[j])) j += 1;
+    if (src[j] !== '{') { from = j; continue; }
+    const end = src.indexOf('}', j);
+    if (end < 0) return bodies;
+    bodies.push(src.slice(j + 1, end));
+    from = end + 1;
+  }
+}
+
+/** 把 cond ? 压暗值 : 全色值 拆开；没有三元就返回 dim=null、full=整个字面量。 */
+function splitOpacity(expr) {
+  const s = String(expr || '').trim();
+  const q = s.indexOf('?');
+  if (q < 0) return { cond: null, dim: null, full: s };
+  const rest = s.slice(q + 1);
+  const c = rest.indexOf(':');
+  if (c < 0) throw new Error('透明度三元表达式不完整: ' + s);
+  return { cond: s.slice(0, q).trim(), dim: rest.slice(0, c).trim(), full: rest.slice(c + 1).trim() };
+}
+
+function opacityNumber(text, label) {
+  const n = Number(String(text).trim());
+  if (!isFinite(n)) throw new Error(label + ' 不是数字字面量: ' + text);
+  return n;
+}
+
+/** 泳道竖线：key: 'lane-' + lane.index 那个 path 上的 opacity。 */
+function laneLineOpacity() {
+  const m = /key: 'lane-' \+ lane\.index,[\s\S]{0,600}?opacity: ([^,\n]+),/.exec(src);
+  assert.ok(m, '找不到泳道竖线的 opacity（源码结构变了？先修断言，别让它空转）');
+  return m[1].trim();
+}
+
+/** 分叉/合流虚线：path 上只引用局部变量，要再追它的赋值。 */
+function forkDashOpacity() {
+  const m = /key: 'fork-' \+ lane\.index,[\s\S]{0,400}?opacity: ([A-Za-z_$][\w$]*)/.exec(src);
+  assert.ok(m, '找不到分叉虚线的 opacity');
+  const name = m[1];
+  const decl = new RegExp('(?:const|let|var)\\s+' + name + '\\s*=\\s*([^;\\n]+);').exec(src);
+  assert.ok(decl, '分叉虚线的 ' + name + ' 找不到赋值');
+  return decl[1].trim();
+}
+
+/* 186 CSS：泳道耗时条不再整体降透明（改前 opacity:.85） */
+testExtra('186 CSS .gt-lane-bar 不带 opacity', () => {
+  const bodies = cssRuleBodies('.gt-lane-bar');
+  assert.ok(bodies.length >= 1, '找不到 .gt-lane-bar 规则块，断言不能空转');
+  bodies.forEach((b) => assert.ok(!/opacity/i.test(b), '.gt-lane-bar 的透明度又加回来了: ' + b.trim()));
+});
+
+/* 187 CSS：tool 小圆点不再整体降透明（改前 opacity:.75） */
+testExtra('187 CSS .gt-g.tool 不带 opacity', () => {
+  const bodies = cssRuleBodies('.gt-g.tool');
+  assert.ok(bodies.length >= 1, '找不到 .gt-g.tool 规则块，断言不能空转');
+  bodies.forEach((b) => assert.ok(!/opacity/i.test(b), '.gt-g.tool 的透明度又加回来了: ' + b.trim()));
+});
+
+/* 188 泳道竖线：非聚焦分支必须 1（原来 0.8，看着发灰） */
+testExtra('188 泳道竖线非聚焦透明度是 1', () => {
+  const t = splitOpacity(laneLineOpacity());
+  assert.ok(t.cond && t.cond.indexOf('dimmed') >= 0, '竖线 opacity 不再按 dimmed 区分: ' + (t.cond || '无三元'));
+  assert.equal(opacityNumber(t.full, '竖线非聚焦透明度'), 1, '竖线非聚焦态必须全色，实际 ' + t.full);
+});
+
+/* 189 分叉/合流虚线：同上（原来 0.9） */
+testExtra('189 分叉虚线非聚焦透明度是 1', () => {
+  const t = splitOpacity(forkDashOpacity());
+  assert.ok(t.cond && t.cond.indexOf('dimmed') >= 0, '虚线 opacity 不再按 dimmed 区分: ' + (t.cond || '无三元'));
+  assert.equal(opacityNumber(t.full, '虚线非聚焦透明度'), 1, '虚线非聚焦态必须全色，实际 ' + t.full);
+});
+
+/* 190 没把 focus 语义改坏：聚焦态仍压暗（0 < v < 1），不是全 1 */
+testExtra('190 聚焦态仍然压暗（未退化成全 1）', () => {
+  [['竖线', laneLineOpacity()], ['虚线', forkDashOpacity()]].forEach((pair) => {
+    const t = splitOpacity(pair[1]);
+    const v = opacityNumber(t.dim, pair[0] + '聚焦透明度');
+    assert.ok(v > 0 && v < 1, pair[0] + '聚焦态应压暗但可见（0<v<1），实际 ' + v);
+  });
+});
+
+/* 191 泳道光束 glow：模糊上限 1.5（2.2 会把泳道色晕成灰白）。
+ *     注意 #gt-beam-glow（2.6）是飞行动效光晕，语义不同，不在本条范围。 */
+testExtra('191 gt-glow 的 feGaussianBlur 不超过 1.5', () => {
+  const m = /id: 'gt-glow'[\s\S]{0,400}?stdDeviation: '([\d.]+)'/.exec(src);
+  assert.ok(m, '找不到 #gt-glow 的 feGaussianBlur');
+  const n = opacityNumber(m[1], 'gt-glow stdDeviation');
+  assert.ok(n > 0, 'gt-glow 的 stdDeviation 不能为 0: ' + n);
+  assert.ok(n <= 1.5, 'gt-glow 模糊又调大到 ' + n + '（上限 1.5）');
+});
+
+/* 192 兜底：耗时条的内联 style 也不许写 opacity */
+testExtra('192 .gt-lane-bar 内联 style 不带 opacity', () => {
+  const m = /className: 'gt-lane-bar'[\s\S]{0,300}?style: \{([^}]*)\}/.exec(src);
+  assert.ok(m, '找不到 .gt-lane-bar 的内联 style');
+  assert.ok(!/opacity/i.test(m[1]), '耗时条把透明度写进了内联 style: ' + m[1].trim());
 });
 
 if (extraFailures.length) {

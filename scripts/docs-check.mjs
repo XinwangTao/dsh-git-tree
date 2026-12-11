@@ -1,0 +1,317 @@
+#!/usr/bin/env node
+/**
+ * 文档一致性闸门：把「文档写错了」变成 CI 能抓到的事。
+ *
+ * ## 为什么需要
+ *
+ * README 曾把 npm test 写成 4 步（两个 --check + 两个测试），而当时它已是 11 步：
+ * 多了三条 --check、test/examples.mjs、CHANGELOG 闸门与 test/install.mjs（接进本脚本后是 12 步）。
+ * 外部贡献者据此以为 npm test 只测两个文件，不知道它还会跑安装测试与 CHANGELOG 闸门。
+ * 这正是「文档存在 != 文档准确」，和 v1.14/1.15/1.16 修的「存在 != 有效」是同一个模式。
+ *
+ * ## 四类判据
+ *   1. 文档里的 npm run <x> 必须在 package.json 的 scripts 里存在。
+ *   2. 文档里的 scripts/ 与 test/ 的 .mjs、docs/ 的 .md 路径必须真的存在。
+ *   3. 文档对 npm test 组成的描述必须与实际一致，分三条子判据：
+ *      3a 写成命令链（npm test = 以 && 连接的一串命令）的，逐项比对，打印漏了/多了哪几条；
+ *      3b 用散文写数量的（如「覆盖 6 个入口」「四套测试」），拿数量对实际条数；
+ *      3c npm test 会检查/运行的每个文件，README 应当至少提到过一次
+ *         （贡献者正是从 README 才知道 npm test 到底跑什么）。
+ *         这一条只 WARN：少列一个文件不等于写错，属人工判断，不该红。
+ *   4. 文档里的版本号高于 package.json 版本 —— 只 WARN，可能是历史叙述。
+ *
+ * ## 设计取舍：宁可少查一类，也不要假红
+ * 本仓库有过「假红教人忽略闸门」的先例（见 README 的 CHANGELOG 闸门一段），所以：
+ *   - 只查三类明确的路径，不猜别的；通配符与外链一律跳过；
+ *   - 相对路径先按仓库根解析，再按「引用它的文档所在目录」解析，两边都没有才报；
+ *   - 版本号只 WARN；数量判据只在同一行提到 npm test 时才生效。
+ *
+ * 零依赖：只用 node:fs / node:path / node:url，可在 CI 的干净 clone 上直接跑，
+ * 不读 apps.json、不联网、不依赖用户目录。
+ *
+ * 用法：node scripts/docs-check.mjs
+ * 退出码：0 = 无硬失败（允许 WARN）；1 = 有硬失败。
+ */
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import process from "node:process";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const PKG = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
+const SCRIPTS = PKG.scripts ?? {};
+const PKG_VERSION = String(PKG.version ?? "");
+
+const RUN_RE = /npm run ([a-z][a-z:-]+)/g;
+const PATH_RE = /(?<![\w/.\-])(?:scripts|test|docs)\/[\w.-]+\.(?:mjs|md)/g;
+const CHAIN_RE = /`npm test`\s*=\s*`([^`]+)`/;
+const CLAIM_RE = /`npm test`\s*=/;
+const PROSE_ENTRY_RE = /(?<![十百几])(\d+|[一二三四五六七八九十两])\s*个入口/g;
+const PROSE_SUITE_RE = /(?<![十百几])(\d+|[一二三四五六七八九十两])\s*套测试/g;
+const EN_ENTRY_RE = /\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+entry\s+files?\b/gi;
+const EN_SUITE_RE = /\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+test\s+files?\b/gi;
+const VERSION_RE = /(?<![\d.])v?(\d+\.\d+\.\d+)(?![\d.])/g;
+const CN_DIGITS = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+const EN_DIGITS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+
+function collectDocs() {
+  const docsDir = join(REPO_ROOT, "docs");
+  const nested = existsSync(docsDir)
+    ? readdirSync(docsDir)
+        .filter((name) => name.endsWith(".md"))
+        .sort()
+        .map((name) => "docs/" + name)
+    : [];
+  return ["README.md", ...nested];
+}
+
+const DOCS = collectDocs();
+const SOURCES = DOCS.map((rel) => {
+  const abs = join(REPO_ROOT, rel);
+  return { rel, lines: existsSync(abs) ? readFileSync(abs, "utf8").split(/\r?\n/) : null };
+});
+
+function splitChain(text) {
+  return text
+    .split("&&")
+    .map((step) => step.trim().replace(/\s+/g, " "))
+    .filter((step) => step.length > 0);
+}
+
+const testChain = splitChain(String(SCRIPTS.test ?? ""));
+const checkSteps = testChain
+  .map((step) => /^node --check (\S+)$/.exec(step))
+  .filter((match) => match !== null)
+  .map((match) => match[1]);
+const runTestFiles = testChain
+  .map((step) => /^node (test\/[\w.-]+\.mjs)$/.exec(step))
+  .filter((match) => match !== null)
+  .map((match) => match[1]);
+const chainPaths = [
+  ...new Set(
+    testChain
+      .map((step) => /^(?:node --check |node )([\w./-]+\.(?:mjs|js))$/.exec(step))
+      .filter((match) => match !== null)
+      .map((match) => match[1]),
+  ),
+];
+
+function isScopedPath(ref) {
+  if (ref.includes("*")) return false;
+  return ref.startsWith("docs/") ? ref.endsWith(".md") : ref.endsWith(".mjs");
+}
+
+function pathExists(ref, fromDoc) {
+  const bases = [REPO_ROOT, join(REPO_ROOT, dirname(fromDoc))];
+  return bases.some((base) => existsSync(join(base, ref)));
+}
+
+function toNumber(token) {
+  if (/^\d+$/.test(token)) return Number(token);
+  if (Object.prototype.hasOwnProperty.call(CN_DIGITS, token)) return CN_DIGITS[token];
+  const lowered = String(token).toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(EN_DIGITS, lowered)) return EN_DIGITS[lowered];
+  return null;
+}
+
+function greaterThan(text, other) {
+  const a = text.split(".").map((part) => Number.parseInt(part, 10));
+  const b = other.split(".").map((part) => Number.parseInt(part, 10));
+  for (let i = 0; i < 3; i += 1) {
+    const left = Number.isFinite(a[i]) ? a[i] : 0;
+    const right = Number.isFinite(b[i]) ? b[i] : 0;
+    if (left !== right) return left > right;
+  }
+  return false;
+}
+
+function eachLine(visitor) {
+  for (const { rel, lines } of SOURCES) {
+    if (!lines) continue;
+    lines.forEach((line, index) => visitor(rel, index + 1, line));
+  }
+}
+
+function collectClaims(line, regex) {
+  regex.lastIndex = 0;
+  const out = [];
+  let match;
+  while ((match = regex.exec(line)) !== null) {
+    const value = toNumber(match[1]);
+    if (value !== null) out.push({ text: match[0], value });
+  }
+  return out;
+}
+
+const fails = [];
+const warns = [];
+
+// [1] npm run 引用
+eachLine((rel, lineNo, line) => {
+  RUN_RE.lastIndex = 0;
+  const seen = new Set();
+  let hit;
+  while ((hit = RUN_RE.exec(line)) !== null) {
+    const name = hit[1];
+    if (seen.has(name)) continue;
+    seen.add(name);
+    if (!Object.prototype.hasOwnProperty.call(SCRIPTS, name)) {
+      fails.push({
+        section: 1,
+        file: rel,
+        line: lineNo,
+        msg: "npm run " + name + " 不在 package.json 的 scripts 里",
+      });
+    }
+  }
+});
+
+// [2] 文件路径引用
+eachLine((rel, lineNo, line) => {
+  PATH_RE.lastIndex = 0;
+  const seen = new Set();
+  let hit;
+  while ((hit = PATH_RE.exec(line)) !== null) {
+    const ref = hit[0];
+    if (seen.has(ref) || !isScopedPath(ref)) continue;
+    seen.add(ref);
+    if (!pathExists(ref, rel)) {
+      fails.push({ section: 2, file: rel, line: lineNo, msg: "引用的路径不存在：" + ref });
+    }
+  }
+});
+
+// [3c] npm test 链上的文件，README 必须提到过
+const readme = SOURCES.find((source) => source.rel === "README.md");
+if (readme && readme.lines) {
+  const readmeText = readme.lines.join("\n");
+  const unmentioned = chainPaths.filter((ref) => !readmeText.includes(ref));
+  if (unmentioned.length > 0) {
+    warns.push({
+      section: 3,
+      file: "README.md",
+      line: 1,
+      msg: "npm test 链上有 " + unmentioned.length + " 个文件 README 从未提到（覆盖不全，供人工确认）",
+      detail: ["未提到: " + unmentioned.join(" | ")],
+    });
+  }
+}
+
+// [3a] [3b] npm test 组成描述
+eachLine((rel, lineNo, line) => {
+  if (!line.includes("npm test")) return;
+  const chain = CHAIN_RE.exec(line);
+  const entryClaims = [...collectClaims(line, PROSE_ENTRY_RE), ...collectClaims(line, EN_ENTRY_RE)];
+  const suiteClaims = [...collectClaims(line, PROSE_SUITE_RE), ...collectClaims(line, EN_SUITE_RE)];
+
+  if (chain) {
+    const documented = splitChain(chain[1]);
+    const missing = testChain.filter((step) => !documented.includes(step));
+    const extra = documented.filter((step) => !testChain.includes(step));
+    if (missing.length === 0 && extra.length === 0) return;
+    const detail = [];
+    if (missing.length > 0) detail.push("漏了: " + missing.join(" | "));
+    if (extra.length > 0) detail.push("多了: " + extra.join(" | "));
+    fails.push({
+      section: 3,
+      file: rel,
+      line: lineNo,
+      msg: "文档 " + documented.length + " 步，实际 " + testChain.length + " 步",
+      detail,
+    });
+    return;
+  }
+
+  for (const claim of entryClaims) {
+    if (claim.value === checkSteps.length) continue;
+    fails.push({
+      section: 3,
+      file: rel,
+      line: lineNo,
+      msg: "文档说「" + claim.text + "」，实际 node --check 有 " + checkSteps.length + " 条",
+      detail: checkSteps.length > 0 ? ["实际: " + checkSteps.join(" | ")] : [],
+    });
+  }
+  for (const claim of suiteClaims) {
+    if (claim.value === runTestFiles.length) continue;
+    fails.push({
+      section: 3,
+      file: rel,
+      line: lineNo,
+      msg: "文档说「" + claim.text + "」，实际执行 " + runTestFiles.length + " 个测试文件",
+      detail: runTestFiles.length > 0 ? ["实际: " + runTestFiles.join(" | ")] : [],
+    });
+  }
+  if (entryClaims.length === 0 && suiteClaims.length === 0 && CLAIM_RE.test(line)) {
+    warns.push({
+      section: 3,
+      file: rel,
+      line: lineNo,
+      msg: "散文描述 npm test 的组成，无法机器比对（只有命令链或数量可机判）",
+    });
+  }
+});
+
+// [4] 版本号（只 WARN）
+if (PKG_VERSION) {
+  eachLine((rel, lineNo, line) => {
+    VERSION_RE.lastIndex = 0;
+    const seen = new Set();
+    let hit;
+    while ((hit = VERSION_RE.exec(line)) !== null) {
+      const found = hit[1];
+      if (seen.has(found)) continue;
+      seen.add(found);
+      if (greaterThan(found, PKG_VERSION)) {
+        warns.push({
+          section: 4,
+          file: rel,
+          line: lineNo,
+          msg: "版本号 " + found + " 高于 package.json 的 " + PKG_VERSION + "（可能是历史叙述）",
+        });
+      }
+    }
+  });
+}
+
+function displayWidth(text) {
+  let width = 0;
+  for (const char of text) width += /[\u3000-\u9fff\uff00-\uffef]/.test(char) ? 2 : 1;
+  return width;
+}
+
+function header(index, title) {
+  const head = "[" + index + "/4] " + title;
+  return "  " + head + " " + ".".repeat(Math.max(2, 30 - displayWidth(head)));
+}
+
+const TITLES = ["", "npm script 引用", "文件路径引用", "npm test 组成描述", "版本号"];
+
+function report(index, entries, failCount, warnCount) {
+  let status = "PASS";
+  if (failCount > 0) status = "FAIL";
+  else if (warnCount > 0) status = "WARN " + warnCount + " 处";
+  console.log(header(index, TITLES[index]) + " " + status);
+  for (const entry of entries) {
+    console.log("        " + entry.file + ":" + entry.line + "  " + entry.msg);
+    for (const extra of entry.detail ?? []) console.log("        " + extra);
+  }
+}
+
+const bySection = (list, section) => list.filter((entry) => entry.section === section);
+const hardFails = fails.length;
+const warnTotal = warns.length;
+
+console.log("=== 文档一致性检查 ===");
+console.log("  审计 " + DOCS.length + " 个文件");
+console.log("");
+for (const index of [1, 2, 3, 4]) {
+  const sectionFails = bySection(fails, index);
+  const sectionWarns = bySection(warns, index);
+  report(index, [...sectionFails, ...sectionWarns], sectionFails.length, sectionWarns.length);
+}
+console.log("");
+console.log("RESULT=" + (hardFails > 0 ? "failed" : "passed"));
+console.log("  失败 " + hardFails + " 条 / 警告 " + warnTotal + " 条");
+
+process.exit(hardFails > 0 ? 1 : 0);
