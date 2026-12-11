@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.49.0] - 2026-12-12
+
+这一版新增一个**排序维度** `eventsPerCall`（事件/调用，`Events per call`）：平均每次工具调用之间发生了多少件事。它不是凭印象想的 —— 此前 9 轮都判定「没有新维度了，该收手了」，而那 9 轮每次的人工候选池都只有 6 个左右；这一轮改成**全量穷举**（9 种构造方式覆盖 59 个基础量，展开成 3744 个候选，再由审查器自动筛到 47 条形态可用的轴）。
+
+### Added
+
+- **新字段 `eventsPerCall` = 事件总数 ÷ 工具调用数**（`index.js` 的 `eventsPerCallOf`）：**2 位小数**；`events <= 0` 或 `toolCalls <= 0` 一律 `null` —— 分母为 0 时比值无定义，**绝不填 0（读起来是「零空隙」）或 Infinity**；除法之后还有一行 `Number.isFinite` 兜底，防止将来放宽判据时把 Infinity 放出去（`JSON.stringify(Infinity)` 是 `null`，漏出去的症状是「静默变成 null」，极难查）。分子分母复用 `makeCounter` 的**同一趟**流式扫描，**零额外读盘**。
+- **`SESSION_SORT_KEYS` 从 9 个变 10 个**：`sort=eventsPerCall` 可排，`null` 与其他被比较字段一致排末尾（`desc` / `asc` 都是）。Host 与客户端两份表必须逐字一致，由 278 号断言强制。
+- **客户端下拉框新增一项「事件/调用」（en `Events per call`）**：只描述「每次调用背后有多少件事」，**不判好坏**。
+- **`docs/APPS.md` 新增「`eventsPerCall`：每次调用之间有多热闹」一节**：口径、`null` 的三类情形、Infinity 双保险，与 `toolCalls` / `records` / `toolEvenness` / `callDensityTrend` 的区别表，以及实测分布（覆盖率 99.3%、432 个不同取值、`= 0` 占比 0%、众数只占 1.0%）。
+- **`docs/ARCHITECTURE.md` 新增第 56 节「穷举比灵感可靠」**：9 轮凭印象挑候选 vs 这轮 3744 个候选的对比，三个论点（候选池的大小就是搜索的边界 / 门槛管不了「分布能不能用」/ 标签只描述不评价），以及「说找不到之前先写出候选池大小」这条可复用判断。
+
+### Changed
+
+- **`docs/APPS.md` 的排序键表从「共 9 个」改成「共 10 个」**，并把 `eventsPerCall` 补进那张表；`sessions[]` 投影的说明补上这个字段、它的口径指针，以及「会话行上不显示数值」这条现状。
+- **只改文档**：本节只动 `docs/APPS.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md` 三个文件。`client.js` / `index.js` / `test/apps-host.mjs` 的改动是实现方的；`README.md` / `package.json` / `scripts/*` / `test/*` 一行未动。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类判据均无失败，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 56 节后重跑仍全绿）。
+- `[1.49.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/APPS.md` 含 `eventsPerCall` 且不再出现「共 9 个」；`docs/ARCHITECTURE.md` 含「穷举比灵感可靠」（三条 `node -e`，各 exit 0）。
+- **本节自己重跑了 `eventsPerCallOf` 的边界**（`node -e` 从 `index.js` 抽函数体执行，不导入模块、不联网、不写盘）：`100/0`、`0/5`、`0/0`、`-1/3`、`Infinity/2` 全为 `null`；`300/100` → `3`、`100/3` → `33.33`、`1015.5/3` → `338.5` —— 2 位小数成立，且 `3` 不会被写成 `3.00`。
+- **本节不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`；断言层面的结论由实现方负责，本节不代为声明。
+
+### 已知限制
+
+- **`max|ρ|` = 0.4550 介于两个已发布指标之间**：比 `toolEvenness` 的 0.53 **低**（更独立），比 `callDensityTrend` 的 < 0.4 **高**（没那么独立）。**它不是最独立的那个** —— 选它的理由是覆盖率（99.3%）与分布形状（432 个不同取值、众数只占 1.0%）最好，不是独立性。
+- **「事件」的口径依赖记录类型集合**：分子就是当前的 `records`（每条非空记录行算一条）。将来新增或减少某些 type，同一个会话的 `eventsPerCall` 会变 —— 跨版本比较前要先看这件事。
+- **它只描述「每次调用之间有多热闹」，不说明热闹是好是坏**：夹着一堆重试与夹着大量思考，数值可能一样。
+- **会话行不显示这个数**：目前只有排序入口，行上没有格子（字段在投影里有值，界面没有渲染）。同第 49 节「字段有值 ≠ 字段可见」的模式，本版没有补这一格的渲染。
+
 ## [1.48.0] - 2026-12-12
 
 这一版**只改注释与文档，不改分页行为**：分页（`offset` / `hasMore`）此前一直标注为「只有单元测试」，**第一次在真实数据上端到端跑通**；同时改准 `index.js` 里一条**声称防了一个 bug、而那个 bug 数学上不可能发生**的注释。`page.length` 写法保留未改，只改说法。
