@@ -524,6 +524,26 @@ function fakeRuntimeSmoke() {
   }));
   const sessionsCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (k2) 有三个会话但其中一行的 records/compactions/toolCalls 全没算出来
+   *      → Host 给 burn=null。这行**不许**画成 0 分，要显示「未统计」，
+   *      并且排序时必须排在末尾（100 分在前）。 */
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-burn-null', project: 'p1', title: '没算出来的会话', mtime: 3000, bytes: 7000, records: null, compactions: null, toolCalls: null, burn: null },
+      { id: 'sess-burn-a', project: 'p1', title: '很烧的老会话', mtime: 1000, bytes: 9000, records: 15762, compactions: 31, toolCalls: 900, burn: 100 },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-plain',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsNullCapture = { nodes: captured.nodes, text: captured.text };
+
   /* (l) 「只显示最近 6 个子代理」：8 个被派发的子代理（+ 主会话 = 9 条泳道）
    *     → 只画主会话 + 最近 6 条子代理泳道，并出现 data-gt="recent-note" 说明条。
    *     开关状态走 localStorage（假 React 的 setState 是空实现，点按钮改不了初始 state）。 */
@@ -557,7 +577,8 @@ function fakeRuntimeSmoke() {
     errorCapture: errorCapture,
     opened, warned, captured: captured, heavyCapture: heavyCapture, compactCapture: compactCapture,
     trimmedCapture: trimmedCapture, plainCapture: plainCapture, bothCapture: bothCapture, trimmedDiag: trimmedDiag,
-    sessionsCapture: sessionsCapture, recentCapture: recentCapture, recentDiag: recentDiag,
+    sessionsCapture: sessionsCapture, sessionsNullCapture: sessionsNullCapture,
+    recentCapture: recentCapture, recentDiag: recentDiag,
   };
 }
 
@@ -640,7 +661,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 101;
+const EXTRA_TOTAL = 108;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -1954,6 +1975,78 @@ testExtra('渲染 smoke 最近 N 个子代理视图', () => {
   assert.equal(plainNotes.length, 0, '默认关闭时不应出现 data-gt="recent-note"');
   assert.equal(smokeResult.plainCapture.nodes.filter((n) => n.props && n.props['data-lane'] !== undefined).length, 1,
     '默认关闭时应画出全部泳道（普通会话只有主会话 1 条）');
+});
+
+/* ===== 102–108：burn=null 是「未统计」，不是 0 分 ===== */
+
+/* 102. burnLevel(null) → 'none'（新档位） */
+testExtra('burnLevel null 返回 none', () => {
+  assert.equal(X.burnLevel(null), 'none', 'null 应是未统计档，不能落回 low');
+});
+
+/* 103. 真算出来的 0 分仍是 low（不能被 null 分支吃掉） */
+testExtra('burnLevel 0 仍是 low', () => {
+  assert.equal(X.burnLevel(0), 'low');
+  assert.equal(X.burnLevel(0.5), 'low');
+});
+
+/* 104. undefined / NaN / 字符串一律 none（不是有限数字就是没算出来） */
+testExtra('burnLevel undefined 返回 none', () => {
+  assert.equal(X.burnLevel(undefined), 'none');
+  assert.equal(X.burnLevel(NaN), 'none');
+  assert.equal(X.burnLevel('50'), 'none');
+  assert.equal(X.burnLevel(Infinity), 'none');
+});
+
+/* 105. 100 分回归 high */
+testExtra('burnLevel 100 仍是 high', () => {
+  assert.equal(X.burnLevel(100), 'high');
+});
+
+/* 106. burn 降序：null 排末尾 */
+testExtra('sortSessions burn desc null 排末尾', () => {
+  const list = [
+    { id: 'nil', burn: null },
+    { id: 'high', burn: 100 },
+    { id: 'low', burn: 5 },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'burn', 'desc').map((s) => s.id), ['high', 'low', 'nil']);
+});
+
+/* 107. burn 升序：null 仍排末尾（关键反例：不许因为 asc 就把 null 当 0 顶到前面） */
+testExtra('sortSessions burn asc null 仍排末尾', () => {
+  const list = [
+    { id: 'nil', burn: null },
+    { id: 'high', burn: 100 },
+    { id: 'low', burn: 5 },
+  ];
+  assert.deepEqual(X.sortSessions(list, 'burn', 'asc').map((s) => s.id), ['low', 'high', 'nil']);
+});
+
+/* 108. 渲染 smoke：burn=null 的行不出现 0 分、显示「未统计」、排末尾 */
+testExtra('渲染 smoke burn=null 显示未统计', () => {
+  const cap = smokeResult && smokeResult.sessionsNullCapture;
+  assert.ok(cap, 'smoke 未渲染 burn=null 的会话视图');
+  const rows = cap.nodes.filter((n) => n.props && n.props['data-session']);
+  assert.equal(rows.length, 2, '应画出 2 个会话行，实际 ' + rows.length);
+  assert.equal(rows[1].props['data-session'], 'sess-burn-null', 'burn=null 的行应排在末尾');
+  const row = rows.find((n) => n.props['data-session'] === 'sess-burn-null');
+  const kids = Array.isArray(row.props.children) ? row.props.children : [row.props.children];
+  const score = kids.find((c) => c && c.props && c.props.className === 'gt-session-score');
+  assert.ok(score, '缺少分数格');
+  assert.equal(score.props.children, '未统计', '应显示「未统计」，实际 ' + score.props.children);
+  assert.notEqual(String(score.props.children), '0', 'burn=null 不许画成 0 分');
+  const bar = kids.find((c) => c && c.props && c.props.className === 'gt-session-bar');
+  assert.ok(bar, '缺少色条占位');
+  assert.equal(bar.props['data-level'], 'none', 'burn=null 的色条 data-level 应为 none');
+  assert.equal(bar.props.children, null, '未统计不该画分色条填充');
+  const text = cap.text.join(' ');
+  assert.ok(text.indexOf('未统计') >= 0, '页面文本缺少「未统计」');
+  assert.ok(text.indexOf('其中 1 个未统计') >= 0, '计数旁缺少「其中 1 个未统计」');
+  // 真的算出来的 0 分仍走 low 档（渲染路径没有被 null 分支带偏）
+  assert.equal(X.burnLevel(0), 'low');
+  assert.equal(X.STRINGS.en.sessionsUncounted, 'not measured', 'en 文案缺失');
+  assert.equal(X.STRINGS.zh.sessionsUncountedNote, '其中 {n} 个未统计', 'zh 说明文案缺失');
 });
 
 if (extraFailures.length) {

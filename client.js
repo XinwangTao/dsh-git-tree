@@ -221,6 +221,9 @@
       sessionsSearch: '搜索会话（标题或 id）…',
       sessionsFoot: '点一行选中 · j/k 移动 · Enter 打开',
       sessionsNoTitle: '（无标题）',
+      // burn=null = Host 三项统计都没算出来（不是 0 分），必须显式说「未统计」
+      sessionsUncounted: '未统计',
+      sessionsUncountedNote: '其中 {n} 个未统计',
       timeJustNow: '刚刚',
       timeMinutes: '{n} 分钟前',
       timeHours: '{n} 小时前',
@@ -408,6 +411,8 @@
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsFoot: 'Click a row to select · j/k to move · Enter to open',
       sessionsNoTitle: '(untitled)',
+      sessionsUncounted: 'not measured',
+      sessionsUncountedNote: '{n} not measured',
       timeJustNow: 'just now',
       timeMinutes: '{n} min ago',
       timeHours: '{n} h ago',
@@ -625,11 +630,13 @@
     });
   }
 
-  /** 燃烧分档：<34 低 / <67 中 / 其余高（决定色条颜色）。 */
+  /** 燃烧分档：<34 低 / <67 中 / 其余高（决定色条颜色）。
+   * null / undefined / NaN / 字符串 = Host 三项统计都没算出来 → 'none'（未统计）。
+   * 绝不当成 0 分：0 分是「算出来真的很轻」，null 是「没算出来」，两者不能混成同一档。 */
   function burnLevel(burn) {
-    const n = typeof burn === 'number' && isFinite(burn) ? burn : 0;
-    if (n < 34) return 'low';
-    if (n < 67) return 'mid';
+    if (typeof burn !== 'number' || !isFinite(burn)) return 'none';
+    if (burn < 34) return 'low';
+    if (burn < 67) return 'mid';
     return 'high';
   }
 
@@ -2752,6 +2759,9 @@
     '.gt-session-bar { flex:0 0 46px; height:4px; border-radius:2px; overflow:hidden; background: var(--dsw-alias-bg-layer-2,rgba(127,127,127,.16)); }',
     '.gt-session-bar-fill { display:block; height:100%; border-radius:2px; }',
     '.gt-session-score { flex:0 0 2.4em; text-align:right; font-size:10.5px; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-secondary,#a8aeb8); }',
+    /* 未统计（burn=null）：灰色虚线占位，不画彩色分色条，也不写 0 分 */
+    '.gt-session-bar[data-level="none"] { box-sizing:border-box; background:transparent; border:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.22)); }',
+    '.gt-session-score[data-level="none"] { flex:0 0 auto; font-size:10px; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-sessions-state { flex:1 1 auto; display:flex; align-items:center; justify-content:center; padding:12px 16px; text-align:center; font-size:11.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
     '.gt-sessions-state[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
     '.gt-sessions-note { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-state-warn-label,#f59e0b); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
@@ -4580,6 +4590,11 @@
             'desc'
           );
           const sessTotal = sessInfo ? num(sessInfo.total, sessVisible.length) : sessVisible.length;
+          /* 未统计行数：只在「显示 N / 共 N 个」后面补一句「其中 n 个未统计」，
+           * 不动布局结构。全为 null 时用户才不会把 455 行灰条误读成「这些会话都很轻」。 */
+          const sessNullCount = sessVisible.filter(function (s) {
+            return !(s && typeof s.burn === 'number' && isFinite(s.burn));
+          }).length;
           const sessCurrentId = typeof props.sessionId === 'string' ? props.sessionId : '';
 
           /* 点一行 = 选中 + 高亮，不给「已切换会话」的假承诺。
@@ -4631,10 +4646,13 @@
             return typeof v === 'number' && isFinite(v) ? String(v) : '—';
           };
 
+          /* 行统计为 null 时显示「—」（见 sessNum），burn 同理：null = 未统计。
+           * 这里不能用 num(s.burn, 0)：那会把「没算出来」画成「0 分，很轻」。 */
           const sessRowEls = sessVisible.map(function (s, i) {
             const id = s && typeof s.id === 'string' ? s.id : '';
-            const burn = s ? num(s.burn, 0) : 0;
+            const burn = s ? s.burn : null;
             const level = burnLevel(burn);
+            const burnNone = level === 'none';
             const title = s && typeof s.title === 'string' && s.title.trim()
               ? s.title
               : (id ? id.slice(0, 20) : tt('sessionsNoTitle'));
@@ -4657,15 +4675,19 @@
                 toolCalls: sessNum(s && s.toolCalls),
               })),
               h('span', { className: 'gt-session-time' }, relativeTime(s ? s.mtime : NaN, Date.now(), lang)),
+              // burn=null：留一条灰色虚线占位（不画分色条，也不画 0% 的实心条）
               h('span', { className: 'gt-session-bar', 'data-level': level, 'aria-hidden': 'true' },
-                h('span', {
-                  className: 'gt-session-bar-fill',
-                  style: {
-                    width: Math.max(2, Math.min(100, burn)) + '%',
-                    background: BURN_COLORS[level] || BURN_COLORS.low,
-                  },
-                })),
-              h('span', { className: 'gt-session-score' }, String(burn)));
+                burnNone
+                  ? null
+                  : h('span', {
+                    className: 'gt-session-bar-fill',
+                    style: {
+                      width: Math.max(2, Math.min(100, burn)) + '%',
+                      background: BURN_COLORS[level] || BURN_COLORS.low,
+                    },
+                  })),
+              h('span', { className: 'gt-session-score', 'data-level': level },
+                burnNone ? tt('sessionsUncounted') : String(burn)));
           });
 
           const sessionsEl = h('div', {
@@ -4701,7 +4723,8 @@
                 onClick: function () { setSessNonce(sessNonce + 1); },
               }, sessLoading ? tt('sessionsLoading') : tt('sessionsRefresh')),
               h('span', { className: 'gt-sessions-count', 'data-gt': 'sessions-count' },
-                tt('sessionsShown', { shown: sessVisible.length, total: sessTotal }))),
+                tt('sessionsShown', { shown: sessVisible.length, total: sessTotal })
+                + (sessNullCount ? ' · ' + tt('sessionsUncountedNote', { n: sessNullCount }) : ''))),
             sessLoading
               ? h('div', {
                 className: 'gt-sessions-state', 'data-gt': 'sessions-loading', role: 'status',
