@@ -257,6 +257,13 @@
       sessionsMeta: '记录 {records} · 压缩 {compactions} · 工具 {toolCalls}',
       // 上下文压力（每千条记录的压缩次数）：null / 0 都不上屏，所以格式串只在有压力时被用到
       sessionsPressure: '{value} /千条',
+      /* 工具分布均匀度（h / log2(不同工具名数)，0–1）：**只描述分布，不判好坏**。
+       * 偏科不等于坏（3 个工具深挖 vs 20 个工具乱试），所以文案里不出现「好 / 差 / 优 / 劣」。
+       * 标签用「均匀」而不是「得分」：数值越大越均摊，0.44 / 0.83 谁更偏一眼能看出来。
+       * null（工具 0 次 / 不同工具名 < 2 / 算不出来）时整段不渲染 —— 74% 的会话有值，
+       * 给剩下 26% 画「—」会让四分之一的行看着像坏了。 */
+      sessionsToolEvenness: '工具均匀 {value}',
+      sessionsToolEvennessNote: '工具调用分布的均匀度（0–1，越大越均摊；只描述分布，不作评价）',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
       /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释），
@@ -528,6 +535,9 @@
       sessionsShown: 'showing {shown} of {total}',
       sessionsMeta: '{records} records · {compactions} compactions · {toolCalls} tool calls',
       sessionsPressure: '{value} /1k',
+      // Tool-call evenness: spread only, no verdict (a narrow toolset is not a defect).
+      sessionsToolEvenness: 'tool evenness {value}',
+      sessionsToolEvennessNote: 'how evenly tool calls are spread (0–1; higher is more even; describes spread, not quality)',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsFoot: 'Click a row for its dispatch stats · sessions with fewer than 3 dispatches show none',
@@ -1109,6 +1119,25 @@
     let short = pressure.toFixed(1);
     if (short.slice(-2) === '.0') short = short.slice(0, -2);
     return t(langKey, 'sessionsPressure', { value: short });
+  }
+
+  /* 工具分布均匀度 → 会话行里那一格（0–1 的纯数：h / log2(不同工具名数)）。
+   *
+   * 为什么单列一格：「用了多少种工具」（toolCalls / uniqueToolNames）和「用得平不平」
+   * 是两件事 —— 实测 976 个会话里两者 |ρ| 只有 0.0175。0.44 = 少数工具吃掉绝大多数调用，
+   * 0.83 = 接近均摊，1 = 完全均摊。
+   *
+   * 显示规则（同 formatPressure / callsPerTurnText）：null / undefined / 非数字 / 越界
+   * 一律返回空串 —— 调用方据此整段不渲染。**绝不显示成 0**：0 是「算出来完全偏科」，
+   * null 是「没算出来」（工具 0 次 / 不同工具名 < 2），两者不能混成同一个数。
+   *
+   * 精度：最多保留 2 位小数（Host 给 0.66 就显示 0.66），**不补零** —— 补成
+   * 「0.70」等于凭空多报一位精度。整数 1 显示成「1」。
+   * 只有分布没有好坏：偏科不一定差（3 个工具深挖 vs 20 个工具乱试），文案里不出现价值判断。 */
+  function toolEvennessText(evenness, lang) {
+    if (typeof evenness !== 'number' || !isFinite(evenness) || evenness < 0 || evenness > 1) return '';
+    const short = String(Math.round(evenness * 100) / 100);
+    return t(isLang(lang) ? lang : 'zh', 'sessionsToolEvenness', { value: short });
   }
 
   /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
@@ -3824,6 +3853,8 @@
     /* 上下文压力：默认按次要标签色；heavy（>= 20 次/千条）才用警示色 */
     '.gt-session-pressure { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-session-pressure[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
+    /* 工具分布均匀度：中性色（只描述分布，没有好坏档位，所以没有 data-level 变体） */
+    '.gt-session-evenness { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     /* 未统计（burn=null）：灰色虚线占位，不画彩色分色条，也不写 0 分 */
     '.gt-session-bar[data-level="none"] { box-sizing:border-box; background:transparent; border:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.22)); }',
     '.gt-session-score[data-level="none"] { flex:0 0 auto; font-size:10px; color: var(--dsw-alias-label-tertiary,#8b919c); }',
@@ -3848,7 +3879,7 @@
     '.gt-sessions-preview-open { flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 10px; border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
     '.gt-sessions-preview-note { min-width:0; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
     '.gt-preview-open { flex:0 0 auto; }',
-    '@media (max-width: 320px) { .gt-session-meta, .gt-session-time { display:none; } }',
+    '@media (max-width: 320px) { .gt-session-meta, .gt-session-evenness, .gt-session-time { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
     '.gt-tab-title { font-weight:600; }',
   ].join('\n');
@@ -6352,6 +6383,10 @@
              * formatPressure 返回空串 → 这一格整条不渲染，行的 DOM 与改动前完全一致。 */
             const pressHeavy = !!(s && s.pressureHeavy === true);
             const pressText = formatPressure(s ? s.pressure : null, pressHeavy, lang);
+            /* 工具分布均匀度（Host：toolEvenness，0–1 一位小数）。老 Host 没有这个键 →
+             * 空串 → 这一格整段不渲染（不画「—」占位：74% 的会话有值，给剩下 26% 画占位符
+             * 会让四分之一的行看着像坏了）。见 toolEvennessText 的「绝不显示成 0」。 */
+            const evenText = toolEvennessText(s ? s.toolEvenness : null, lang);
             const title = s && typeof s.title === 'string' && s.title.trim()
               ? s.title
               : (id ? id.slice(0, 20) : tt('sessionsNoTitle'));
@@ -6373,6 +6408,14 @@
                 compactions: sessNum(s && s.compactions),
                 toolCalls: sessNum(s && s.toolCalls),
               })),
+              // 工具分布均匀度：只描述分布，没有「好/差」档位，所以是中性色
+              evenText
+                ? h('span', {
+                  className: 'gt-session-evenness',
+                  'data-gt': 'session-evenness',
+                  title: tt('sessionsToolEvennessNote'),
+                }, evenText)
+                : null,
               // 压力 = 每千条记录的压缩次数；pressureHeavy 是唯一一档（>=20），用现有警示色
               pressText
                 ? h('span', {
@@ -7486,6 +7529,7 @@
       previewPageNoteText: previewPageNoteText,
       burnLevel: burnLevel,
       formatPressure: formatPressure,
+      toolEvennessText: toolEvennessText,
       relativeTime: relativeTime,
       SESSION_SORT_KEYS: SESSION_SORT_KEYS,
       BURN_COLORS: BURN_COLORS,

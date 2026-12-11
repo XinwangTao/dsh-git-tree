@@ -404,8 +404,9 @@ const SESSIONS_MAX_LIMIT = 200
 const SESSIONS_MAX_OFFSET = 100000
 /** /sessions 认的排序键。burn 是默认：它就是「哪个会话烧得最凶」的直接答案。
  *  pressure 补的是 burn 的盲区：burn 的 0.5·records 权重偏向「最长」，
- *  而 pressure 是「单位工作量里谁最吃力」（每千条记录的压缩次数）。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure']
+ *  而 pressure 是「单位工作量里谁最吃力」（每千条记录的压缩次数）。
+ *  toolEvenness 补的是另一侧：pressure 看压缩，它看**工具用得平不平**（越小越偏科）。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -475,6 +476,7 @@ function makeSession(id, project, dir, files) {
     records: null,
     compactions: null,
     toolCalls: null,
+    toolEvenness: null,
   }
 }
 
@@ -507,9 +509,50 @@ export function pressureOf(session) {
   return Math.round(session.compactions / session.records * 1000 * 10) / 10
 }
 
+/**
+ * 工具分布均匀度 = 香农熵 / log2(唯一工具名数)，保留 1 位小数。
+ *   H = -Σ(p_i · log2 p_i)，p_i = 该工具调用次数 / 工具调用总数。
+ *
+ * 为什么除掉 log2(唯一工具名数)：原始熵会随「有几种工具」一起长，
+ * 跟另一个维度天然混淆；除掉之后只剩「平不平」——1.0 完全均摊，越小越偏科。
+ *
+ * 为什么唯一工具名数 < 2 时是 null，不是 1：只有一种工具时「均匀度」恒等于 1，
+ * 那是常量不是指标 —— 它对区分会话没有任何信息量，给 1 等于伪造一个满分样本。
+ *
+ * 参数是 Map<工具名, 调用次数>（也接受任意正整数序列，方便直接钉公式）。
+ * 返回 null 的情形一律返回 null，绝不填 0：
+ *  · 没有工具调用（总量 0）：分布不存在；
+ *  · 唯一工具名数 < 2：见上；
+ *  · 只有 0 次 / 负数 / 非数字的桶：没有可算的分布。
+ * 「算不出来」由调用方给 null（解码失败 / 超预算走 NO_STATS）。
+ */
+export function toolEvennessOf(counts) {
+  let raw = counts
+  if (counts instanceof Map) raw = counts.values()
+  if (!raw || typeof raw === 'string' || typeof raw[Symbol.iterator] !== 'function') return null
+  const values = []
+  for (const value of raw) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) values.push(value)
+  }
+  if (values.length < 2) return null
+  let total = 0
+  for (const value of values) total += value
+  if (!(total > 0)) return null
+  let entropy = 0
+  for (const value of values) {
+    const p = value / total
+    entropy -= p * Math.log2(p)
+  }
+  const norm = Math.log2(values.length)
+  if (!(norm > 0) || !Number.isFinite(entropy)) return null
+  // 1 位小数：与 pressure / callsPerTurn 同一个口径，不把浮点尾巴甩给界面
+  return Math.round(entropy / norm * 10) / 10
+}
+
 /** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。
  *  字段形状：{ id, project, title, mtime, bytes, records|null, compactions|null, toolCalls|null,
- *  burn|null, pressure|null, pressureHeavy } —— 凡是「没算出来」的统计字段都是 null，没有一个会退化成 0。
+ *  burn|null, pressure|null, pressureHeavy, toolEvenness|null }
+ *  —— 凡是「没算出来」的统计字段都是 null，没有一个会退化成 0。
  *  burn 由调用方按「整份清单」算好再传进来：这样分母不随分页/筛选/limit 变形。
  *  不传（或传不进数字）就是 null —— 「这份清单没给它算过分」，不是「0 分」。
  *  pressure 只依赖会话自己的字段，所以在这里现算；与 sortValue 共用 pressureOf，避免两处算法分叉。
@@ -530,6 +573,9 @@ function publicSession(session, burn) {
     // 每千条记录的压缩次数：没统计出来 / 0 条记录时是 null，不是 0。
     pressure,
     pressureHeavy: pressure !== null && pressure >= PRESSURE_HEAVY,
+    // 工具分布均匀度（1 位小数）：measureSession 里按工具名分布算好，算不出就是 null，
+    // 绝不退回 0 —— 0 读起来是「极度偏科」，而「没算出来」是另一件事。
+    toolEvenness: typeof session.toolEvenness === 'number' ? session.toolEvenness : null,
   }
 }
 
@@ -751,6 +797,9 @@ function makeCounter() {
     dispatchCalls: [],
     // wait_agent 只数次数：它不产生 tool/result，「空转率」不可测，别去配对。
     waitCalls: 0,
+    /* 工具名分布 Map<name, count>：toolEvenness 的原料，与 toolCalls 共用同一次解析。
+     * 到 measureSession 末尾才折算成一个数，不把 Map 甩进 /sessions 的 200 条清单。 */
+    toolNames: new Map(),
     /* 回合耗时的原料：turn/start 与 turn/end 的 {turn, time}。
      * 收成两个数组、到扫描末尾再配对 —— 多文件拼接时行顺序不保证等于 seq 顺序，
      * 边扫边算会把「先 end 后 start」的文件拼法算成配对失败。 */
@@ -773,6 +822,8 @@ function makeCounter() {
             // 派发结构与 toolCalls 共用同一次解析：多解析一遍等于把 3 万行再走一次
             const data = record.data
             const toolName = data && typeof data.name === 'string' ? data.name : ''
+            // 只收真名字：缺 name 的 tool/call 不进分布，也不发明一个 '' 桶冒充一种工具
+            if (toolName) acc.toolNames.set(toolName, (acc.toolNames.get(toolName) || 0) + 1)
             if (DISPATCH_TOOL_NAMES.has(toolName)) {
               acc.dispatchCalls.push({ turn: data.turn, step: data.step, name: toolName })
             } else if (toolName === WAIT_TOOL_NAME) {
@@ -1384,7 +1435,7 @@ function retriesStats(codes) {
  * turns 同理 —— 没读到记录就不伪造成 0 个回合 / 0 毫秒。
  * retries 同理 —— 没量到就不伪造成「0 次重试 / 0 种原因」。 */
 const NO_STATS = {
-  title: null, records: null, compactions: null, toolCalls: null, rhythm: null, effectiveness: null,
+  title: null, records: null, compactions: null, toolCalls: null, toolEvenness: null, rhythm: null, effectiveness: null,
   dispatch: null,
   turns: null,
   retries: null,
@@ -1434,6 +1485,8 @@ async function measureSession(session, deadline) {
     records: counter.records,
     compactions: counter.compactions,
     toolCalls: counter.toolCalls,
+    // 工具分布均匀度：同一趟扫描收齐的工具名分布折算成一个数（唯一 < 2 或 0 次调用 → null）
+    toolEvenness: toolEvennessOf(counter.toolNames),
     rhythm,
     effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
     // 派发结构：与 toolCalls 同一次流式扫描里收齐，不额外读盘
@@ -1569,6 +1622,9 @@ function sortValue(session, key, scores) {
   // 压力：与 publicSession 同一个 pressureOf。null（没统计 / 0 条记录）交给上面的 null 末尾规则，
   // 绝不折成 0 —— 0 在升序里会混进真实数字里冒充「最轻」。
   if (key === 'pressure') return pressureOf(session)
+  // 均匀度：与 publicSession 同一个字段。null（没算出来 / 唯一工具 < 2 / 0 次调用）
+  // 同样交给上面的 null 末尾规则 —— 0 在降序里会排到「最偏科」那一头去冒充真实取值。
+  if (key === 'toolEvenness') return typeof session.toolEvenness === 'number' ? session.toolEvenness : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }

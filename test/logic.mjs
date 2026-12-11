@@ -819,6 +819,29 @@ function fakeRuntimeSmoke() {
   }));
   const sessionsNoPressureCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (k4b) 工具分布均匀度（Host 契约：publicSession.toolEvenness，0–1 一位小数）。
+   *      0.44 = 少数工具吃掉绝大多数调用、0.83 = 接近均摊 —— 两行都要上屏且各带自己的数；
+   *      第三行 toolEvenness=null（工具 0 次 / 不同工具名 < 2）→ **整段不渲染**。
+   *      这条是端到端看门狗：把 client.js 里 evenText 的判空改成显示 0，
+   *      屏幕就会多出「工具均匀 0」，纯函数断言拦不住，只有渲染能拦住。 */
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-even-skew', project: 'p1', title: '偏科的会话', mtime: 2000, bytes: 8000, records: 1000, compactions: 3, toolCalls: 100, burn: 40, toolEvenness: 0.44 },
+      { id: 'sess-even-flat', project: 'p1', title: '均摊的会话', mtime: 1000, bytes: 9000, records: 2000, compactions: 5, toolCalls: 200, burn: 60, toolEvenness: 0.83 },
+      { id: 'sess-even-null', project: 'p1', title: '算不出来的会话', mtime: 3000, bytes: 7000, records: null, compactions: null, toolCalls: null, burn: null, toolEvenness: null },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-evenness',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsEvennessCapture = { nodes: captured.nodes, text: captured.text };
+
   /* (k5) 插件已更新但没重启（GET /git-tree/health 的 stale / repoVersion / version）：
    *      磁盘 1.12.1、运行中 1.9.0 → 提示条出现且两个版本号都在；同一份数据 stale=false →
    *      整条不渲染（老 Host 没有这两个字段时行为与升级前一致）。health 走 props 注入：
@@ -945,6 +968,7 @@ function fakeRuntimeSmoke() {
     turnNoDurCapture: turnNoDurCapture, turnNoDurDiag: turnNoDurDiag,
     slowestCapture: slowestCapture, slowestDiag: slowestDiag, noSlowestCapture: noSlowestCapture,
     sessionsPressureCapture: sessionsPressureCapture, sessionsNoPressureCapture: sessionsNoPressureCapture,
+    sessionsEvennessCapture: sessionsEvennessCapture,
     staleCapture: staleCapture, staleDiag: staleDiag,
     noStaleCapture: noStaleCapture, noStaleDiag: noStaleDiag,
     staleDismissedCapture: staleDismissedCapture,
@@ -1033,7 +1057,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 271;
+const EXTRA_TOTAL = 277;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4988,6 +5012,103 @@ testExtra('271 扫到目录但没有会话仍是「没有会话」', () => {
     assert.strictEqual(n.text, X.t(lang, 'sessionsEmpty'), lang + ' 必须是升级前的那句');
     assert.notStrictEqual(n.text, X.t(lang, 'sessionsNoRoot'), lang + ' 不许把全新用户的话术撒给已有目录的人');
   });
+});
+
+/* 272 均匀度：0.44 / 0.83 / 1 都要上屏，且是两个**看得出差别**的数
+ *     （标签写「均匀」：0.83 比 0.44 更均摊，所以 0.44 更偏科 —— 只描述分布）。 */
+testExtra('272 均匀度：有值就上屏，0.44 与 0.83 显示成不同的数', () => {
+  const skew = X.toolEvennessText(0.44, 'zh');
+  const flat = X.toolEvennessText(0.83, 'zh');
+  const full = X.toolEvennessText(1, 'zh');
+  assert.ok(skew.indexOf('0.44') >= 0, '0.44 没显示出来: ' + skew);
+  assert.ok(flat.indexOf('0.83') >= 0, '0.83 没显示出来: ' + flat);
+  assert.ok(/(^|\D)1(\.0+)?$/.test(full), '1 应显示成 1（等价 1.0），实际 ' + full);
+  assert.notStrictEqual(skew, flat, '两个不同取值必须显示成不同的文案，否则看不出谁更偏');
+  assert.ok(skew.indexOf('均匀') >= 0, 'zh 标签要说明这是「均匀度」（越大越均摊）: ' + skew);
+  const en = X.toolEvennessText(0.44, 'en');
+  assert.ok(en.indexOf('0.44') >= 0 && /even/i.test(en), 'en 也要带数值与标签: ' + en);
+});
+
+/* 273 null = 没算出来（工具 0 次 / 不同工具名 < 2）→ 整段不渲染。
+ *     绝不能画成「—」或「0」：除零/单工具本来就算不出熵，那是缺失不是 0。 */
+testExtra('273 均匀度 null / 缺失：整段空串（不画 — 也不画 0）', () => {
+  ['zh', 'en'].forEach((lang) => {
+    assert.strictEqual(X.toolEvennessText(null, lang), '', lang + ' null 必须空串');
+    assert.strictEqual(X.toolEvennessText(undefined, lang), '', lang + ' undefined 必须空串');
+  });
+  // 老 Host 压根没有这个键：从行对象上取出来的就是 undefined，同一个判据
+  const row = { id: 'sess-old-host', records: 10, compactions: 1, toolCalls: 5 };
+  assert.strictEqual(X.toolEvennessText(row.toolEvenness, 'zh'), '', '缺键必须空串');
+});
+
+/* 274 坏形状一律空串且不抛：字符串 '0.66' 不是数、NaN / ±Infinity 不是有限数、
+ *     负数与 > 1 越界（均匀度定义域就是 [0,1]）—— 统统当作没数据，不猜、不截断。 */
+testExtra('274 均匀度坏形状：空串且不抛', () => {
+  const bad = ['0.66', 'x', '', NaN, Infinity, -Infinity, -0.1, -1, 1.0001, 1.5, 2, true, false, {}, [], function () {}, Symbol('0.5')];
+  bad.forEach((v) => {
+    assert.doesNotThrow(() => X.toolEvennessText(v, 'zh'), '坏形状抛错了: ' + String(v));
+    assert.strictEqual(X.toolEvennessText(v, 'zh'), '', '坏形状必须空串: ' + String(v));
+  });
+  // 边界值本身是合法数据（0 = 完全偏科，1 = 完全均摊）
+  assert.ok(X.toolEvennessText(0, 'zh').indexOf('0') >= 0, '0 是合法取值');
+  assert.ok(X.toolEvennessText(1, 'zh').indexOf('1') >= 0, '1 是合法取值');
+});
+
+/* 275 两套文案都齐，且插值真的接参数（不是写死的数字）。 */
+testExtra('275 均匀度文案：中英新键齐备且带 {value} 插值', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    ['sessionsToolEvenness', 'sessionsToolEvennessNote'].forEach((key) => {
+      assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+      assert.strictEqual(typeof table[key], 'string', lang + ' 的 ' + key + ' 不是字符串');
+      assert.ok(table[key].trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+    });
+    assert.ok(table.sessionsToolEvenness.indexOf('{value}') >= 0,
+      lang + ' 的标签没有 {value}: ' + table.sessionsToolEvenness);
+    assert.ok(X.t(lang, 'sessionsToolEvenness', { value: '0.66' }).indexOf('0.66') >= 0,
+      lang + ' 插值没生效');
+    // 说明文字（title）要交代量纲，否则 0.66 是个没有参照的数字
+    assert.ok(table.sessionsToolEvennessNote.indexOf('0–1') >= 0 || table.sessionsToolEvennessNote.indexOf('0-1') >= 0,
+      lang + ' 的说明没写量纲: ' + table.sessionsToolEvennessNote);
+  });
+});
+
+/* 276 只描述事实，不判好坏：均匀度不是「得分」，偏科也不一定是缺陷
+ *     （3 个工具深挖 vs 20 个工具乱试，都是正常做法）。 */
+testExtra('276 均匀度文案不含价值判断', () => {
+  const zhText = [
+    X.STRINGS.zh.sessionsToolEvenness, X.STRINGS.zh.sessionsToolEvennessNote,
+    X.toolEvennessText(0.44, 'zh'), X.toolEvennessText(0.83, 'zh'), X.toolEvennessText(1, 'zh'),
+  ].join(' ');
+  assert.strictEqual(/[好差优劣]/.test(zhText), false, 'zh 文案出现了价值判断: ' + zhText);
+  const enText = [
+    X.STRINGS.en.sessionsToolEvenness, X.STRINGS.en.sessionsToolEvennessNote,
+    X.toolEvennessText(0.44, 'en'), X.toolEvennessText(0.83, 'en'), X.toolEvennessText(1, 'en'),
+  ].join(' ');
+  assert.strictEqual(/\b(good|bad|better|worse|best|worst|poor|great|excellent)\b/i.test(enText), false,
+    'en 文案出现了价值判断: ' + enText);
+});
+
+/* 277 渲染：有值的行长出这一格（带说明 title），null 行整段不存在 ——
+ *     这条守的是「26% 的会话不能看起来像坏了」。 */
+testExtra('277 渲染：有值的行显示均匀度，null 行整段不渲染', () => {
+  const cap = smokeResult && smokeResult.sessionsEvennessCapture;
+  assert.ok(cap, '缺少均匀度渲染捕获');
+  const cells = cap.nodes.filter((n) => n.props && n.props['data-gt'] === 'session-evenness');
+  assert.strictEqual(cells.length, 2, '只有两行有值，第三行 null 必须整段不渲染，实际 ' + cells.length);
+  const texts = cells.map((n) => String(n.props.children));
+  assert.ok(texts.some((t) => t.indexOf('0.44') >= 0), '0.44 那行没上屏: ' + texts.join(' | '));
+  assert.ok(texts.some((t) => t.indexOf('0.83') >= 0), '0.83 那行没上屏: ' + texts.join(' | '));
+  texts.forEach((t) => {
+    assert.strictEqual(t.indexOf('—'), -1, '空白不许用 — 占位: ' + t);
+  });
+  cells.forEach((n) => {
+    assert.ok(typeof n.props.title === 'string' && n.props.title.trim().length > 0,
+      '每一格都要带说明（0.66 单独出现，用户不知道参照）');
+  });
+  // 行数没变：加一格不许把别的行挤掉
+  const rows = cap.nodes.filter((n) => n.props && typeof n.props.className === 'string' && n.props.className.indexOf('gt-session') >= 0 && n.props['data-session']);
+  assert.strictEqual(rows.length, 3, '三个会话应都在，实际 ' + rows.length);
 });
 
 if (extraFailures.length) {

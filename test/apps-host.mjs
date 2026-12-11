@@ -1114,6 +1114,117 @@ ok('sort=pressure&limit=2 只回 2 行且仍是压力最高的两行（limit 不
   (await call('/git-tree/sessions?sort=pressure&order=desc&limit=2')).body.sessions
     .map(s => s.id).join(',') === 'press-real,press-heavy')
 
+// ===== 工具分布均匀度 toolEvenness = 香农熵 / log2(唯一工具名数) =====
+/* 为什么单独造一组：这是另一种偏科 —— pressure 看压缩，它看**工具用得平不平**。
+ * 全部纯 .jsonl（不依赖 zstd，Node 20 上也能跑），把公式与 null 边界钉死：
+ *   even-uniform  4 种工具各 5 次      → 1（完全均摊）
+ *   even-two      2 种工具各 5 次      → 1（最小样本的均摊）
+ *   even-mid      20 / 1 / 1           → 0.3（有偏但没到极端）
+ *   even-skew     99 + 1 + 1 + 1       → 0.1（极度偏科，但**不是 0**）
+ *   even-single   只有 1 种工具 20 次  → null（只有一种工具时均匀度恒为 1，那是常量不是指标）
+ *   even-notools  0 次工具调用         → null（分布不存在，不是 0 也不是 1） */
+const EVEN_ROOT = join(FIXTURE_DIR, 'sessions-evenness')
+const EVEN_PROJECT = join(EVEN_ROOT, '--even-project--')
+/** 按 {工具名: 次数} 造记录：工具名走 data.name（与真实会话里的 tool/call 一致）。 */
+const evenRecords = (counts) => {
+  const rows = [{ type: 'user/message', data: { content: [{ type: 'text', text: '均匀度 fixture' }] } }]
+  for (const [name, n] of Object.entries(counts)) {
+    for (let i = 0; i < n; i += 1) rows.push({ type: 'tool/call', data: { name } })
+  }
+  return rows
+}
+const EVEN_SESSIONS = [
+  ['even-uniform', { pwsh: 5, read: 5, grep: 5, write: 5 }, 6000],
+  ['even-two', { pwsh: 5, read: 5 }, 5000],
+  ['even-mid', { pwsh: 20, read: 1, grep: 1 }, 4000],
+  ['even-skew', { pwsh: 99, read: 1, grep: 1, write: 1 }, 3000],
+  ['even-single', { pwsh: 20 }, 2000],
+  ['even-notools', {}, 1000],
+]
+mkdirSync(EVEN_PROJECT, { recursive: true })
+for (const [id, counts, ago] of EVEN_SESSIONS) {
+  writePlainSession(join(EVEN_PROJECT, id), evenRecords(counts), new Date(NOW - ago))
+}
+process.env.GITTREE_SESSIONS_ROOT = EVEN_ROOT
+mod.resetSessionsCache()
+
+const evenRes = await call('/git-tree/sessions')
+const evenRows = (evenRes.body || {}).sessions || []
+const evenById = Object.fromEntries(evenRows.map(s => [s.id, s]))
+const evenIds = (body) => ((body && body.sessions) || []).map(s => s.id)
+
+// 85) 字段契约：每行都有 toolEvenness，类型只允许 number|null，且都是 1 位小数
+ok('每行都有 toolEvenness(number|null)，数值都只有 1 位小数',
+  evenRows.length === 6
+  && evenRows.every(s => s.toolEvenness === null
+    || (typeof s.toolEvenness === 'number' && Math.round(s.toolEvenness * 10) / 10 === s.toolEvenness)),
+  JSON.stringify(evenRows.map(s => s.id + ':' + s.toolEvenness)))
+
+// 86) 完全均摊 = 1
+ok('4 种工具各 5 次 → toolEvenness=1（完全均摊）',
+  (evenById['even-uniform'] || {}).toolEvenness === 1,
+  JSON.stringify(evenById['even-uniform']))
+
+// 87) 最小样本的均摊：2 种各 50% → 熵 1 / log2(2)=1 → 1
+ok('2 种工具各 5 次 → toolEvenness=1（最小样本的均摊）',
+  (evenById['even-two'] || {}).toolEvenness === 1,
+  JSON.stringify(evenById['even-two']))
+
+// 88) 极度偏科：H≈0.238 / log2(4)=2 → 0.119 → 0.1（<0.5 且 >0，绝不能是 0）
+ok('1 个工具 99 次 + 3 个各 1 次 → toolEvenness=0.1（<0.5 且 >0）',
+  (evenById['even-skew'] || {}).toolEvenness === 0.1
+  && evenById['even-skew'].toolEvenness > 0 && evenById['even-skew'].toolEvenness < 0.5,
+  JSON.stringify(evenById['even-skew']))
+
+// 89) 只有 1 种工具 → null（不是 1、不是 0）：常量 1 对区分会话没有信息量
+ok('只有 1 种工具（20 次）→ toolEvenness=null（不是 1、不是 0）',
+  (evenById['even-single'] || {}).toolCalls === 20
+  && evenById['even-single'].toolEvenness === null,
+  JSON.stringify(evenById['even-single']))
+
+// 90) 0 次工具调用 → null：量到了「0 次调用」，但分布根本不存在
+ok('0 次工具调用 → toolEvenness=null（不是 0，也不是 1）',
+  (evenById['even-notools'] || {}).toolCalls === 0
+  && evenById['even-notools'].toolEvenness === null,
+  JSON.stringify(evenById['even-notools']))
+
+// 91) 公式直测：出口与排序都只读同一个字段，公式本身用共用函数钉死
+ok('toolEvennessOf：均摊=1 / 偏科=0.1 / 唯一<2=null / 0 次=null',
+  mod.toolEvennessOf([5, 5, 5, 5]) === 1
+  && mod.toolEvennessOf([99, 1, 1, 1]) === 0.1
+  && mod.toolEvennessOf([20]) === null
+  && mod.toolEvennessOf([]) === null
+  && mod.toolEvennessOf(new Map([['a', 5], ['b', 5]])) === 1,
+  JSON.stringify([mod.toolEvennessOf([5, 5, 5, 5]), mod.toolEvennessOf([99, 1, 1, 1]),
+    mod.toolEvennessOf([20]), mod.toolEvennessOf([])]))
+
+// 92) 排序键真的生效：降序 1 → 0.3 → 0.1，两个 null 在末尾
+const evenDesc = await call('/git-tree/sessions?sort=toolEvenness&order=desc')
+const evenDescIds = evenIds(evenDesc.body)
+ok('sort=toolEvenness&order=desc：1 → 0.3 → 0.1，两个 null 在末尾',
+  evenDesc.status === 200
+  && new Set(evenDescIds.slice(0, 2)).size === 2
+  && evenDescIds.slice(0, 2).every(id => (evenById[id] || {}).toolEvenness === 1)
+  && evenDescIds[2] === 'even-mid' && evenDescIds[3] === 'even-skew'
+  && new Set(evenDescIds.slice(4)).size === 2
+  && evenDescIds.slice(4).every(id => (evenById[id] || {}).toolEvenness === null),
+  evenDescIds.join(','))
+
+// 93) 关键反例：升序时 null 仍然在末尾（不能被当成最小值排到最前）
+const evenAsc = await call('/git-tree/sessions?sort=toolEvenness&order=asc')
+const evenAscIds = evenIds(evenAsc.body)
+ok('sort=toolEvenness&order=asc：0.1 → 0.3 → 1 → 1，null 仍在末尾',
+  evenAscIds.length === 6 && evenAscIds[0] === 'even-skew' && evenAscIds[1] === 'even-mid'
+  && evenAscIds.slice(2, 4).every(id => (evenById[id] || {}).toolEvenness === 1)
+  && evenAscIds.slice(4).every(id => (evenById[id] || {}).toolEvenness === null),
+  evenAscIds.join(','))
+
+// 94) /stats 与清单走同一份投影（publicSession），字段不会只在一处出现
+const evenSkewStats = await call('/git-tree/stats?sessionId=even-skew')
+ok('stats 的 session 里也有 toolEvenness=0.1（与清单同一份投影）',
+  evenSkewStats.status === 200 && (evenSkewStats.body.session || {}).toolEvenness === 0.1,
+  JSON.stringify((evenSkewStats.body || {}).session))
+
 // ===== limit 上限 = 200（与扫盘统计上限 SESSIONS_LIMIT 一致） =====
 // 205 个会话：前 3 个有真实统计（mtime 最新，必进前 200），其余 202 个是空目录。
 const CAP_ROOT = join(FIXTURE_DIR, 'sessions-cap')
