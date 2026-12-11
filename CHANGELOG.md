@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.50.0] - 2026-12-12
+
+这一版新增一个**排序维度** `tokenInputPerEvent`（每事件输入 token，`input tokens per event`）：输入 token 总数 ÷ 事件数。同样是 1000 个事件，有的会话每个只花 300 输入 token（消息都很短），有的花 3000（每次都在读一大坨上下文）—— **这是「同一件事花了多少上下文」的直接度量**。它是本仓库迄今最独立的量：与已发布指标的最大 |ρ| 只有 **0.0193**（对 `eventsPerCall`），几乎完全正交。
+
+### Added
+
+- **新字段 `tokenInputPerEvent` = 输入 token 总数 ÷ 事件总数**（`index.js` 的 `tokenInputPerEventOf`）：**2 位小数**；`events <= 0` 或 `totalInputTokens <= 0`（含整份会话没有任何 usage）一律 `null` —— **绝不填 0 或 Infinity**（给 `0` 等于谎报「每事件 0 token」）；累加前的 `Number.isFinite(u.inputTokens)` 判断必须有（字段可能是字符串 / 缺失，跳过该条，不当 0 记账）；除法之后还有一行 `Number.isFinite` 兜底。分子分母复用 `makeCounter` 的**同一趟**流式扫描，**零额外读盘**。
+- **`SESSION_SORT_KEYS` 从 10 个变 11 个**：`sort=tokenInputPerEvent` 可排，`null` 与其他被比较字段一致排末尾（`desc` / `asc` 都是）。Host 与客户端两份表必须逐字一致，由 278 号断言强制。
+- **客户端下拉框新增一项「每事件输入 token」（en `input tokens per event`）**：标签只描述、不评价 —— 刻意没有用「上下文密度」「成本」「开销大」，因为 **token 多不代表坏**（可能正是在读长文档）。
+- **`docs/APPS.md` 新增「`tokenInputPerEvent`：同一件事花了多少上下文」一节**：口径、两类 `null`、Infinity 双保险、与相邻指标的区别表，以及实测分布（覆盖率 99.7%、1014 个不同取值、众数只占 0.2%、中位数 242.55、最大 7415.88）。
+- **`docs/ARCHITECTURE.md` 新增第 57 节「`null` 不报错，所以猜错的字段名能活很久」**：token 字段不在 `data.*` 下而在 `data.usage.*` 下、猜错时 1025 个会话 0 命中却**没有任何报错**，以及「null 既是诚实的表达，也是错误的藏身处」这个副作用与「去数一下有多少个非 null」这条可复用判断。
+
+### Changed
+
+- **`docs/APPS.md` 的排序键表从「共 10 个」改成「共 11 个」**，并把 `tokenInputPerEvent` 补进那张表；`sessions[]` 投影的说明补上这个字段、它的口径指针，以及「会话行上不显示数值」这条现状。
+- **只改文档**：本节只动 `docs/APPS.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md` 三个文件。`client.js` / `index.js` / `test/apps-host.mjs` 的改动是实现方的；`README.md` / `package.json` / `scripts/*` / `test/*` 一行未动。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类判据均无失败，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 57 节后重跑仍全绿）。
+- `[1.50.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/APPS.md` 含 `tokenInputPerEvent` 且不再出现「共 10 个」；`docs/ARCHITECTURE.md` 含「猜错的字段名能活很久」（三条 `node -e`，各 exit 0）。
+- **本节自己重跑了 `tokenInputPerEventOf` 的边界**（`node -e` 从 `index.js` 抽函数体执行，不导入模块、不联网、不写盘）：`1000/0`、`0/5`、`0/0`、`-1/3`、`Infinity/2`、`NaN/3`、`'abc'/3` 全为 `null`；`300/1` → `300`、`100/3` → `33.33`、`727.65/3` → `242.55` —— 2 位小数成立，且 `300` 不会被写成 `300.00`。
+- **本节不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`；断言层面的结论由实现方负责，本节不代为声明。
+
+### 已知限制
+
+- **分子只累加带 `data.usage.inputTokens` 的记录，不按事件类型过滤**：本机实测这些 usage 全部落在 `assistant/message` 上，但代码没有类型白名单 —— 将来别的类型若带 usage 也会被计入。
+- **没有 usage 的老会话会得到 `null`**（不是 0），所以这个指标对旧数据不可用；覆盖率 99.7% 指的是「能算出来的会话」占全量的比例。
+- **它度量「每事件平均上下文」，不区分「读长文档」和「上下文失控」** —— 两者数值可能一样，需要配合 `callDensityTrend` 看方向。
+- **会话行不显示这个数**：目前只有排序入口，行上没有格子（字段在投影里有值，界面没有渲染）。同第 49 节「字段有值 ≠ 字段可见」。
+
 ## [1.49.0] - 2026-12-12
 
 这一版新增一个**排序维度** `eventsPerCall`（事件/调用，`Events per call`）：平均每次工具调用之间发生了多少件事。它不是凭印象想的 —— 此前 9 轮都判定「没有新维度了，该收手了」，而那 9 轮每次的人工候选池都只有 6 个左右；这一轮改成**全量穷举**（9 种构造方式覆盖 59 个基础量，展开成 3744 个候选，再由审查器自动筛到 47 条形态可用的轴）。
