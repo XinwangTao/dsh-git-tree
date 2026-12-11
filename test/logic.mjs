@@ -999,7 +999,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 246;
+const EXTRA_TOTAL = 251;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4446,6 +4446,139 @@ testExtra('246 渲染：没 hasMore 不出按钮，hasMore:true 才出', () => {
   const loading = X.sessionsMoreRow(stub, { hasMore: true, loading: true, label: '加载更早的会话', loadingLabel: '加载中…' });
   assert.strictEqual(first(loading).props.disabled, true, '加载中必须禁用按钮（防连点）');
   assert.strictEqual(first(loading).props.children, '加载中…');
+});
+
+/* 247 预览横幅：没在预览 → 空串（不占位）；有 id → 带前 8 位 + 「只读 / 不是当前会话」。
+ * 这条是 v1.19.0 的规矩：UI 不许让人以为真的切了会话。 */
+testExtra('247 预览横幅：非预览空串，预览带 id 前缀与只读字样', () => {
+  assert.strictEqual(X.previewBannerText(null, 'zh'), '');
+  assert.strictEqual(X.previewBannerText(undefined, 'en'), '');
+  assert.strictEqual(X.previewBannerText({}, 'zh'), '');
+  assert.strictEqual(X.previewBannerText({ id: '' }, 'zh'), '');
+  assert.strictEqual(X.previewBannerText({ id: '   ' }, 'zh'), '');
+  assert.strictEqual(X.previewBannerText({ id: 42 }, 'zh'), '');
+  assert.strictEqual(X.previewBannerText({ id: { a: 1 } }, 'zh'), '');
+  assert.strictEqual(X.previewBannerText(['x'], 'zh'), '');
+  assert.strictEqual(X.previewBannerText('session-x', 'zh'), '');
+  const full = 'session-15d7c8e0-aaaa-bbbb-cccc-dddddddddddd';
+  const short = X.previewIdLabel(full);
+  assert.strictEqual(short, '15d7c8e0', '短码应是 "session-" 之后那 8 位，实际 ' + short);
+  const zh = X.previewBannerText({ id: full }, 'zh');
+  assert.ok(zh.indexOf(short) >= 0, '中文横幅没带 id 短码: ' + zh);
+  assert.ok(zh.indexOf('只读') >= 0, '中文横幅必须写明「只读」: ' + zh);
+  assert.ok(zh.indexOf('不是当前会话') >= 0, '中文横幅必须写明「不是当前会话」: ' + zh);
+  assert.ok(zh.indexOf(full) < 0, '横幅不该糊上完整 id（只要短码）: ' + zh);
+  /* 真浏览器实测过的坑：所有会话 id 都以 'session-' 开头，直接取前 8 位只会显示
+   * 「正在预览 session- 的事件树」—— 对用户零信息量。这条把它钉死。 */
+  assert.ok(zh.indexOf('预览 session- ') < 0, '横幅又退化成没有信息量的 「session-」: ' + zh);
+  const en = X.previewBannerText({ id: full }, 'en');
+  assert.ok(en.indexOf(short) >= 0, 'en 横幅没带 id 短码: ' + en);
+  assert.ok(/read-only/i.test(en), 'en 横幅必须写明 read-only: ' + en);
+  assert.ok(/not the current session/i.test(en), 'en 横幅必须写明 not the current session: ' + en);
+});
+
+/* 248 预览说明：坏形状空串；读不到一律说清是哪一种；ok 且没被截断就闭嘴（不占位）。
+ * 「读不到」绝不许落到「还没有事件 / 开始一次对话后…」那句假话上。 */
+testExtra('248 预览说明：坏形状空串，读不到说清原因，未截断不占位', () => {
+  const id = 'session-abcdef0123';
+  assert.strictEqual(X.previewNoteText(null, 'zh'), '');
+  assert.strictEqual(X.previewNoteText({ status: 'ok' }, 'zh'), '', '没有 id 就不是预览');
+  assert.strictEqual(X.previewNoteText({ id: id, status: 'weird' }, 'zh'), '');
+  assert.strictEqual(X.previewNoteText({ id: id, status: 'ok', nodes: [] }, 'zh'), '', 'ok 且没截断 → 不占位');
+  const loading = X.previewNoteText({ id: id, status: 'loading' }, 'zh');
+  assert.ok(loading.length > 0, 'loading 要说「正在读取」');
+  const empty = X.previewNoteText({ id: id, status: 'empty' }, 'zh');
+  assert.ok(empty.indexOf('修剪') >= 0, '空历史要说「被压缩修剪掉」: ' + empty);
+  const nf = X.previewNoteText({ id: id, status: 'failed', reason: 'not-found' }, 'zh');
+  assert.ok(nf.indexOf('找不到') >= 0, 'not-found 要说找不到这个会话: ' + nf);
+  const deg = X.previewNoteText({ id: id, status: 'failed', reason: 'degraded' }, 'zh');
+  assert.ok(deg.indexOf('zstd') >= 0, 'degraded 要说 zstd: ' + deg);
+  const nofetch = X.previewNoteText({ id: id, status: 'failed', reason: 'unsupported' }, 'zh');
+  assert.ok(nofetch.indexOf('fetch') >= 0, '没有 fetch 要说清楚: ' + nofetch);
+  const http = X.previewNoteText({ id: id, status: 'failed', reason: 'HTTP 500' }, 'zh');
+  assert.ok(http.indexOf('HTTP 500') >= 0, '别的错误要把错误码带上: ' + http);
+  const lim = X.previewNoteText({ id: id, status: 'ok', nodes: [1, 2, 3], truncated: true }, 'zh');
+  assert.ok(lim.indexOf('3') >= 0, '被截断要说清只加载了多少条: ' + lim);
+  const limMore = X.previewNoteText({ id: id, status: 'ok', nodes: [1, 2], hasMore: true }, 'en');
+  assert.ok(limMore.length > 0, 'hasMore:true 也要说明只加载了最近一批');
+  assert.strictEqual(X.previewNoteText({ id: id, status: 'ok', nodes: [1], hasMore: false }, 'en'), '');
+});
+
+/* 249 中英两套新键都存在且非空；横幅里的「只读」不能在某次文案改写里丢掉。 */
+testExtra('249 STRINGS 中英都有预览文案，横幅带 {id} 且写明只读', () => {
+  const keys = [
+    'previewBanner', 'previewBack', 'previewOpen', 'previewOpenAria', 'previewOpenTitle', 'previewOpenNote',
+    'previewLoading', 'previewFailed', 'previewNotFound', 'previewDegraded', 'previewNoFetch',
+    'previewEmpty', 'previewEmptyTitle', 'previewLimited',
+  ];
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    assert.ok(table && typeof table === 'object', lang + ' 文案表缺失');
+    keys.forEach((key) => {
+      assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+      assert.strictEqual(typeof table[key], 'string', lang + ' 的 ' + key + ' 不是字符串');
+      assert.ok(table[key].trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+    });
+    assert.ok(table.previewBanner.indexOf('{id}') >= 0, lang + ' 的横幅没带 {id}');
+    assert.ok(table.previewLimited.indexOf('{n}') >= 0, lang + ' 的截断说明没带 {n}');
+    assert.ok(table.previewFailed.indexOf('{error}') >= 0, lang + ' 的失败说明没带 {error}');
+    assert.ok(table.previewOpenAria.indexOf('{id}') >= 0, lang + ' 的入口无障碍名没带 {id}');
+  });
+  assert.ok(X.STRINGS.zh.previewBanner.indexOf('只读') >= 0, 'zh 横幅丢了「只读」: ' + X.STRINGS.zh.previewBanner);
+  assert.ok(X.STRINGS.zh.previewBanner.indexOf('不是当前会话') >= 0,
+    'zh 横幅丢了「不是当前会话」: ' + X.STRINGS.zh.previewBanner);
+  assert.ok(/read-only/i.test(X.STRINGS.en.previewBanner), 'en 横幅丢了 read-only: ' + X.STRINGS.en.previewBanner);
+  assert.ok(/not the current session/i.test(X.STRINGS.en.previewBanner),
+    'en 横幅丢了 not the current session: ' + X.STRINGS.en.previewBanner);
+});
+
+/* 250 「看树」入口：当前会话 / 坏形状不出按钮；别的会话出可点、带无障碍名的按钮。
+ * 入口放在详情区（列表外）就是为了不误触：这条把「点了会传回对的那个 sessionId」钉住。 */
+testExtra('250 看树入口：当前会话与坏形状不出按钮，别的会话出可点按钮', () => {
+  const stub = (type, props, ...kids) => ({ type, props: Object.assign({}, props, { children: kids.length === 1 ? kids[0] : kids }) });
+  assert.strictEqual(X.previewOpenRow(null, { id: 'a', label: '看树' }), null);
+  assert.strictEqual(X.previewOpenRow(stub, { id: '', label: '看树' }), null);
+  assert.strictEqual(X.previewOpenRow(stub, { id: 'a', currentId: 'a', label: '看树' }), null,
+    '当前会话本来就在看实时树，不该出现「预览自己」');
+  assert.strictEqual(X.previewOpenRow(stub, { id: 'a', label: '' }), null, '没文案就不画无名按钮');
+  assert.strictEqual(X.previewOpenRow(stub, null), null);
+  assert.strictEqual(X.previewOpenRow(stub, ['x']), null);
+  let opened = '';
+  const el = X.previewOpenRow(stub, {
+    id: 'session-x', currentId: 'session-cur', label: '看树',
+    ariaLabel: '看 session-x 的树', title: '只读预览',
+    onOpen: (sid) => { opened = sid; },
+  });
+  assert.ok(el, '别的会话没产出「看树」按钮');
+  assert.strictEqual(el.props['data-gt'], 'preview-open');
+  assert.strictEqual(el.props['data-session'], 'session-x');
+  assert.strictEqual(el.props.className, 'gt-btn gt-preview-open');
+  assert.strictEqual(el.props['aria-label'], '看 session-x 的树');
+  assert.strictEqual(el.props.title, '只读预览');
+  assert.strictEqual(el.props.disabled, undefined, '看树是一次明确的只读请求，不该被禁用');
+  el.props.onClick();
+  assert.strictEqual(opened, 'session-x');
+});
+
+/* 251 id 归一化 + 预览页大小必须在 Host 的上限内（/history 的 limit 上限 2000）。 */
+testExtra('251 previewIdOf 归一化，预览页大小在 Host 上限内', () => {
+  assert.strictEqual(X.previewIdOf(null), '');
+  assert.strictEqual(X.previewIdOf(undefined), '');
+  assert.strictEqual(X.previewIdOf([]), '');
+  assert.strictEqual(X.previewIdOf({ id: ' session-1 ' }), 'session-1');
+  assert.strictEqual(X.previewIdOf({ id: '' }), '');
+  assert.strictEqual(X.previewIdOf({ id: 7 }), '');
+  assert.strictEqual(X.previewIdOf({ id: null }), '');
+  assert.ok(X.PREVIEW_PAGE_LIMIT > 0 && X.PREVIEW_PAGE_LIMIT <= 2000,
+    '预览一页必须 > 0 且不超过 Host 的 2000 上限，实际 ' + X.PREVIEW_PAGE_LIMIT);
+  /* 短码：剥掉公共前缀；没有前缀的 id 照旧取前 8 位；坏形状空串 */
+  assert.strictEqual(X.previewIdLabel('session-abcdef123456'), 'abcdef12');
+  assert.strictEqual(X.previewIdLabel('abcdef123456'), 'abcdef12');
+  assert.strictEqual(X.previewIdLabel('  session-abcdef  '), 'abcdef');
+  assert.strictEqual(X.previewIdLabel('session-'), 'session-');
+  assert.strictEqual(X.previewIdLabel(''), '');
+  assert.strictEqual(X.previewIdLabel(null), '');
+  assert.strictEqual(X.previewIdLabel(7), '');
 });
 
 if (extraFailures.length) {

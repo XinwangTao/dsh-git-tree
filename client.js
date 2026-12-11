@@ -284,6 +284,23 @@
       sessionsRetriesCount: '重试 {total} 次',
       sessionsRetries: '重试 {total} 次 · {kinds} 种原因',
       sessionsRetriesMixed: '重试 {total} 次 · {kinds} 种原因（多种原因并存）',
+      /* 只读预览另一个会话的事件树（v1.30.0）：顶部横幅 + 会话详情区的「看树」入口 + 各种读不到的原因。
+       * 规矩（v1.19.0）：UI 不承诺做不到的动作 —— 所以横幅里必须出现「只读」和「不是当前会话」，
+       * 绝不让用户以为真的切过去了（面板这一半没有已验证的切会话入口）。 */
+      previewBanner: '正在预览 {id} 的事件树 · 只读（不是当前会话）',
+      previewBack: '返回当前会话',
+      previewOpen: '看树',
+      previewOpenAria: '只读预览会话 {id} 的事件树',
+      previewOpenTitle: '只读地预览这个会话的事件树（不切换当前会话、不写入任何东西）',
+      previewOpenNote: '只读预览选中会话的事件树（不切换当前会话）',
+      previewLoading: '正在读取这个会话的历史…',
+      previewFailed: '读取失败：{error}',
+      previewNotFound: 'Host 里找不到这个会话（可能已被删除，或在别的工作区）',
+      previewDegraded: '本机 Node 解不动 zstd，读不了磁盘历史',
+      previewNoFetch: '这个环境不能请求本机历史（没有 fetch）',
+      previewEmpty: '这个会话的历史已被压缩修剪掉，读不到事件',
+      previewEmptyTitle: '读不到这个会话的事件',
+      previewLimited: '只加载了最近的 {n} 条记录（更早的没取）',
       timeJustNow: '刚刚',
       timeMinutes: '{n} 分钟前',
       timeHours: '{n} 小时前',
@@ -509,6 +526,20 @@
       sessionsRetriesCount: '{total} retries',
       sessionsRetries: '{total} retries · {kinds} reasons',
       sessionsRetriesMixed: '{total} retries · {kinds} reasons (mixed causes)',
+      previewBanner: 'Previewing the event tree of {id} · read-only (not the current session)',
+      previewBack: 'Back to current session',
+      previewOpen: 'View tree',
+      previewOpenAria: 'Preview the event tree of session {id} (read-only)',
+      previewOpenTitle: 'Preview this session tree read-only (does not switch the current session or write anything)',
+      previewOpenNote: 'Preview the selected session tree read-only (does not switch sessions)',
+      previewLoading: 'Reading this session history…',
+      previewFailed: 'Could not read the history ({error})',
+      previewNotFound: 'The host cannot find this session (deleted, or in another workspace)',
+      previewDegraded: 'This Node build cannot decompress zstd, so the on-disk history is unreadable',
+      previewNoFetch: 'This environment cannot fetch local history (no fetch)',
+      previewEmpty: 'This session history was pruned by compaction — nothing to show',
+      previewEmptyTitle: 'Cannot read this session events',
+      previewLimited: 'Only the latest {n} records were loaded (earlier ones not fetched)',
       timeJustNow: 'just now',
       timeMinutes: '{n} min ago',
       timeHours: '{n} h ago',
@@ -814,6 +845,96 @@
         disabled: loading || o.disabled === true,
         onClick: typeof o.onLoad === 'function' ? o.onLoad : null,
       }, loading ? loadingLabel : label));
+  }
+
+  /* ===== 只读预览另一个会话的事件树（v1.30.0）=====
+   * 为什么不是「切换会话」：面板这一半没有**已验证**的切会话入口（见 openSessionRow 的注释）。
+   * 但「只读地画另一个会话的树」做得到 —— Host 的 GET /git-tree/history 对任意真实会话都有效，
+   * 把返回的 nodes 喂给同一个 buildRelayTree 就行。所以这里一律叫「预览」：
+   *  · 不切会话、不写盘、不改当前会话的任何状态；
+   *  · 文案里必须写明「只读 / 不是当前会话」，绝不让人以为真的切过去了（v1.19.0 的规矩）；
+   *  · 另一会话拿不到 subagentCatalog，泳道标签退回 callId —— 这是可接受的降级，不伪造目录。 */
+  const PREVIEW_PAGE_LIMIT = 500;   // 一页 500 条（与「从磁盘加载完整历史」同一页大小）
+
+  /** 预览状态里的会话 id：null / 数组 / 非字符串 / 空串一律 ''（= 没在预览）。 */
+  function previewIdOf(preview) {
+    if (!preview || typeof preview !== 'object' || Array.isArray(preview)) return '';
+    const id = preview.id;
+    return typeof id === 'string' ? id.trim() : '';
+  }
+
+  /** 横幅上显示的 8 位短 id：DSH 的会话 id 全部以 "session-" 开头，
+   * 直接取前 8 位只会得到 "session-"（真浏览器实测就是这个结果：对用户零信息量）。
+   * 所以有公共前缀时取**它后面的 8 位**；没有这个前缀的 id 照旧取前 8 位。
+   * 完整 id 不丢：横幅元素上有 title / data-session，悬停和自测都能拿到。 */
+  function previewIdLabel(id) {
+    const raw = typeof id === 'string' ? id.trim() : '';
+    if (!raw) return '';
+    const stripped = raw.indexOf('session-') === 0 ? raw.slice(8) : raw;
+    const body = stripped || raw;
+    return body.slice(0, 8);
+  }
+
+  /** 预览横幅主文案：没在预览 → 空串（不占位）；有 id → 「正在预览 <id 短码> 的事件树 · 只读（不是当前会话）」。
+   * 坏形状（空串 / 非字符串 / 对象）一律空串，绝不抛。 */
+  function previewBannerText(preview, lang) {
+    const id = previewIdOf(preview);
+    if (!id) return '';
+    return t(lang, 'previewBanner', { id: previewIdLabel(id) });
+  }
+
+  /** 预览的「为什么没有树 / 只给了多少」那一句（横幅里和树区空白处共用同一份判据）。
+   * loading / empty / failed（not-found / degraded / unsupported / 其它错误码）都如实说；
+   * ok 且真的被截断时才说「只加载了最近 N 条」，否则空串（不占位）。 */
+  function previewNoteText(preview, lang) {
+    const id = previewIdOf(preview);
+    if (!id) return '';
+    const L = isLang(lang) ? lang : 'zh';
+    const state = preview && typeof preview === 'object' ? preview : {};
+    const status = typeof state.status === 'string' ? state.status : '';
+    if (status === 'loading') return t(L, 'previewLoading');
+    if (status === 'empty') return t(L, 'previewEmpty');
+    if (status === 'failed') {
+      const reason = typeof state.reason === 'string' ? state.reason : '';
+      if (reason === 'not-found') return t(L, 'previewNotFound');
+      if (reason === 'degraded') return t(L, 'previewDegraded');
+      if (reason === 'unsupported') return t(L, 'previewNoFetch');
+      return t(L, 'previewFailed', { error: reason || 'failed' });
+    }
+    if (status === 'ok') {
+      const n = Array.isArray(state.nodes) ? state.nodes.length : 0;
+      if (n > 0 && (state.truncated === true || state.hasMore === true)) {
+        return t(L, 'previewLimited', { n: n });
+      }
+    }
+    return '';
+  }
+
+  /** 会话详情区里的「看树」入口（纯函数：只吃 h + 已经算好的文案，同 sessionsMoreRow 的写法）。
+   * 当前会话本来就在看实时树 → 不给自己一个假的「预览自己」，返回 null。
+   * 没有 id / 没有文案 / 没有 h 也返回 null（不画一个没名字或点了没反应的按钮）。 */
+  function previewOpenRow(h, opts) {
+    const o = opts && typeof opts === 'object' && !Array.isArray(opts) ? opts : {};
+    if (typeof h !== 'function') return null;
+    const id = typeof o.id === 'string' ? o.id.trim() : '';
+    if (!id) return null;
+    const currentId = typeof o.currentId === 'string' ? o.currentId : '';
+    if (id === currentId) return null;
+    const label = String(o.label == null ? '' : o.label).trim();
+    if (!label) return null;
+    return h('button', {
+      className: 'gt-btn gt-preview-open',
+      type: 'button',
+      'data-gt': 'preview-open',
+      'data-session': id,
+      'aria-label': o.ariaLabel == null ? label : String(o.ariaLabel),
+      title: o.title == null ? label : String(o.title),
+      /* 点击时**由按钮自己**回传 id：直接挂 o.onOpen 的话，React 调它是不带参数的，
+       * 组件里那个 startPreview(id) 会拿到 undefined —— 按钮看着能点、其实什么也不做。 */
+      onClick: function () {
+        if (typeof o.onOpen === 'function') o.onOpen(id);
+      },
+    }, label);
   }
 
   /** 燃烧分档：<34 低 / <67 中 / 其余高（决定色条颜色）。
@@ -3513,6 +3634,16 @@
     '.gt-sessions-calls + .gt-sessions-dispatch { border-top:0; padding-top:0; }',
     '.gt-sessions-retries { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-label-secondary,#6b7280); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; font-variant-numeric:tabular-nums; }',
     '.gt-sessions-foot { flex:0 0 auto; padding:4px 10px; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
+    /* 只读预览（v1.30.0）：顶部横幅 + 会话详情区的「看树」入口。
+     * 横幅用警示色边框（不是红色错误）：它在说「你看的不是当前会话」，不是报错。 */
+    '.gt-preview-bar { flex:0 0 auto; display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:2px 8px 4px; padding:4px 8px; border-radius:6px; border:1px solid rgba(245,158,11,.45); background: rgba(245,158,11,.12); font-size:11px; }',
+    '.gt-preview-bar[data-level="warn"] { border-color: rgba(239,68,68,.5); background: rgba(239,68,68,.12); }',
+    '.gt-preview-text { flex:1 1 180px; min-width:0; font-weight:600; word-break:break-word; }',
+    '.gt-preview-note { flex:0 1 auto; max-width:100%; color: var(--dsw-alias-label-secondary,#6b7280); word-break:break-word; }',
+    '.gt-preview-back { flex:0 0 auto; }',
+    '.gt-sessions-preview-open { flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 10px; border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); }',
+    '.gt-sessions-preview-note { min-width:0; font-size:10.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
+    '.gt-preview-open { flex:0 0 auto; }',
     '@media (max-width: 320px) { .gt-session-meta, .gt-session-time { display:none; } }',
     '.gt-fail { padding:12px; font-size:11.5px; color:#ef4444; }',
     '.gt-tab-title { font-weight:600; }',
@@ -3913,6 +4044,13 @@
           const diskReasonState = React.useState('');
           const diskReason = diskReasonState[0];
           const setDiskReason = diskReasonState[1];
+          /* 只读预览另一个会话的事件树（不切会话）：null = 看当前会话的实时树。
+           * 形状：{ id, status: 'loading'|'ok'|'empty'|'failed', nodes, totalRecords, hasMore, truncated, reason }。
+           * 状态放这里而不是塞进 diskNodes：两者语义不同（diskNodes 是「当前会话从磁盘补回来的分页」，
+           * 预览是「另一个会话的整页只读快照」），混用会让「加载完整历史」按钮算错会话。 */
+          const previewState = React.useState(null);
+          const preview = previewState[0];
+          const setPreview = previewState[1];
 
           // 导出菜单：点菜单外区域或按 Esc 关闭。只在打开时挂 document 监听，关掉就摘，
           // 不常驻 —— 面板被卸载/重挂时也不会留下野监听。
@@ -4179,6 +4317,85 @@
             return function () { cancelled = true; };
           }, [sessionsOpen, sessSel, sessNonce]);
 
+          /* 预览请求：只在「正在预览且还没出结果」时发一次。一次点击一次请求，
+           * 不轮询、不自动翻页 —— 和会话列表同一条「不给会话加压」的规矩。
+           * 失败一律落成 status:'failed' + reason，横幅与树区都如实说明，绝不假装成功。 */
+          const previewKey = preview
+            ? previewIdOf(preview) + '|' + String(preview.status || '')
+            : '';
+          React.useEffect(function () {
+            if (!preview) return undefined;
+            const sid = previewIdOf(preview);
+            if (!sid || preview.status !== 'loading') return undefined;
+            let cancelled = false;
+            const finish = function (patch) {
+              if (cancelled) return;
+              setPreview(function (prev) {
+                if (!prev || previewIdOf(prev) !== sid) return prev;
+                return Object.assign({}, prev, patch);
+              });
+            };
+            let fetchFn = null;
+            try {
+              if (typeof fetch === 'function') fetchFn = fetch;
+              else if (typeof window !== 'undefined' && typeof window.fetch === 'function') fetchFn = window.fetch;
+            } catch (err) { fetchFn = null; }
+            if (!fetchFn) { finish({ status: 'failed', reason: 'unsupported' }); return undefined; }
+            const url = '/git-tree/history?sessionId=' + encodeURIComponent(sid)
+              + '&limit=' + PREVIEW_PAGE_LIMIT;
+            let req = null;
+            try {
+              req = fetchFn(url, { credentials: 'same-origin' });
+            } catch (err) {
+              finish({ status: 'failed', reason: 'failed' });
+              return undefined;
+            }
+            if (!req || typeof req.then !== 'function') {
+              finish({ status: 'failed', reason: 'failed' });
+              return undefined;
+            }
+            req.then(function (res) {
+              if (!res || res.ok !== true) {
+                const code = res && typeof res.status === 'number' ? res.status : 0;
+                /* 404 = Host 里没这个会话（或老 Host 没这条路由）：两种都读不到，如实说，
+                 * 别拿一个空树冒充「这个会话没有事件」。 */
+                throw new Error(code === 404 ? 'not-found' : (code ? 'HTTP ' + code : 'bad-response'));
+              }
+              return res.json();
+            }).then(function (data) {
+              if (data && data.degraded === true) {
+                finish({ status: 'failed', reason: 'degraded', nodes: EMPTY });
+                return;
+              }
+              if (!data || data.ok !== true || !Array.isArray(data.nodes)) {
+                finish({ status: 'failed', reason: 'bad-json', nodes: EMPTY });
+                return;
+              }
+              const nodes = data.nodes;
+              const totalRecords = typeof data.totalRecords === 'number' && isFinite(data.totalRecords)
+                ? data.totalRecords : null;
+              const hasMore = data.hasMore === true;
+              const truncated = data.truncated === true;
+              if (!nodes.length) {
+                /* 空不是 bug：这个会话的记录被压缩修剪光了（或目录读不到）。如实说明，
+                 * 绝不让它走到「还没有事件 / 开始一次对话后…」那句（那是在骗人）。 */
+                finish({
+                  status: 'empty', nodes: EMPTY, totalRecords: totalRecords,
+                  hasMore: hasMore, truncated: truncated, reason: '',
+                });
+                return;
+              }
+              finish({
+                status: 'ok', nodes: nodes, totalRecords: totalRecords,
+                hasMore: hasMore, truncated: truncated, reason: '',
+              });
+            }).catch(function (err) {
+              const msg = err && typeof err.message === 'string' ? err.message : 'failed';
+              finish({ status: 'failed', reason: msg, nodes: EMPTY });
+            });
+            return function () { cancelled = true; };
+          }, [previewKey]);
+
           // 这几个 prop 要么一直在、要么一直没有，所以条件调用是安全的（见 SPEC 三）
           const chatNodes = useChat ? useChat(SEL_NODES) : EMPTY;
           const chatRunning = useChat ? useChat(SEL_RUNNING) : EMPTY;
@@ -4198,10 +4415,16 @@
           };
           const workspacePath = useWorkspaces ? useWorkspaces(SEL_WS_PATH) : '';
 
-          const demoData = demo ? getDemoData() : null;
-          const sourceNodes = demo ? demoData.nodes : chatNodes;
-          const sourceRunning = demo ? demoData.runningCalls : chatRunning;
-          const sourceCatalog = demo ? demoData.catalog : catalog;
+          /* 只读预览：状态里真有 id 才算预览中（坏形状一律当没在预览，回落到当前会话）。
+           * 预览优先于演示：两者都开时预览说话（进预览时也已经把 demo 关掉了，这里再兜一层）。 */
+          const previewActive = previewIdOf(preview) !== '';
+          const previewNodes = previewActive && Array.isArray(preview.nodes) ? preview.nodes : EMPTY;
+          const demoData = !previewActive && demo ? getDemoData() : null;
+          const sourceNodes = previewActive ? previewNodes : (demo ? demoData.nodes : chatNodes);
+          const sourceRunning = previewActive ? EMPTY : (demo ? demoData.runningCalls : chatRunning);
+          /* 另一会话拿不到 subagentCatalog（那是当前会话的投影）：泳道退回 callId ——
+           * 可接受的降级，绝不为了好看去伪造目录（见 buildRelayTree 里 entry 为 null 的兜底）。 */
+          const sourceCatalog = previewActive ? EMPTY : (demo ? demoData.catalog : catalog);
 
           /* 重会话降档判定：只比较节点数组长度（O(1)），不遍历。
            * heavyRef 给「发现/回看子代理」的 effect 用 —— 那个 effect 只依赖 sessionId，
@@ -4221,10 +4444,14 @@
           nodeCountRef.current = nodeArr.length;
           const runArr = Array.isArray(sourceRunning) ? sourceRunning : EMPTY;
           const catalogArr = Array.isArray(sourceCatalog) ? sourceCatalog : EMPTY;
-          const outlineSrc = demo ? demoData.outlines : outlines;
-          const callSrc = demo ? EMPTY : calls;
+          const outlineSrc = previewActive ? EMPTY : (demo ? demoData.outlines : outlines);
+          const callSrc = (previewActive || demo) ? EMPTY : calls;
           const treeSig = [
             props.sessionId || '',
+            /* 预览：同一个 props.sessionId 下换的是「看谁的树」——
+             * 不带这两项，换一个预览对象（节点数/tail 恰好相同）就会撞签、显示上一个会话的树。 */
+            previewActive ? 'preview' : 'self',
+            previewActive ? previewIdOf(preview) + ':' + String(preview.status || '') : '',
             nodeArr.length,
             nodeTailSig(nodeArr.length > 1 ? nodeArr[nodeArr.length - 2] : null),
             nodeTailSig(nodeArr.length ? nodeArr[nodeArr.length - 1] : null),
@@ -4251,11 +4478,16 @@
             if (cached && cached.tree && cached.sig === treeSig) return cached.tree;
             /* 行数上限：真从磁盘补回历史后，按已加载条数抬档（historyBudget 有硬上限 3000，
              * 防止 DOM 爆掉）；还没补的时候维持原来的降档逻辑（重会话 600 / 常规 1200）。 */
-            const rowCap = diskNodes.length > 0
-              ? historyBudget(diskNodes.length).maxRows
-              : (heavy ? HEAVY_MAX_ROWS : MAX_ROWS);
+            /* 预览的是**另一个会话**：diskNodes 属于当前会话，绝不能并进来（会画出两个会话混在一起的东西）。 */
+            const rowCap = previewActive
+              ? (heavy ? HEAVY_MAX_ROWS : MAX_ROWS)
+              : (diskNodes.length > 0
+                ? historyBudget(diskNodes.length).maxRows
+                : (heavy ? HEAVY_MAX_ROWS : MAX_ROWS));
             /* 磁盘历史在前、实时节点在后：同一 seq 保留实时那份（mergeHistoryNodes 的「已存在优先」） */
-            const treeNodes = diskNodes.length > 0 ? mergeHistoryNodes(diskNodes, sourceNodes) : sourceNodes;
+            const treeNodes = previewActive
+              ? sourceNodes
+              : (diskNodes.length > 0 ? mergeHistoryNodes(diskNodes, sourceNodes) : sourceNodes);
             const built = buildRelayTree(
               treeNodes, sourceRunning, sourceCatalog,
               outlineSrc,
@@ -4382,10 +4614,14 @@
                 /* 磁盘版本 vs 运行中版本不一致时报出的 repo 版本：真实环境里「提示条为什么没出现」
                  * 只能靠它确认（没数据 / 老 Host / 两边一致 → null，与「不提示」同义）。 */
                 staleVersion: staleRepo,
+                /* 只读预览：真实环境里「横幅/树到底是不是别人的」只能靠这两项确认
+                 * （没在预览时是 null，与「预览没生效」可区分）。 */
+                preview: previewActive ? previewIdOf(preview) : null,
+                previewStatus: previewActive ? String(preview.status || '') : null,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
-          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs, staleRepo]);
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs, staleRepo, previewKey]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -5255,6 +5491,9 @@
 
           const onRowClick = function (row) {
             setSelected(row.id);
+            /* 预览的是**别的会话**：它的事件 seq 属于那个会话，拿它去点当前对话区会跳到
+             * 一个毫不相干的位置。所以预览时只做「选中 + 本地滚动」，绝不碰宿主 DOM。 */
+            if (previewActive) return;
             try {
               if (typeof document === 'undefined') return;
               let target = null;
@@ -5614,6 +5853,54 @@
             setSessSel(id || null);
           };
 
+          /* 「看树」= 只读预览另一个会话（**不切会话**）。点了才发一次 /history 请求，
+           * 结果喂给同一个 buildRelayTree；「返回当前会话」清掉预览，实时树原样恢复。
+           * 为什么不做「切换会话」：面板这一半没有已验证的切会话入口（见上面 openSessionRow 的注释）。 */
+          const startPreview = function (id) {
+            const sid = typeof id === 'string' ? id.trim() : '';
+            if (!sid) return;
+            if (sid === sessCurrentId) return; // 当前会话本来就在看实时树，没必要预览自己
+            setPreview({
+              id: sid,
+              status: 'loading',
+              nodes: EMPTY,
+              reason: '',
+              totalRecords: null,
+              hasMore: false,
+              truncated: false,
+            });
+            // 树视图里才画树：从会话总览点进来就切过去（记进偏好，与「会话总览」按钮同一个键）
+            setViewMode('tree');
+            writeViewKey(prefsStorage(), 'tree');
+            // 新的一棵树：搜索 / 选中 / 聚焦 / 演示 / 翻页终态都回默认，不带着上一个视图的状态
+            setQuery('');
+            setSelected(null);
+            setFocusLane(null);
+            setDemo(false);
+            setOlderDead(false);
+          };
+
+          /** 返回当前会话的实时树：只清预览，不写盘、不切会话、不动会话状态。 */
+          const exitPreview = function () {
+            setPreview(null);
+            setQuery('');
+            setSelected(null);
+            setFocusLane(null);
+          };
+
+          /* 会话详情区的「看树」入口：选中一行之后才出现（放在列表外，所以不会误触，
+           * 点行仍然是「选中 + 派发统计」，行为与改动前完全一致）。按钮本身可 Tab + Enter。 */
+          const sessPreviewEntry = sessionsOpen && sessSel
+            ? previewOpenRow(h, {
+              id: sessSel,
+              currentId: sessCurrentId,
+              label: tt('previewOpen'),
+              ariaLabel: tt('previewOpenAria', { id: previewIdLabel(sessSel) }),
+              title: tt('previewOpenTitle'),
+              onOpen: startPreview,
+            })
+            : null;
+
           /* 会话视图键盘：j/k（与树视图一致）+ Enter 打开；输入框 / 下拉聚焦时不吞键。 */
           const onSessionsKeyDown = function (ev) {
             const target = ev && ev.target;
@@ -5826,6 +6113,17 @@
               ? h('div', {
                 className: 'gt-sessions-retries', 'data-gt': 'sessions-retries',
               }, sessRetriesText)
+              : null,
+            /* 「看树」：只读预览这一行的会话（当前会话不出现 —— 它本来就在看实时树）。
+             * 在列表之外，所以点它不会触发行的 onClick；行内不塞按钮，也保住了 listbox/option 语义。 */
+            sessPreviewEntry
+              ? h('div', {
+                className: 'gt-sessions-preview-open', 'data-gt': 'preview-open-row',
+              },
+                h('span', {
+                  className: 'gt-sessions-preview-note', 'data-gt': 'preview-open-note',
+                }, tt('previewOpenNote')),
+                sessPreviewEntry)
               : null,
             h('div', { className: 'gt-sessions-foot' }, tt('sessionsFoot')));
 
@@ -6125,6 +6423,35 @@
                   },
                 }, tt('appsNoticeDismiss')))
               : null,
+            /* 只读预览横幅：一眼看出「不是当前会话」+ 一键返回（v1.19.0 规矩：不承诺做不到的事）。
+             * 失败/读不到的原因也写在这条里（树区那条说明用的是同一份判据），绝不留白屏。 */
+            previewActive
+              ? h('div', {
+                className: 'gt-preview-bar',
+                'data-gt': 'preview-banner',
+                'data-level': preview.status === 'failed' ? 'warn' : 'info',
+                role: 'status',
+              },
+                h('span', {
+                  className: 'gt-preview-text',
+                  'data-gt': 'preview-text',
+                  // 短码只够识别，完整 id 留在这里（悬停可看，自测/验收也能直接取）
+                  title: previewIdOf(preview),
+                  'data-session': previewIdOf(preview),
+                }, previewBannerText(preview, lang)),
+                previewNoteText(preview, lang)
+                  ? h('span', { className: 'gt-preview-note', 'data-gt': 'preview-note' },
+                    previewNoteText(preview, lang))
+                  : null,
+                h('button', {
+                  className: 'gt-btn gt-preview-back',
+                  type: 'button',
+                  'data-gt': 'preview-back',
+                  'aria-label': tt('previewBack'),
+                  title: tt('previewBack'),
+                  onClick: exitPreview,
+                }, tt('previewBack')))
+              : null,
             // 泳道卡片与「已折叠」都是树视图的东西：会话视图里一律不画
             sessionsOpen || !lanes.length ? null : h('div', { className: 'gt-lanes' }, laneCards),
             // 折叠提示只在没有 history-hint 顶替时出现（重会话降档已有「行数上限」说明，别重复）
@@ -6157,7 +6484,12 @@
                   ),
                   rowEls,
                   visibleRows.length === 0
-                    ? (searchActive
+                    ? (previewActive
+                      /* 预览读不到 / 读空：说清是哪一种，绝不落到「开始一次对话后…」那句假话上。 */
+                      ? h('div', { className: 'gt-empty', 'data-gt': 'preview-empty-state' },
+                          h('b', null, tt('previewEmptyTitle')),
+                          h('span', null, previewNoteText(preview, lang) || tt('previewEmpty')))
+                      : searchActive
                       // 0 命中：给一行说明 + 清空入口，否则用户以为树坏了
                       ? h('div', { className: 'gt-empty' },
                           h('b', null, tt('searchEmpty', { query: query.trim() })),
@@ -6178,7 +6510,9 @@
             ),
             /* 压缩 / 降档说明条：放在底部图例上方 —— 视线正好落在「树为什么这么短」的疑问上，
              * 又不抢树的注意力。role=status 让读屏器在内容变化时能播报。 */
-            sessionsOpen || !hint
+            /* 预览时一律不画这条：它的两个按钮（加载更早 / 从磁盘加载）都作用于
+             * props.sessionId（当前会话），在别人的树上挂它们是点错会话的陷阱。 */
+            sessionsOpen || previewActive || !hint
               ? null
               : h('div', {
                 className: 'gt-history-hint',
@@ -6720,6 +7054,13 @@
       sessionBudgetNote: sessionBudgetNote,
       sessionsMoreRow: sessionsMoreRow,
       SESSIONS_PAGE_LIMIT: SESSIONS_PAGE_LIMIT,
+      // 只读预览另一个会话（GET /git-tree/history）：横幅/说明/入口按钮的纯函数给自测直接打
+      previewIdOf: previewIdOf,
+      previewIdLabel: previewIdLabel,
+      previewBannerText: previewBannerText,
+      previewNoteText: previewNoteText,
+      previewOpenRow: previewOpenRow,
+      PREVIEW_PAGE_LIMIT: PREVIEW_PAGE_LIMIT,
       burnLevel: burnLevel,
       formatPressure: formatPressure,
       relativeTime: relativeTime,
