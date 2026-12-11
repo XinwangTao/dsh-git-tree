@@ -1222,3 +1222,28 @@ HEAD v1.30.0（已发布版）：preview-load-earlier 在代码里命中 0 次 �
 > 如果舍入会改动 p10 的**第一个有效数字**，位数就不够。
 
 落地：`index.js` 里三个比值函数并排（`eventsPerCallOf` / `tokenInputPerEventOf` / `outputInputRatioOf`），只有最后一个用 `* 1000 / 1000` —— **位数不同不是笔误，是结论**。
+
+## 59. 12 个排序键，7 个格子：按什么排就看什么 / Twelve sort keys, seven cells: show what you sort by
+
+**现象**：v1.49–v1.51 连续加的三个指标（`eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio`）都在排序键数组、下拉标签与文案里，**`client.js` 里 0 处渲染**——能排序，看不见值。这是同类错误的**第三次**（v1.41 的 `bytes`、更早的 `shadowedTokenCount`，见第 49 节 / 第 13 节）：加字段与读字段之间少了一次接线。
+
+**第一个论点（为什么不能直接加三个格子）**：会话行已经有 7 个格子，400px 档已经是 -143px 了（靠 `@container` 降级救回来的），一个格子约 58px —— **再加三个不是「多显示一点」，是「整行撑破」。**
+
+**第二个论点（方案 C 为什么对）**：
+
+> 排序键会增加到 12 个、20 个，但一行能放的格子永远是七八个。
+> **只要「显示什么」跟着「按什么排」走，这个矛盾就不存在了。**
+> 用户按 `tokenInputPerEvent` 排，说明他此刻关心这个量 —— 那就显示这一个，而不是全都显示。
+
+**第三个论点（换格 vs 叠加）**：
+
+> 值格出现时让**趋势格**让位，而不是往右挤。
+> **净增 34.3px，而不是 90.9px** —— 差在一个「谁让位」的决定上。
+
+**落地**：`.gt-session-sortval` 只在排序键属于这三个指标且值非 `null` 时渲染，行上带 `data-sortval`，CSS 据此撤掉趋势格（`.gt-session[data-sortval] .gt-session-trend { display:none }`）；其余 9 个排序键下整格不渲染，行 DOM 与 v1.51.0 逐字节一致；`@container (max-width: 420px)` 以下整格隐藏。
+
+**可复用的判断**：
+
+> **当一个界面元素的数量开始随功能线性增长时，先问：它能不能改成「跟着焦点走」？**
+> **常驻显示是给「每天都看」的；当前关注的是给「正在处理」的。**
+

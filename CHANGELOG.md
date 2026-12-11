@@ -2,6 +2,38 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.52.0] - 2026-12-12
+
+这一版修**一个界面缺陷**：v1.49–v1.51 新增的三个排序指标（`eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio`）此前**能排序、看不见值**——它们在 `client.js` 里 0 处渲染（加字段与读字段之间少了一次接线，同类错误的第三次，见第 49 节 / 第 13 节）。会话行已有 7 个格子、400px 档已超出 143px，直接加三格必然撑破，所以采用**方案 C「按什么排就看什么」**：加一个条件值格，只在按这三个指标排序时出现，并让趋势格让位——是**换格**，不是叠加。
+
+### Added
+
+- **会话行新增条件值格 `.gt-session-sortval`**（`client.js` 的 `sessionSortKeyValueText`）：只在排序键 ∈ {`eventsPerCall`、`tokenInputPerEvent`、`outputInputRatio`} 且值非 `null` 时渲染，文案沿用指标名（`事件/调用 3.46` / `输入/事件 242.55` / `输出/输入 0.346`；en `events/call` / `in tok/event` / `out/in`），悬停说明各一句口径且不判好坏。
+- **值格纳入 `@container` 降级**：`@container (max-width: 420px)` 下整格隐藏 —— 400 / 300 两档的几何与加这一格之前完全相同。
+- **`docs/ARCHITECTURE.md` 新增第 59 节「12 个排序键，7 个格子：按什么排就看什么」**：为什么不能直接加格子、方案 C 为什么对、换格与叠加的差别（净增 34.3px vs 90.9px）。
+
+### Changed
+
+- **换格而不是叠加**：值格出现时趋势格（`.gt-session-trend`）让位，靠行上的 `data-sortval` 属性加一条 CSS 规则实现，而不是往右再挤一格；756px 最坏档实测净增 34.3px。
+- **其余 9 个排序键下，行 DOM 与 v1.51.0 逐字节一致**：三个新指标以外、以及值为 `null` 时，值格整格不渲染（不画 `—`、不画 0，不新增占位）。
+- **`README.md` 的「会话」视图补一段说明**（中文与英文两段）：7 个格子常驻、3 个新指标在按它排序时显示；并把三条限制写进「已知限制」。
+- **只改文档**：本节只动 `README.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md` 三个文件。`client.js` / `test/logic.mjs` 的改动是实现方的；`package.json` / `scripts/*` / `docs/APPS.md` 一行未动。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据无失败，`RESULT=passed`，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 59 节后重跑仍全绿）。
+- `[1.52.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含「按什么排就看什么」；`README.md` 含「按哪个指标排序，就显示哪个值」（三条 `node -e`，各 exit 0）。
+- **本节不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`；client 345 条断言的结论由实现方负责，本节不代为声明。
+
+### 已知限制
+
+- **三个新指标的值只在「按它排序时」显示**，不排序就看不到 —— 这是刻意的取舍，不是遗漏：7 个常驻格子已经占满 756px 档的余量。
+- **420px 以下值格整体隐藏**，窄侧栏只能靠排序本身来读这三个量。
+- **`null` 时值格不渲染**（与其它格子一致），所以「没显示」既可能是「值为 `null`」也可能是「没按它排序」—— 两者在界面上无法区分。
+- **值格占用趋势格的位置**：按三个新指标排序时，工具密度趋势（`.gt-session-trend`）暂时不可见，要看趋势得换回别的排序键。
+
 ## [1.51.0] - 2026-12-12
 
 这一版新增一个**排序维度** `outputInputRatio`（输出/输入 token，`output / input tokens`）：输出 token 总数 ÷ 输入 token 总数。同样是 5 万输入 token，有的会话只回 373 个输出（几乎只在读），有的回 5.6 万（写得比读的还多）—— 已发布的指标里没有一条回答「这个会话到底是在读还是在写」。它**刻意用 3 位小数**（本仓库其它比值都是 2 位）：最小值 `0.006` 在 2 位下会被改写成 `0.01`。
