@@ -336,7 +336,9 @@ function runApp(app, context, payload) {
 const SESSIONS_CACHE_MS = 30 * 1000                 // 结果缓存 30 秒（键是 root）
 const SESSIONS_LIMIT = 200                          // 扫盘最多给 200 个会话做统计（解压预算有限）
 const SESSIONS_DEFAULT_LIMIT = 200                  // /sessions 默认返回条数（与扫盘上限同量级）
-const SESSIONS_MAX_LIMIT = 500                      // /sessions 返回上限：再多浏览器也渲染不动
+/* /sessions 返回上限：与 SESSIONS_LIMIT 一致 —— 只有前 SESSIONS_LIMIT 个会话会被统计（解压预算有限），
+ * 再往后返回的行统计字段全是 null，既渲染不动也没有信息量。limit 超过它按它处理，不报错。 */
+const SESSIONS_MAX_LIMIT = 200
 /** /sessions 认的排序键。burn 是默认：它就是「哪个会话烧得最凶」的直接答案。 */
 const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes']
 const SESSIONS_BUDGET_MS = 8 * 1000                 // 解压总预算；超时的会话字段一律 null
@@ -408,7 +410,19 @@ function makeSession(id, project, dir, files) {
   }
 }
 
+/** 这个会话到底统计出数字了没有：records/compactions/toolCalls **三项全为 null** 就是没统计到
+ *  （超预算 / 本机解不动 / 空目录）。burn 的**对外取值**与**排序**都只认这一条判据 ——
+ *  以前两处各写一套（出口只校验 Number.isInteger），没统计的会话就从出口漏出 burn: 0，
+ *  把「不知道」冒充成「最轻」。现在统一走这里，不要再分叉。 */
+function hasStats(session) {
+  return typeof session.records === 'number'
+    || typeof session.compactions === 'number'
+    || typeof session.toolCalls === 'number'
+}
+
 /** 只把协议里承诺的字段发出去：目录与文件路径留在 Host。
+ *  字段形状：{ id, project, title, mtime, bytes, records|null, compactions|null, toolCalls|null,
+ *  burn|null } —— 凡是「没算出来」的统计字段都是 null，没有一个会退化成 0。
  *  burn 由调用方按「整份清单」算好再传进来：这样分母不随分页/筛选/limit 变形。
  *  不传（或传不进数字）就是 null —— 「这份清单没给它算过分」，不是「0 分」。 */
 function publicSession(session, burn) {
@@ -421,7 +435,8 @@ function publicSession(session, burn) {
     records: session.records,
     compactions: session.compactions,
     toolCalls: session.toolCalls,
-    burn: Number.isInteger(burn) ? burn : null,
+    // 与 sortValue 用同一条判据（hasStats）：没统计出数字就是 null，不是 0。
+    burn: hasStats(session) && Number.isInteger(burn) ? burn : null,
   }
 }
 
@@ -924,8 +939,9 @@ function sessionsCacheSummary() {
  * 燃烧分：0–100 整数 = 100 × (0.5·records/最大值 + 0.3·compactions/最大值 + 0.2·toolCalls/最大值)。
  * 分母取这份清单里三项各自的最大值（至少 1），**按整份清单算**，
  * 所以同一个会话的 burn 不会因为 limit / q / 排序而变形。
- * 三项为 null（没算出来：超预算、解不动、空目录）按 0 计入 —— burn 会很低，
- * 那是「不知道它烧多少」，不是「它很轻」。返回 Map<会话对象, burn>。
+ * 三项为 null（没算出来：超预算、解不动、空目录）**在这个内部函数里**按 0 计入 ——
+ * 它只负责给出可比较的排序分数。对外那份 burn 是不是 null 由 hasStats 判定（见 publicSession），
+ * 否则「没统计」会被这个 0 冒充成「最轻」。返回 Map<会话对象, number>。
  */
 function burnMap(list) {
   let maxRecords = 1
@@ -950,7 +966,12 @@ function burnMap(list) {
 
 /** 排序取值：null = 「没算出来」，不论 asc/desc 一律排末尾（它不是 0，不该混进真实数字里）。 */
 function sortValue(session, key, scores) {
-  if (key === 'burn') return typeof session.records === 'number' ? scores.get(session) : null
+  if (key === 'burn') {
+    // 与 publicSession 共用 hasStats：没统计出来的会话 burn 是 null（排末尾），不是 0
+    if (!hasStats(session)) return null
+    const score = scores.get(session)
+    return typeof score === 'number' ? score : null
+  }
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }
@@ -968,7 +989,7 @@ function compareSessions(key, order, scores) {
   }
 }
 
-/** 解析 /sessions 的查询参数：未知 sort 回落 burn（不报错），order 只认 asc，limit 夹在 1..500。 */
+/** 解析 /sessions 的查询参数：未知 sort 回落 burn（不报错），order 只认 asc，limit 夹在 1..SESSIONS_MAX_LIMIT。 */
 function sessionsQuery(url) {
   const sortRaw = url.searchParams.get('sort') || ''
   const sort = SESSION_SORT_KEYS.includes(sortRaw) ? sortRaw : 'burn'

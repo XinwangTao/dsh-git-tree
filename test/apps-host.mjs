@@ -552,7 +552,7 @@ ok('清单里的 id 都是白名单字符（可直接喂给 stats）',
  *   mid   = round(100*(0.5*0.5 + 0.3*0.5 + 0.2*0.2)) = 44
  *   small = round(100*(0.5*0.2))                     = 10
  *   tiny  = round(100*(0.5*0.1))                     = 5
- *   empty = 三项 null 按 0 计入                      = 0（排序时当 null 放末尾） */
+ *   empty = 三项统计全 null                          = null（未统计，绝不伪造成 0；排序末尾） */
 const BURN_ROOT = join(FIXTURE_DIR, 'sessions-burn')
 const BURN_PROJECT = join(BURN_ROOT, '--burn-project--')
 const burnRecords = (n, compactions, tools, title) => {
@@ -598,12 +598,14 @@ ok('默认 sort=burn：燃烧分从大到小，空目录排末尾',
 
 // 57) burn 的取值范围与手算值（不是只断言范围，而是钉死公式结果）
 const burnOf = Object.fromEntries(((bd.sessions) || []).map(s => [s.id, s.burn]))
-ok('burn 是 0..100 的整数',
-  (bd.sessions || []).every(s => Number.isInteger(s.burn) && s.burn >= 0 && s.burn <= 100),
+// 统计出数字的会话 burn 必须是 0..100 整数；空目录三项全 null → burn 是 null（见下面 65 条）
+ok('burn 是 0..100 的整数（未统计的会话为 null，不在此列）',
+  (bd.sessions || []).filter(s => s.records !== null)
+    .every(s => Number.isInteger(s.burn) && s.burn >= 0 && s.burn <= 100),
   JSON.stringify(burnOf))
-ok('burn 按冻结公式手算：big=100 / mid=44 / small=10 / tiny=5 / empty=0',
+ok('burn 按冻结公式手算：big=100 / mid=44 / small=10 / tiny=5 / empty=null',
   burnOf['burn-big'] === 100 && burnOf['burn-mid'] === 44 && burnOf['burn-small'] === 10
-  && burnOf['burn-tiny'] === 5 && burnOf['burn-empty'] === 0,
+  && burnOf['burn-tiny'] === 5 && burnOf['burn-empty'] === null,
   JSON.stringify(burnOf))
 
 // 58) order=asc 是反序，但 null 仍在末尾（null 不是最小的数）
@@ -666,6 +668,77 @@ ok('清缓存后重扫结果与缓存内一致（缓存不改语义）',
   JSON.stringify(rescanned.body.sessions) === JSON.stringify(cached.body.sessions)
   && rescanned.body.total === 5,
   JSON.stringify({ n: (rescanned.body.sessions || []).length, total: rescanned.body.total }))
+
+// ===== burn 的「不伪造 0」：三项统计全 null 必须返回 null =====
+// 65) 空目录会话三项统计全 null → burn 必须是 null。给 0 等于谎报「这个会话最轻」。
+const emptyRow = (bd.sessions || []).find(s => s.id === 'burn-empty') || {}
+ok('空目录会话 records/compactions/toolCalls 全 null → burn=null（不伪造成 0）',
+  emptyRow.records === null && emptyRow.compactions === null && emptyRow.toolCalls === null
+  && emptyRow.burn === null, JSON.stringify(emptyRow))
+
+// 66) 反向：统计出数字的会话 burn 必须是数字，不能因为改判据被一起打成 null
+const statRows = (bd.sessions || []).filter(s => s.id !== 'burn-empty')
+ok('统计出数字的 4 个会话 burn 都是 0..100 整数（没被误判成 null）',
+  statRows.length === 4 && statRows.every(s => Number.isInteger(s.burn) && s.burn >= 0 && s.burn <= 100),
+  JSON.stringify(Object.fromEntries(statRows.map(s => [s.id, s.burn]))))
+
+// 67) 排序路径与返回路径必须是同一条判据：burn=null ⟺ 三项统计全 null
+const burnMismatch = (bd.sessions || []).filter(s => (s.burn === null)
+  !== (s.records === null && s.compactions === null && s.toolCalls === null))
+ok('排序与返回同一条判据：burn=null ⟺ 三项全 null（一条都不能对不上）',
+  burnMismatch.length === 0, JSON.stringify(burnMismatch))
+
+// 68) 默认 desc：burn=null 的行在末尾（null 不是 0，不该混进真实分数里）
+const descRows = bd.sessions || []
+ok('sort=burn（desc）时 burn=null 的行排在末尾',
+  descRows.length === 5 && descRows[4].id === 'burn-empty' && descRows[4].burn === null,
+  JSON.stringify(descRows.map(s => s.id + ':' + s.burn)))
+
+// 69) asc 是反例：null 仍然在末尾，不能因为升序被当成最小值排到最前
+const ascRows = burnAsc.body.sessions || []
+ok('sort=burn&order=asc 时 burn=null 的行仍在末尾（null 不是最小值）',
+  ascRows.length === 5 && ascRows[4].id === 'burn-empty' && ascRows[4].burn === null,
+  JSON.stringify(ascRows.map(s => s.id + ':' + s.burn)))
+
+// ===== limit 上限 = 200（与扫盘统计上限 SESSIONS_LIMIT 一致） =====
+// 205 个会话：前 3 个有真实统计（mtime 最新，必进前 200），其余 202 个是空目录。
+const CAP_ROOT = join(FIXTURE_DIR, 'sessions-cap')
+const CAP_PROJECT = join(CAP_ROOT, '--cap-project--')
+const capId = (n) => 'cap-' + String(n).padStart(3, '0')
+mkdirSync(CAP_PROJECT, { recursive: true })
+for (let i = 0; i < 205; i += 1) mkdirSync(join(CAP_PROJECT, capId(i)), { recursive: true })
+/* mtime 必须比上面 mkdir 出来的那 202 个空目录更新：扫盘只统计 mtime 最新的
+ * SESSIONS_LIMIT 个，否则这 3 个有统计的会话会被切掉，「burn 不是 null」就无从验证。 */
+for (const n of [0, 1, 2]) {
+  writePlainSession(join(CAP_PROJECT, capId(n)), burnRecords(4 + n, 1, 1, 'cap ' + n),
+    new Date(Date.now() + 60000 - n * 1000))
+}
+process.env.GITTREE_SESSIONS_ROOT = CAP_ROOT
+mod.resetSessionsCache()
+
+const capRes = await call('/git-tree/sessions?limit=9999')
+const capRows = capRes.body.sessions || []
+// 70) 上限是 200 不是 500：205 个会话只回 200 行
+ok('limit=9999 被夹到 200 行（上限 200 不是 500）',
+  capRes.status === 200 && capRows.length === 200 && capRes.body.total === 205,
+  JSON.stringify({ rows: capRows.length, total: capRes.body.total }))
+
+// 71) 200 行里 burn=null ⟺ 三项统计全 null：没有一行拿 0 冒充
+const capMismatch = capRows.filter(s => (s.burn === null)
+  !== (s.records === null && s.compactions === null && s.toolCalls === null))
+ok('limit 超上限时 200 行里 burn=null ⟺ 三项全 null（判据没有分叉）',
+  capMismatch.length === 0, JSON.stringify(capMismatch.slice(0, 3)))
+
+// 72) 直接钉死「没有 burn=0 的未统计行」
+const capFakeZero = capRows.filter(s => s.records === null && s.burn === 0)
+ok('200 行里没有「统计全 null 却 burn=0」的行（未统计给 null 不给 0）',
+  capFakeZero.length === 0, JSON.stringify(capFakeZero.slice(0, 3)))
+
+// 73) 有统计的 3 行仍然是真的数字（上限收窄没有把统计一起弄丢）
+const capStat = capRows.filter(s => s.records !== null)
+ok('200 行里有统计的 3 行 burn 都是 0..100 整数（不是 null）',
+  capStat.length === 3 && capStat.every(s => Number.isInteger(s.burn) && s.burn >= 0 && s.burn <= 100),
+  JSON.stringify(capStat.map(s => s.id + ':' + s.burn)))
 
 // ===== /git-tree/history：原始记录 → 面板节点 的映射与分页 =====
 // 注意：上面为了测 truncated 把 root 切到了 MANY_ROOT（201 个空目录，没有 sess-hist）。
