@@ -2,6 +2,51 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.15.0] - 2026-12-11
+
+这一版修的是**装上了却用不了**：v1.14.0 让全新 clone 能装上，但装出来的插件可能根本加载不了。
+
+实测（把仓库副本的 `index.js` 末尾写坏，`node --check index.js` 报 `SyntaxError`，再跑安装器）：
+
+```text
+[ok]   回读校验通过：依赖、bundles、目录链接均可解析
+RESULT=ok          ← 安装器认为成功
+```
+
+profile 里的依赖与链接都写好了，**但 DSH 一重启，Host 加载这个 `index.js` 直接抛 `SyntaxError`，整个插件不加载，面板里什么都没有**。用户能看到的只有「插件没出现」，而安装器刚刚告诉他 `RESULT=ok`。
+
+根因是回读校验只做 `existsSync`：`REQUIRED_LINK_FILES` 能证明文件在，证明不了它 `import` 得起来。**这是 v1.14.0 同一个错误的第二次出现** —— 那次是拿 `apps.json` 的存在当标志物，这次是拿文件的存在当可用性证明。
+
+### Added
+
+- **安装器新增「Host 半边可加载」校验**：回读校验通过后跑 `spawnSync(node, ['--check', join(linkPath, 'index.js')])`，退出码 0 才继续；非 0 就判失败。校验超时 15 秒，`windowsHide` 不弹窗。
+- **成功输出补一行可自查的验证提示**：「重启后打开 GitTree 面板；或访问 `GET /git-tree/health` 看 version」—— 地址随当前 DSH 实例，**不写死端口号**。
+- **`test/install.mjs` 新增 8 条断言（含 1 条前置自证）**：坏 `index.js` 必须 `RESULT=failed` 且输出里提到 `index.js` 与「语法错误」、回滚干净（`package.json` 语义还原 + 本次创建的链接已移除）；正常 `index.js` 不能被新校验误拦；成功输出含可自查提示且不含 `localhost` / `127.0.0.1`；`client.js` 写坏**必须**装成功（钉住「只查 Host 半边」这条边界）。前置那条先证明副本里的 `index.js` 真的坏了，避免用例假绿。
+
+### Changed
+
+- **失败即回滚，复用既有回滚逻辑**：`package.json` 用备份还原（备份保留作证据），本次创建的目录链接移除；错误信息带上 `node --check` 的 `stderr` 前四行（丢掉 `at ...` 堆栈），并明说「Host 半边有语法错误，DSH 重启后会加载失败，请先修好 index.js」。早点失败比让用户重启后对着空白面板强。
+- **`docs/ARCHITECTURE.md` 新增第 23 节「存在不等于能加载」**：现象、这是第 22 节同一个错误的第二次出现、为什么用 `--check` 而不是 `import()`、为什么只查 Host 半边（失败形态不同，刻意划的边界）、教训。
+- **`docs/APPS.md` 未改**：本版没有 HTTP 接口或 `apps.json` 字段变化，无可写内容，不为对齐版本号而凑改动。
+- **`package.json` 从 `1.14.0` 升到 `1.15.0`**（只动 `version`，别的键一个没动）。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.15.0`。
+- 文档自检：`CHANGELOG.md` 含 `[1.15.0]` 段且位于 `[1.14.0]` 之前；`docs/ARCHITECTURE.md` 含「存在不等于能加载」一节。
+- 文档自检：`git diff -- package.json` 只有 `version` 一行改动，别的键一个没动。
+- 本节只记录文档与版本号的改动。安装器的实现与新增断言都属实现侧，不在本节声明，也没有为它们编造运行结果。
+
+### 已知限制
+
+- **`--check` 只查语法，查不出运行时错误**：`index.js` 语法正确但 `import` 了一个不存在的模块、或插件的 `apply()` 抛异常，`--check` 一样放行 —— 那些只有真的在 DSH 里加载时才暴露。这条校验只能证明「复制完整、语法没坏」，**不能保证插件一定能用**。
+- **`node --check` 起不来时按失败处理**：`spawnSync` 返回 `res.error`（例如 `node` 不在 `PATH` 上）时报「无法校验 index.js 能否加载」并回滚，不当作通过 —— 装出一个没验过的宿主比装不上更糟。
+- **`client.js` 不在校验范围内**：它是浏览器半边，坏了只让面板白屏、不会让插件消失。这是刻意的边界，由 `test/install.mjs` 的「`client.js` 写坏也必须装成功」断言钉住；要改这条边界得先改契约再改测试。
+- **打 tag 之前 `scripts/check-changelog-completeness.mjs` 的 F3 必然是红的**：它要求「CHANGELOG 顶部版本 == `package.json` 版本 == 最新 tag」，而本仓库最新 tag 仍是 `v1.14.0`。这不是回归，打完 `v1.15.0` tag 后该判据才成立。
+
+---
+
 ## [1.14.0] - 2026-12-11
 
 这一版修的是**装不上**：任何全新 clone 都跑不通安装器。
