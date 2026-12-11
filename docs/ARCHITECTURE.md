@@ -966,4 +966,27 @@ HEAD v1.30.0（已发布版）：preview-load-earlier 在代码里命中 0 次 �
 
 落地：`scripts/check-metric-candidates.mjs` 把三次教训固化成四道门槛（取值数 / 冗余 / 分母污染 / 假零密度），`--self-test` 里四道门槛各自都拦下过用例，另有两条例外必须放行。
 
+## 48. 标准变严了，旧账就得翻 / A stricter gate obliges auditing the past
 
+**现象**：v1.39.0 建了 `scripts/check-metric-candidates.mjs`（G1 取值数 / G2 冗余 / G3 分母污染 / G4 假零密度）。这一版没拿它去筛新候选，而是**回头审已经发布出去的指标**：1016 个会话目录，统计取生产窗口的最新 200 个。结论是**一半经不起今天的标准**：
+
+| 已发布 | 按今天的门槛 | 依据 |
+| --- | --- | --- |
+| `burn` | 不该发布 | G2：\|ρ\| = 0.8854（vs `records`）；G3：ρ = 0.8854 |
+| `pressure` | 不该发布 | G2：\|ρ\| = 0.9998（vs `compactions`）—— 它就是压缩次数，不是新维度 |
+| `callsPerTurn` | 不该发布 | G2：\|ρ\| = 0.8609（vs `toolCalls`） |
+| `pressureHeavy` | 不是指标 | 只有 2 种取值，G1 按定义就过不了；它是 `pressure` 的阈值视图 |
+| `toolEvenness` / `callDensityTrend` | 仍成立 | 四道门槛都没触到 |
+
+独立复算与 worker 的结论一致：1014 个真实会话上 `pressure` 有 **96.5%** 为 0，ρ(`pressure`, `records`) = **0.3155**（阈值 0.3），记录 < 50 条时 **100%** 是 0。`callsPerTurn` 的 G3 反而通过（−0.1021）—— 驳回它的是 G2，不是分母。
+
+> 一道门槛建立之后，第一件该做的事不是「用它筛新东西」，而是**回头审已经发出去的东西**。
+> 否则标准只是对新候选生效，旧账永远不清。
+
+**第二个教训不是我发现的。** 我给审计 worker 的口径清单列了 5 个待审指标，它逐项 grep 核对后回报：`stepsPerTurn` / `attemptPerTurn` / `retryPerTurn` / `toolDiversity` 在代码里 **0 处**，`assistantPerTurn` 只在 `scripts/check-metric-candidates.mjs` 的 `--self-test` 夹具里出现 1 次（不是路由字段）。**清单是我凭记忆写的，一半是幻觉** —— 它若照单执行，会拿 5 个不存在的字段去算相关性。
+
+> 转述自己的系统时，记忆不可靠；**必须让对方去核对源码，而不是转述**。
+
+**可复用的判断**：
+
+> **让执行者核对你的前提，而不是只执行你的结论。**

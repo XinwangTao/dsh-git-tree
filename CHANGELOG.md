@@ -2,6 +2,33 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.40.0] - 2026-12-11
+
+这一版**不新增指标**：上一版建了审查器，这一版拿它**回头审已经发布出去的指标**。同一版里还修掉 300px 最窄档的工具栏横向溢出（v1.38.0 如实记下的那条已知限制）。
+
+### Added
+
+- **已发布指标的回头审计**：用 `scripts/check-metric-candidates.mjs` 的四道门槛（G1 取值数 / G2 冗余 / G3 分母污染 / G4 假零密度）反审历史发布，样本为 1016 个会话目录（统计取生产窗口的最新 200 个）。**3 个按今天的标准不该发布**：`burn`（G2 \|ρ\| = 0.8854 vs `records`，G3 ρ = 0.8854）、`pressure`（G2 \|ρ\| = 0.9998 vs `compactions`）、`callsPerTurn`（G2 \|ρ\| = 0.8609 vs `toolCalls`）；**1 个不是指标**：`pressureHeavy` 只有 2 种取值，G1 按定义就过不了，本质是 `pressure` 的阈值视图；**2 个仍成立**：`toolEvenness`、`callDensityTrend`。
+- **`docs/ARCHITECTURE.md` 新增第 48 节「标准变严了，旧账就得翻」**：门槛建立后先审旧账，以及「别转述自己的系统，让对方去核对源码」两条可复用判断。
+
+### Changed
+
+- **文档：`pressure` / `pressureHeavy` 的口径改准**。`pressure` 仍是每千条记录的压缩次数，但补上实测：与 `compactions` 的 ρ = **0.9998** —— 它是压缩次数的归一化视图，不是独立维度；`pressureHeavy` 明确写成 `pressure` 的阈值视图，不是独立指标。本次**只改文档、不改代码行为、不删字段**（见已知限制）。
+- **代码：修 300px 最窄档的工具栏横向溢出**。溢出源不是会话行，而是工具栏 `.gt-sessions-bar`：侧栏 300px 时内容宽 279px，工具栏内容 450px，改前横向 **+116px**（400px 档 **+16px**）。改法是工具栏 `flex-wrap:wrap`（计数格整格换行，一个字符都不截），再给计数格加 `@container (max-width: 470px)` 三件套（`min-width:0` / `overflow:hidden` / `text-overflow:ellipsis`）兜更长的文案。改后 300 / 400 / 756 / 1000 四档横向溢出**全为 0**，756px 默认可视几何不变。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0（扫描 39 个文件、0 条命中）。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，6 类判据全 PASS、0 条警告，exit 0（它审计 `README.md` + `docs/*.md` 共 7 个文件；`CHANGELOG.md` 不在它的扫描集内，所以本段格式由下面那条 `node -e` 自查）。
+- 文档自检：`[1.40.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含第 48 节标题；`docs/APPS.md` 含 `0.9998`（三条 `node -e` 各 exit 0）。
+- **本节只写文档，不跑测试**：按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`。四档宽度来自本次代码改动与 `test/logic.mjs` 的注释记录，本文档没有重新量。
+
+### 已知限制
+
+- **只审了 200 个会话（生产统计窗口），不是全量 1016 个**：更早的会话没进统计，结论对更老的会话未验证。
+- **`burn` / `pressure` / `callsPerTurn` 这次只改文档、没删代码**：删已发布字段是破坏性变更，需要单独一版决策。
+- **`toolEvenness` / `callDensityTrend` 的 PASS 只意味着「没被证伪」**，不代表它们有用。
+
 ## [1.39.0] - 2026-12-11
 
 这一版**不新增指标** —— 本轮普查推荐 **0 个**。做的是把「本仓库在同一个坑里栽了三次」变成可执行检查：`scripts/check-metric-candidates.mjs` 用四道门槛审候选指标，其中**分母污染**是第三次踩坑之后才补上的那一道。
