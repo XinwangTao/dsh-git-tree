@@ -457,3 +457,24 @@ apps 数: 9   ids: github,solidworks,forma,lancer,workspace,terminal,lceda,jlc,b
 
 **关闭记忆为什么按 `repoVersion` 记键**：面板那条提示可以关掉，记的是用户关掉的**那个目标版本**。下次真升级到新版本，`repoVersion` 变了，键也变了，提示会重新出现。按「关过一次就永久闭嘴」记，等于让这个诊断只生效一次 —— 而它恰恰是为「重复出现的版本滞后」准备的。
 
+## 22. 安装器的校验不该依赖用户配置 / Installer verification must not depend on user config
+
+**现象**：全新 clone 之后直接安装，一律失败：
+
+```text
+[fail] 安装失败：回读校验失败：…node_modules/@local/dsh-git-tree 解析不到 apps.json / client.js，链接无效
+RESULT=failed
+```
+
+临时新建一个 `apps.json` 再跑同一条命令，立刻 `RESULT=ok` —— 有没有这个文件直接决定安装成败。
+
+**根因**：回读校验要求链接路径下**同时**存在 `apps.json` 与 `client.js`。但 `apps.json` 是每个人自己的软件配置，`.gitignore` 明确排除，仓库只保留脱敏的 `apps.example.json`，Host 缺少它时会回退到示例。也就是说，它在设计上**本来就允许不存在**。
+
+**为什么很久没被发现**：desktop profile 之前能装上，是因为仓库里恰好残留了一份 `apps.json` —— 那正是 v1.12.1 修掉的「测试泄漏夹具」。残留一删，安装立刻坏。**这个 bug 被另一个 bug 遮住了**：修复泄漏的那个动作，反而把安装器的问题暴露出来。
+
+**正确的不变量**：`client.js` + `index.js` 两个半边都存在，就足以证明链接真的指向 GitTree 仓库（缺任何一个插件都跑不起来），实现里再把 `package.json` 一并列入，证明它是个 npm 包。`apps.json` 是配置，不是标志物。报错时要逐个列出缺哪个文件 —— 「apps.json / client.js」这种合写，排查时等于没说。
+
+**备份生命周期**：原来每次安装都写一个 `package.json.bak-<时间戳>` 且永不清理。现在成功即删掉**本次运行自己创建的**那个备份（它只在失败回滚时有意义），失败时保留并把路径打印出来 —— 但绝不删别人的 `.bak-*`。
+
+**教训：校验要选「仓库必然有」的东西，不能选「用户可能没有」的东西。**
+

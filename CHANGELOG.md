@@ -2,6 +2,55 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.14.0] - 2026-12-11
+
+这一版修的是**装不上**：任何全新 clone 都跑不通安装器。
+
+实测（仓库里没有 `apps.json`，也就是全新 clone 的唯一状态）：
+
+```text
+[ok]   已创建 junction：…node_modules/@local/dsh-git-tree → 仓库
+[fail] 安装失败：回读校验失败：… 解析不到 apps.json / client.js，链接无效
+[ok]   已移除本次创建的目录链接
+RESULT=failed
+```
+
+临时新建一个 `apps.json` 再跑 → `RESULT=ok`。**有没有这个文件，直接决定安装成败。**
+
+根因在回读校验：它要求链接里**同时**有 `apps.json` 与 `client.js`。而 `apps.json` 是每个人自己的配置，`.gitignore` 排除，仓库只保留脱敏的 `apps.example.json`，Host 缺它时会回退。于是这条校验等价于「新用户一律装不上」。
+
+之所以长期没被发现：desktop profile 之前能装上，是因为仓库里恰好残留了一份 `apps.json`（v1.12.1 修掉的「测试泄漏夹具」）。残留一删，安装立刻坏 —— **这个 bug 被另一个 bug 遮住了**。
+
+### Added
+
+- **`test/install.mjs`**：`scripts/install.mjs` 此前一份测试都没有。新测试全程用 `--dsh-home <mkdtemp 临时目录>`，绝不碰 `~/.dsh`；核心回归断言就是「**没有 `apps.json` 时安装必须成功**」。
+
+### Changed
+
+- **回读校验改为 `client.js` + `index.js`（另加 `package.json`）**：两个半边证明链接真的指向 GitTree 仓库；`package.json` 证明它是个 npm 包；**不再检查 `apps.json`** —— 它是配置，不是标志物。
+- **报错逐个列出缺失的文件名**：原来只说「解析不到 apps.json / client.js」，排查时定位不到到底缺哪个。
+- **备份生命周期**：安装成功时删掉本次运行自己创建的 `package.json.bak-<时间戳>`；失败回滚时保留并打印路径；**不删别人的 `.bak-*`**。
+- **`docs/ARCHITECTURE.md` 新增第 22 节「安装器的校验不该依赖用户配置」**：现象、根因、被另一个 bug 遮住的原因、正确的不变量、备份生命周期、教训。
+- **`docs/APPS.md` 未改**：本版没有 HTTP 接口或 `apps.json` 字段变化，无可写内容，不为对齐版本号而凑改动。
+- **`package.json` 的 `test` 脚本末尾追加 `&& node test/install.mjs`**，新测试进入 `npm test`；原有命令一条没动。
+- **`package.json` 从 `1.13.0` 升到 `1.14.0`**。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node -e "console.log(require('./package.json').version)"` → `1.14.0`；`package.json` 的 `scripts.test` 含 `test/install.mjs`。
+- 文档自检：`CHANGELOG.md` 含 `[1.14.0]` 段且位于 `[1.13.0]` 之前；`docs/ARCHITECTURE.md` 含「安装器的校验」一节。
+- 文档自检：`git diff -- package.json` 只有 `version` 一行和 `test` 脚本一行，别的键一个没动。
+- 本节只记录文档与版本号的改动。安装器的实现与新增测试都属实现侧，不在本节声明，也没有为它们编造运行结果。
+
+### 已知限制
+
+- **`.bak-*` 只在本次运行范围内清理**：安装成功只删本次自己创建的那一个备份，历史遗留的 `package.json.bak-*` 仍需人工判断后手动删除 —— 脚本分不清哪些是别人的、哪些还有回滚价值，所以不自动删。
+- **打 tag 之前 `scripts/check-changelog-completeness.mjs` 的 F3 必然是红的**：它要求「CHANGELOG 顶部版本 == `package.json` 版本 == 最新 tag」，而 `v1.14.0` tag 还没打（仍是 `v1.13.0`）。这不是回归，打完 tag 后该判据才成立。
+- **`npm test` 现在会跑 `test/install.mjs`**：版本号与新测试在同一次改动里落地；若只取 `package.json` 不取新测试文件，`npm test` 会因找不到文件而失败。
+- **安装器会重排 `package.json` 的缩进**：改写走 `JSON.stringify(next, null, 2)`，所以紧凑格式的 profile 会被归一化成 2 空格。键与顺序都不变，只有空白变 —— **属于已知行为，不是 bug**。
+  这一点是验收时才发现的：原来的往返断言写的是「字节完全一致」，而它只在测试夹具恰好本身就是 2 空格格式时成立，把重排遮住了。现改为断言**语义一致 + 键序一致**，并单独加一条用例用单行 JSON 把重排行为钉住（33 条断言）。
+
 ## [1.13.0] - 2026-12-11
 
 这一版修的是**看不见的滞后**：`/git-tree/health` 只报「自己加载时的版本」，从不跟磁盘比一下。
