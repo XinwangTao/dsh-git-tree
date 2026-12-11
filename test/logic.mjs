@@ -969,7 +969,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 196;
+const EXTRA_TOTAL = 199;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -3546,6 +3546,69 @@ testExtra('196 光束路径 stroke 用 b.color', () => {
   assert.ok(m, '找不到光线路径的 stroke');
   const expr = m[1].trim();
   assert.ok(/^[A-Za-z_$][\w$]*\.color$/.test(expr), '光束 stroke 不是「<对象>.color」而是 ' + expr);
+});
+
+/* ===== 197–199 「UI 文案不能承诺做不到的动作」的源码契约 =====
+ * 会话面板底部文案曾写「Enter 打开」，但 DSH 没有切换会话的接口（见 openSessionRow 的注释）：
+ * ctx.sidebarRight 只有 openTab（开本插件自己的标签），ctx.sessions 没有切会话的方法。
+ * 点一行真实发生的事只有「选中」，多出来的内容只有一行派发摘要。
+ *
+ * 这几条断的是**性质**，不是某句文案：措辞怎么改（「点一行看派发」→「选中查看派发」）
+ * 都不会红；只有「又承诺一个做不到的动作」才红。断死整句文案的写法在本项目已经假红过几次。
+ */
+
+/** 取某个 `字段: '字面量'` 的全部字符串值（zh / en 各一处，将来多语言会更多）。 */
+function fieldStringValues(field) {
+  const out = [];
+  const re = new RegExp(field + '\\s*:\\s*([\'"])([\\s\\S]*?)\\1', 'g');
+  let m = re.exec(src);
+  while (m) {
+    out.push(m[2]);
+    m = re.exec(src);
+  }
+  return out;
+}
+
+/** 按名字取 `const 名 = function (...) { ... }` 的函数体：花括号配平，不依赖缩进与换行。 */
+function fnBodySource(name) {
+  const at = src.indexOf('const ' + name + ' = function');
+  assert.ok(at >= 0, '找不到 const ' + name + ' = function（源码结构变了？先修断言，别让它空转）');
+  const open = src.indexOf('{', at);
+  assert.ok(open > at, name + ' 的函数体缺少左花括号');
+  let depth = 0;
+  for (let i = open; i < src.length; i += 1) {
+    if (src[i] === '{') depth += 1;
+    else if (src[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return src.slice(open + 1, i);
+    }
+  }
+  throw new Error(name + ' 的函数体花括号没配平');
+}
+
+/* 197 底部文案不许说「打开」/ open：承诺一个做不到的动作比不承诺更糟 */
+testExtra('197 sessionsFoot 不承诺「打开」会话', () => {
+  const values = fieldStringValues('sessionsFoot');
+  assert.ok(values.length >= 2, 'sessionsFoot 应中英各一处，实际取到 ' + values.length + ' 处');
+  values.forEach((v) => {
+    assert.ok(v.trim().length > 0, 'sessionsFoot 出现空文案，等于没说');
+    assert.ok(!/打开/.test(v), 'sessionsFoot 又承诺「打开」了: ' + v);
+    assert.ok(!/open/i.test(v), 'sessionsFoot 又承诺 open 了: ' + v);
+  });
+});
+
+/* 198 实现里不许出现「切会话」的调用：真接上切换能力时，必须先改文案（197）再改实现 */
+testExtra('198 openSessionRow 不调用切换会话的接口', () => {
+  const body = fnBodySource('openSessionRow');
+  assert.ok(!/openSession|openTab|switchSession|sessions\s*\.\s*open/.test(body),
+    'openSessionRow 出现了会话切换调用：接上能力后要同步改底部文案（197 会拦着「打开」），不许让文案继续只承诺「看派发结构」: '
+      + body.trim());
+});
+
+/* 199 点一行至少真的会「选中」：否则「点一行看派发结构」同样是假承诺 */
+testExtra('199 openSessionRow 真的会选中', () => {
+  const body = fnBodySource('openSessionRow');
+  assert.ok(/setSessSel\s*\(/.test(body), 'openSessionRow 不再调用 setSessSel，点一行什么都不做了: ' + body.trim());
 });
 
 if (extraFailures.length) {

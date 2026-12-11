@@ -248,7 +248,10 @@
       sessionsPressure: '{value} /千条',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
-      sessionsFoot: '点一行选中 · j/k 移动 · Enter 打开',
+      /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释），
+       * 所以 Enter 实际只能「选中并看这个会话的派发结构」。承诺一个做不到的动作比不承诺更糟，
+       * 文案改成它真正做的事。 */
+      sessionsFoot: '点一行看派发结构 · j/k 移动',
       sessionsNoTitle: '（无标题）',
       // burn=null = Host 三项统计都没算出来（不是 0 分），必须显式说「未统计」
       sessionsUncounted: '未统计',
@@ -466,7 +469,7 @@
       sessionsPressure: '{value} /1k',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
-      sessionsFoot: 'Click a row to select · j/k to move · Enter to open',
+      sessionsFoot: 'Click a row for its dispatch stats · j/k to move',
       sessionsNoTitle: '(untitled)',
       sessionsUncounted: 'not measured',
       sessionsUncountedNote: '{n} not measured',
