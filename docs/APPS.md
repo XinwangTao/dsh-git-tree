@@ -232,7 +232,7 @@
 - **`cached: true` 时三个值是真值**：`scanned` 是那次扫盘真正统计过的会话数，`total` 是扫到的会话总数，`partial` 表示有会话因预算或解压失败统计不全。
 - **`/health` 绝不为这个字段扫盘**（扫一次要解压几百个会话，诊断端点必须轻量）：它只读上一次 `/git-tree/sessions` 留下的缓存。缓存有 30 秒 TTL，所以 `cached: true` 只说明「扫过」，**不说明「此刻是新的」**。
 - 读取方遇到没有 `cached` 的响应（老 Host）→ 按「不知道」处理，别当成「没有会话」；`cached` 不是布尔 `true` 时同样不当真。
-- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。`offset` 是本次的翻页起点（只决定从第几条开始发，**不参与** `total` / `truncated` 的计算）；`hasMore` 是布尔，口径为 `offset + 本页实发条数 < 过滤排序后的总数` —— 用**实发条数**算而不是 `limit`，否则最后一页不足 `limit` 时会把「没有下一页」谎报成「还有」；扫盘失败的空清单回 `hasMore: false`，不假装还能翻。`rootAbsent` 是布尔，为 `true` 表示**会话根还不存在**（刚装插件、或这个项目还没跑过会话，列目录报 `ENOENT`），此时 `missing` 恒为 0 —— 它和 `missing` 讲的是两件事，见下节「`rootAbsent` 与 `missing` 不是一件事」。
+- `/git-tree/sessions` 的 `sessions[]` 是 `publicSession` 投影：`id` / `project` / `title` / `mtime` / `bytes` / `records` / `compactions` / `toolCalls` / `burn` / `pressure` / `pressureHeavy`；`root` 是扫描根，`total` 是扫描到的会话总数，`missing` 是列目录读不到的项数，`scanned` 是本次真正统计过的会话数，`truncated` 表示结果被截断（默认最多 200 个），`partial` 表示有会话因预算或解压失败统计字段为 `null`（**不伪造 0**）；`burn` 为 `null` 表示三项统计都没算出来（未统计），**不是 0 分**。`pressure` 是**每千条记录的压缩次数**（1 位小数，来历见「为什么不用压缩次数直接排」）；`records` 为 `null` 或 `0` 时它是 **`null`**，不是 0 —— 分母不存在，压力无从谈起。`pressureHeavy` 是布尔，取值规则就是 `pressure !== null && pressure >= 20`。`toolEvenness` 是**工具调用分布的均匀度**（0–1 的 1 位小数），口径、`null` 条件与它跟 `toolDiversity` / `uniqueToolNames` 的区别见下节「`toolEvenness`：工具用得平不平」。`offset` 是本次的翻页起点（只决定从第几条开始发，**不参与** `total` / `truncated` 的计算）；`hasMore` 是布尔，口径为 `offset + 本页实发条数 < 过滤排序后的总数` —— 用**实发条数**算而不是 `limit`，否则最后一页不足 `limit` 时会把「没有下一页」谎报成「还有」；扫盘失败的空清单回 `hasMore: false`，不假装还能翻。`rootAbsent` 是布尔，为 `true` 表示**会话根还不存在**（刚装插件、或这个项目还没跑过会话，列目录报 `ENOENT`），此时 `missing` 恒为 0 —— 它和 `missing` 讲的是两件事，见下节「`rootAbsent` 与 `missing` 不是一件事」。
 - `/git-tree/stats` 的 `session` 与上表同一个投影；`sessionId` 先过白名单正则，再用 `resolve()` 后的路径比到会话根前缀，`../etc` 这类穿越一律 400 `bad-request`，找不到会话是 404 `not-found`。响应另带 `rhythm`：从**整份磁盘历史**算出的压缩节奏，算不出来时为 `null`；形状与取值见下节「`/git-tree/stats` 的 `rhythm`」。同一份历史还带 `effectiveness`：压缩到底有没有用，形状与取舍见「`/git-tree/stats` 的 `effectiveness`」—— 两个对象要一起看，单看 `rhythm` 分不出「上下文在涨」与「压缩在空转」。响应还带 `dispatch`：这个会话**怎么派发子 Agent**（派发数、批次、并行度、最大并发、`wait_agent` 次数），形状、取值与取舍见下节「`/git-tree/stats` 的 `dispatch`」。响应还带 `turns`：这个会话**每一轮花了多久**（可配对的回合数、中位 / 最长 / 最短单轮、会话跨度），形状与 `null` 条件见下节「`/git-tree/stats` 的 `turns`」。响应还带 `calls` 与 `callsPerTurn`：这个会话**一轮要调用几次工具**（`calls` 是工具调用总数，`callsPerTurn` 是它与可配对回合数之比），类型、口径与 `null` 条件见下节「`/git-tree/stats` 的 `calls` 与 `callsPerTurn`」。响应还带 `retries`：这个会话**重试了几次、每次因为什么**（`total` 重试条数、`kinds` 出现过几种不同的 `failure.code`、`byCode` 按 code 计数），形状、口径与 `null` 条件见下节「`/git-tree/stats` 的 `retries`」。
 - `/git-tree/history` 的 `nodes[]` 与浏览器侧 `legacy.nodes` **同构**（`kind` / `seq` / `time` / `name` / `argsRaw` / `callId` / `isError` / `blocks`），可以直接喂给 `buildRelayTree`（压缩相关节点的额外字段见下节）；`nextBefore` 是下一页游标（下一页把它当 `before`；没有更早的页时为 `null`），`hasMore` 表示还有更早的页，`totalRecords` 是本次解压映射出的**事件节点**总数（不是文件里的 JSON 行数），`truncated` 表示这次结果不是全量（撞到 6 秒预算提前收尾，或最新一页之外还有更早的记录）。
 - `/git-tree/history` 在**没有 zstd 的 Node（< 22.15）** 上仍回 200：`nodes: []` + `degraded: true` —— 不假装成功，也不 500。
@@ -410,7 +410,7 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
-| `sort` | `burn` | 排序键：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` |
+| `sort` | `burn` | 排序键：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` |
 | `order` | `desc` | `desc` 大的在前、`asc` 小的在前 |
 | `limit` | 200 | 本次最多返回多少个会话（夹在 1–200 之间，超出上限按 200）；上限与扫盘统计上限 `SESSIONS_LIMIT = 200` 一致 —— 超出这个范围的行没有统计，返回它们只会堆出一片 `burn: null`；被截断时 `truncated` 为 `true` |
 | `offset` | 0 | 翻页起点：从**过滤排序后**的第几条开始发。夹在 0–100000 之间；缺省 / 空串 / 负数 / 非数字一律当 **0**（不报 400，与 `limit` 同一套宽容策略）。超出总数时 `slice` 自然给出空数组，仍 200 —— 100000 只是防荒谬值的护栏，不是「最多能翻到这里」 |
@@ -472,6 +472,36 @@ burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions
 - **按次数排会读错量级**：562 vs 37 看着差 15 倍，除以各自的记录数之后是 **84.1 vs 2.0**，差 **42 倍** —— 量级完全反过来。
 - **`burn` 回答的是另一个问题**：它是「谁最大最忙」。`0.5*records` 占半壁，最长的会话天然拿高分；PCB挂件的上下文压力是视频账号矩阵的 **4 倍**，`burn` 却把它排第 5。
 - 所以 `sort=pressure` 排的是**每千条记录的压缩次数**，不是原始次数：`pressure = round(compactions / records * 1000 * 10) / 10`。
+
+### `toolEvenness`：工具用得平不平
+
+`toolEvenness` 把「每个工具名被调用了多少次」当成一个概率分布，算它的香农熵，再除以「这个分布最多能有多乱」：
+
+```text
+toolEvenness = H / log2(uniqueToolNames)
+H = -Σ(p_i · log2(p_i))            p_i = 该工具名的调用次数 / 工具调用总数
+```
+
+- **为什么除掉 `log2(唯一工具名数)`**：原始熵会随「有几种工具」一起长，直接拿它排序等于在排「工具种类多不多」。除掉之后只剩「平不平」——`1.0` 完全均摊，越小越偏科。
+- **取值 0–1，1 位小数**（与 `pressure` / `callsPerTurn` 同一个口径）。**只有 1 位小数**是精度限制：0.1–0.9 只有 9 档，而真实值连续，同值并列会很多 —— 不要把并列当成「分布真的这样」。
+- **`null` 的三类情形**：工具调用 0 次（没有分布）；唯一工具名 **< 2**（只有一种工具时均匀度恒为 1，那是常量不是指标）；算不出来（解码失败 / 预算超时）。**一律回 `null`，绝不填 0** —— `0` 的意思是「算出来极度偏科」，`null` 是「没算出来」，两者不能混成一个数。
+- 排序：`sort=toolEvenness`；`null` 与其他被比较字段一样**排末尾**（`desc` / `asc` 都是）。
+- 面板：会话行里显示「工具均匀 0.44」；`null` 时整格不渲染（不画 `0` 占位）；老 Host 的响应里没有这个键 → 行为与升级前逐字一致。
+
+**它和相邻的几个数不是一回事：**
+
+| 指标 | 回答什么 | 随什么变 |
+| --- | --- | --- |
+| `toolCalls` | 一共调用了多少次工具 | 会话长度 |
+| `uniqueToolNames`（普查里的对照组，**不是**本路由的字段） | 用了**几种**工具 | 工具种类数 |
+| `toolDiversity`（普查里的对照组，**不是**本路由的字段；唯一工具名数 / 调用总数） | 种类相对调用占多少 | 分母是调用总数 |
+| `toolEvenness` | 这些调用**平不平** | 分布的**形状** |
+
+全量普查 976 个真实会话（不是采样）：可算 **724 / 976 = 74%**，取值 **660 种**，范围 **0.187 ~ 1.000**，p10 / p50 / p90 = **0.44 / 0.66 / 0.83**。与已发布指标的相关性（tie-aware Spearman）：`toolDiversity` **0.5305**、`records` −0.4628、`toolCalls` −0.4033、`uniqueToolNames` **−0.0175** —— 最大 |ρ| = 0.53 < 0.8，**不是已发布维度的重复**。
+
+最值得看的是最后一行：**「用了多少种工具」和「用得平不平」几乎无关（ρ ≈ −0.02）** —— 两条不同的轴。一个会话可以只用 3 种工具但用得很平，也可以用 20 种工具、其中一种吃掉九成调用；`toolEvenness` 量的只是后者的形状。
+
+**它是描述性指标，不判好坏**：偏科不一定是坏事（用 3 个工具深挖，和用 20 个工具各试一次，均匀度差得远，但前者可能更专注）。**覆盖率只有 74%** —— 剩下的 26% 不是「均匀度低」，而是「这个问题不适用」（0 次调用 / 只有 1 种工具）。
 
 错误码（`/launch` 失败体统一为 `{ ok: false, code, message }`；图标路由的 404 只有 `{ code: "not-found" }`）：
 
