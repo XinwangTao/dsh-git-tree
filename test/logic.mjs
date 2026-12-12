@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 383;
+const EXTRA_TOTAL = 388;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6978,6 +6978,155 @@ testExtra('383 sortSessions 按 callsPerTurn 排序：降序 / 升序，null 都
   const asc = X.sortSessions(list, 'callsPerTurn', 'asc').map((s) => s.id).join(',');
   assert.strictEqual(asc, 'zero,low,high,none', '升序：0 → 3.3 → 52.3，null 仍在末尾，实际 ' + asc);
   assert.strictEqual(JSON.stringify(list), before, 'sortSessions 不许修改入参数组');
+});
+
+/* ===== 384–388 注释与代码同步：六个值格 / 三个例外 / 其余 9 个键（v1.63.0 起）=====
+ * 为什么要有这一组：client.js 那两条文档注释曾长期写着「只有五个」「唯一的例外在
+ * userMessageShareText 里」，而代码早就是六个键、三个 v < 0 的例外 —— 注释比代码旧，
+ * 后人照着注释改代码就会把「量出来的 0」画成「没量到」。
+ *
+ * 所以这组断言不是重复测值格行为，而是**同时**钉住两件事：
+ *   · 值格函数对 0 的真实行为（v <= 0 的三个空串 / v < 0 的三个上屏，位数 4/3/1）；
+ *   · 注释里的说法与代码一致（说「六个」就真的有六个 if (key === '...') 分支）。
+ * 将来加第七个键时，必须同时改注释、值格与这里 —— 这条断言的价值就是逼人同步。
+ */
+
+/** 取 client.js 里 sessionSortKeyValueText 的文档注释（函数正上方那一整块）。 */
+function sortValueDocSrc() {
+  const start = src.indexOf('/* 排序键 → 行上那一格的值');
+  if (start < 0) throw new Error('client.js 里找不到 sessionSortKeyValueText 的文档注释');
+  const end = src.indexOf('*/', start);
+  if (end < 0) throw new Error('sessionSortKeyValueText 的文档注释没有闭合');
+  return src.slice(start, end + 2);
+}
+
+/** 取某个函数正上方那一块文档注释（先找函数签名，再往前找最近的块注释开头）。 */
+function commentAbove(anchor) {
+  const at = src.indexOf(anchor);
+  if (at < 0) return '';
+  const open = src.lastIndexOf('/*', at);
+  if (open < 0) return '';
+  const close = src.indexOf('*/', open);
+  return close < 0 ? '' : src.slice(open, close + 2);
+}
+
+/** 取某个值格函数的函数体源码（"function name(v, lang) {" 到缩进 2 的 "}" 之间）。 */
+function valueCellFnSrc(name) {
+  const start = src.indexOf('function ' + name + '(v, lang) {');
+  if (start < 0) return '';
+  const end = src.indexOf('\n  }', start);
+  return end < 0 ? '' : src.slice(start, end);
+}
+
+/** 取 sessionSortKeyValueText 实际有几个 if (key === '...') 分支、分别是什么键。 */
+function sortValueBranchKeys() {
+  const start = src.indexOf('function sessionSortKeyValueText(session, key, lang) {');
+  if (start < 0) throw new Error('client.js 里找不到 sessionSortKeyValueText 的函数体');
+  const end = src.indexOf('\n  }', start);
+  if (end < 0) throw new Error('sessionSortKeyValueText 的函数体没有闭合');
+  const body = src.slice(start, end);
+  const re = /if \(key === '([A-Za-z0-9_]+)'\)/g;
+  const keys = [];
+  let hit;
+  while ((hit = re.exec(body)) !== null) keys.push(hit[1]);
+  return keys;
+}
+
+/** 值格键的预期集合（与注释里的「六个」对应；改这里必须同时改注释）。 */
+const SIX_VALUE_KEYS = ['callGapCv', 'callsPerTurn', 'eventsPerCall', 'outputInputRatio',
+  'tokenInputPerEvent', 'userMessageShare'];
+
+/* 384 三个 v <= 0 的值格：0 = 没量到，返回空串（注释「也不画 0」的原口径） */
+testExtra('384 判空 v <= 0 的三个值格：0 = 没量到 → 空串', () => {
+  assert.strictEqual(X.eventsPerCallText(0, 'zh'), '', 'eventsPerCallText(0) 必须空串（整格不渲染）');
+  assert.strictEqual(X.tokenInputPerEventText(0, 'zh'), '', 'tokenInputPerEventText(0) 必须空串');
+  assert.strictEqual(X.outputInputRatioText(0, 'zh'), '', 'outputInputRatioText(0) 必须空串');
+  // 同口径的其它坏值一起打：谁把 v <= 0 放宽了（例如抄成 v < 0），这三条立刻红
+  const fns = [
+    ['eventsPerCallText', X.eventsPerCallText],
+    ['tokenInputPerEventText', X.tokenInputPerEventText],
+    ['outputInputRatioText', X.outputInputRatioText],
+  ];
+  fns.forEach((pair) => {
+    [-1, -0.001, null, undefined, NaN, Infinity, -Infinity, '0'].forEach((v) => {
+      assert.strictEqual(pair[1](v, 'zh'), '', pair[0] + '(' + String(v) + ') 必须空串');
+    });
+  });
+});
+
+/* 385 三个 v < 0 的值格：0 = 量出来的观测，必须上屏，位数分别 4 / 3 / 1 */
+testExtra('385 判空 v < 0 的三个值格：0 是有效观测 → 0.0000 / 0.000 / 0.0', () => {
+  assert.strictEqual(X.userMessageShareText(0, 'zh'), '用户消息占比 0.0000',
+    'userMessageShare 的 0 必须显示成 0.0000（4 位，全自动会话一个人都没说话）');
+  assert.strictEqual(X.callGapCvText(0, 'zh'), '调用间隔波动 0.000',
+    'callGapCv 的 0 必须显示成 0.000（3 位，每个间隔都相等 = 机械式节奏）');
+  assert.strictEqual(X.callsPerTurnCellText(0, 'zh'), '每轮 0.0 次调用',
+    'callsPerTurn 的 0 必须显示成 0.0（1 位，有回合但一次工具都没调）');
+  assert.strictEqual(X.userMessageShareText(0, 'en'), 'user msg share 0.0000');
+  assert.strictEqual(X.callGapCvText(0, 'en'), 'call gap variability 0.000');
+  assert.strictEqual(X.callsPerTurnCellText(0, 'en'), '0.0 calls/turn');
+  // 反面：负数 / 缺失 / 非有限 才算「没量到」——把 v < 0 改回 v <= 0，上面三条里必有一条变空串而红
+  [X.userMessageShareText, X.callGapCvText, X.callsPerTurnCellText].forEach((fn) => {
+    [-0.0001, -1, null, undefined, NaN, Infinity, '0'].forEach((v) => {
+      assert.strictEqual(fn(v, 'zh'), '', fn.name + '(' + String(v) + ') 必须空串');
+    });
+  });
+});
+
+/* 386 注释「六个」= sessionSortKeyValueText 实际分支数 */
+testExtra('386 注释「六个」= sessionSortKeyValueText 实际 if (key === ...) 分支数', () => {
+  const keys = sortValueBranchKeys();
+  assert.deepStrictEqual(keys.slice().sort(), SIX_VALUE_KEYS.slice().sort(),
+    '分支名与预期六个不一致，实际 ' + keys.join(','));
+  assert.strictEqual(keys.length, 6, '注释说六个，实际 ' + keys.length + ' 个：' + keys.join(','));
+  const doc = sortValueDocSrc();
+  assert.ok(doc.indexOf('六个') >= 0, '文档注释里没有「六个」（代码与注释不同步）');
+  assert.strictEqual(doc.indexOf('只有五个'), -1, '文档注释里还留着「只有五个」');
+  // 六个键都必须是排序键，否则这几个值格永远走不到（Host 给得出、行上看得见）
+  keys.forEach((k) => assert.ok(X.SESSION_SORT_KEYS.indexOf(k) >= 0,
+    k + ' 不在 SESSION_SORT_KEYS 里（值格永远走不到）'));
+});
+
+/* 387 注释里的「三个例外」与代码一一对上（且判空方向确实都是 v < 0） */
+testExtra('387 注释的「三个例外」= userMessageShare / callGapCv / callsPerTurn（4/3/1 位，v < 0）', () => {
+  const doc = sortValueDocSrc();
+  assert.ok(doc.indexOf('三个例外') >= 0, '文档注释没有写「三个例外」');
+  assert.strictEqual(src.indexOf('唯一的例外'), -1, 'client.js 里还留着「唯一的例外」（实际有三个）');
+  const names = ['userMessageShareText', 'callGapCvText', 'callsPerTurnCellText'];
+  names.forEach((n) => assert.ok(doc.indexOf(n) >= 0, '「三个例外」没点名 ' + n));
+  ['4 位', '3 位', '1 位'].forEach((s) => assert.ok(doc.indexOf(s) >= 0, '文档注释缺位数「' + s + '」'));
+  // 注释说「判空方向是一组：v < 0」——那就逐个把函数体抓出来验，注释不许比代码松
+  names.forEach((n) => {
+    const body = valueCellFnSrc(n);
+    assert.ok(body, '找不到 ' + n + ' 的函数体');
+    assert.ok(body.indexOf('v < 0') >= 0, n + ' 的判空不再是 v < 0（注释与代码打架）');
+    assert.strictEqual(body.indexOf('v <= 0'), -1, n + ' 的判空被改成了 v <= 0（0 会被画成「没量到」）');
+  });
+  // callGapCvText 自己的注释也要点到 callsPerTurnCellText，否则后人只看到「两个一组」
+  const gapDoc = commentAbove('function callGapCvText(v, lang) {');
+  assert.ok(gapDoc, '找不到 callGapCvText 的文档注释');
+  assert.ok(gapDoc.indexOf('callsPerTurnCellText') >= 0,
+    'callGapCvText 的注释没点到 callsPerTurnCellText（三个是一组）');
+});
+
+/* 388 注释「其余 9 个键」与实际差集（15 − 6 = 9）逐个一致 */
+testExtra('388 注释「其余 9 个键」= SESSION_SORT_KEYS 减去六个值格键（逐个点名，顺序一致）', () => {
+  const doc = sortValueDocSrc();
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 15,
+    '排序键总数从 15 变了（注释里的「其余 9 个键」必须跟着改）');
+  const branch = sortValueBranchKeys();
+  // Array.from 先把 vm 域数组转成宿主域数组：deepStrictEqual 会连原型一起比
+  const rest = Array.from(X.SESSION_SORT_KEYS).filter((k) => branch.indexOf(k) < 0);
+  assert.strictEqual(rest.length, 9, '注释说「其余 9 个键」，实际 ' + rest.length + ' 个：' + rest.join(','));
+  assert.ok(doc.indexOf('其余 9 个键') >= 0, '文档注释没有写「其余 9 个键」');
+  // 从注释里把括号中的列举原样切出来，与差集逐项对比（多一个 / 少一个 / 顺序变都红）
+  const open = doc.indexOf('（', doc.indexOf('其余 9 个键'));
+  const close = doc.indexOf('）', open);
+  assert.ok(open >= 0 && close > open, '「其余 9 个键」后面没有括号列举');
+  const listed = doc.slice(open + 1, close)
+    .replace(/\s*\n\s*\*\s*/g, ' ') // 列举跨了两行，先把注释行首的 '* ' 抹成空格
+    .split(' / ').map((s) => s.trim());
+  assert.deepStrictEqual(listed, rest, '注释列举的键与实际差集不一致');
 });
 
 if (extraFailures.length) {

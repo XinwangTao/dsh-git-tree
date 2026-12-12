@@ -1703,7 +1703,8 @@
 
   /* 调用间隔变异系数（Host：callGapCv = 相邻调用间隔的标准差 ÷ 平均值，**3 位**小数）。
    *
-   * ⚠️ 判空同 userMessageShareText：这里 0 是有效观测（每个间隔都相等 = 机械式调用节奏），
+   * ⚠️ 判空同 userMessageShareText / callsPerTurnCellText（三个是一组，都靠 v < 0 判空）：
+   * 这里 0 是有效观测（每个间隔都相等 = 机械式调用节奏），
    * 必须显示成 0.000；只有 null / 非数字 / 负数 / 非有限数才是「没量到」→ 空串（整格不渲染）。
    * 若照抄 v <= 0 → '' 的写法，「间隔完全均匀」的会话会显示成「没有这个数」，
    * 把「测到了：节奏很机械」和「没测到」混成同一格 —— Host 侧 callGapCvOf 特意返回 0 就是为了守住它。
@@ -1729,14 +1730,20 @@
 
   /* 排序键 → 行上那一格的值：**这是方案 C 的核心机制**（纯函数，可直接断言）。
    *
-   * 只有五个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
-   * v1.54.0 起含 callGapCv）。
+   * 只有六个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
+   * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn）。
    * 其余 9 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
    * toolEvenness / callDensityTrend）在行上都有各自的固定格，返回空串 = 不额外渲染，
    * 行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
    * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
-   * ⚠️ 唯一的例外在 userMessageShareText 里：它对 0 返回真实文本（那是量出来的 0）。 */
+   * ⚠️ 但上面「也不画 0」有**三个例外**——它们都是「量出来的 0」（有效观测），必须上屏，
+   * 而且判空方向是一组：v < 0 才判空（其余三个值格是 v <= 0）：
+   *   · userMessageShareText —— 0 → 0.0000（4 位小数，全自动会话一个人都没说话）；
+   *   · callGapCvText —— 0 → 0.000（3 位小数，每个间隔都相等 = 机械式节奏）；
+   *   · callsPerTurnCellText —— 0 → 0.0（1 位小数，有回合但一次工具都没调）。
+   * test/logic.mjs 384–388 同时盯住这两件事：六个分支（改第七个键必须同步改注释与断言）
+   * 与三个例外的位数 —— 断言存在的价值就是逼人同步，别只改一边。 */
   function sessionSortKeyValueText(session, key, lang) {
     if (!session || typeof session !== 'object') return '';
     if (key === 'eventsPerCall') return eventsPerCallText(session.eventsPerCall, lang);
@@ -1748,7 +1755,8 @@
     return '';
   }
 
-  /* 值格的悬停说明：三个指标各一句「这个数是怎么算的 + 不判好坏」。
+  /* 值格的悬停说明：**六个**值格各一句「这个数是怎么算的 + 不判好坏」
+   * （与 sessionSortKeyValueText 的六个分支一一对应，由 386 号断言强制同步）。
    * 与 SESSION_SORT_LABELS 一样按排序键索引，渲染处只查一次。 */
   const SESSION_SORT_VALUE_NOTES = {
     eventsPerCall: 'sessionsValueEventsPerCallNote',
