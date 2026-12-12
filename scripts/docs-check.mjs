@@ -9,7 +9,7 @@
  * 外部贡献者据此以为 npm test 只测两个文件，不知道它还会跑安装测试与 CHANGELOG 闸门。
  * 这正是「文档存在 != 文档准确」，和 v1.14/1.15/1.16 修的「存在 != 有效」是同一个模式。
  *
- * ## 四类判据
+ * ## 判据
  *   1. 文档里的 npm run <x> 必须在 package.json 的 scripts 里存在。
  *   2. 文档里的 scripts/ 与 test/ 的 .mjs、docs/ 的 .md 路径必须真的存在。
  *   3. 文档对 npm test 组成的描述必须与实际一致，分三条子判据：
@@ -19,6 +19,11 @@
  *         （贡献者正是从 README 才知道 npm test 到底跑什么）。
  *         这一条只 WARN：少列一个文件不等于写错，属人工判断，不该红。
  *   4. 文档里的版本号高于 package.json 版本 —— 只 WARN，可能是历史叙述。
+ *   5. 文档不得声称「点一行能切到那个会话」—— DSH 没有切换会话的接口（判 FAIL）。
+ *   6. README 隐私段列的**路由**与 **localStorage 键**都必须与 client.js 实际一致：
+ *      路由判 FAIL；键暂判 WARN（升级条件写在第 6 类的注释里）。
+ *   7. 文档里的「<script>.mjs --self-test」旁写的「N 条」必须与源码里的断言调用数一致。
+ *      只 WARN：历史叙述「当时是 5 条」是合理的，但错数字必须出现在门禁输出里。
  *
  * ## 设计取舍：宁可少查一类，也不要假红
  * 本仓库有过「假红教人忽略闸门」的先例（见 README 的 CHANGELOG 闸门一段），所以：
@@ -299,13 +304,28 @@ eachLine((rel, lineNo, line) => {
 });
 
 // [6] 隐私清单必须与代码实际一致
-/* 为什么这条值得机器查：README 的隐私段在**枚举**插件会往外发什么。
+/* 为什么这条值得机器查：README 的隐私段在**枚举**插件会往外发什么、存什么。
  * 枚举漏一条，读的人对「这个插件安全吗」的判断就是错的 —— 比漏一个功能说明严重得多。
  * v1.21.0 之前它写「3 条路由」，实际 7 条；写「三个 localStorage 键」，实际 6 个。
  *
- * 判据：把 client.js 里实际出现的 git-tree 路由与 storage 键前缀抓出来，和 README 隐私段
- * 那一行列出的做集合比对（漏的、多的都算）。只比「这一行」而不是全文，因为别的段落
- * 提到路由是正常叙述。 */
+ * 判据分两半，都只比**同一行**（别的段落提到路由或键名是正常叙述，全文比对会假红）：
+ *   6a 路由：client.js 里实际出现的 /git-tree/<x> 与这一行列出的做集合比对，判 FAIL。
+ *   6b storage 键：client.js 里实际出现的 localStorage 键与这一行列出的做集合比对（漏的、
+ *      多的都算），现在判 **WARN**。
+ *
+ * 6b 为什么以前是瞎的：v1.21.0 加这条时注释写着「路由与 storage 键前缀一起比对」，实现里
+ * 却只有 6a —— 没有任何 actualStorageKeys。于是 README 隐私段一直写「六个键」，实际八个
+ * （漏 `dsh-git-tree:lang` / `dsh-git-tree:sort.v1`）：**隐私声明少报两个键，而声称会检查
+ * 这一点的门禁从来没查过**。这是「声明 != 实现」，和本文件开头那串「存在 != 准确」同型。
+ *
+ * 键名怎么抓：见 KEY_LITERAL_RE（前缀必须带分隔符，否则误报）与 normalizeStorageKey
+ * （归一化规则写在那里，别在这里重复）。
+ *
+ * ⚠️ 6b 只 WARN 的理由（不是因为它不严重 —— 隐私声明少报键是实错）：修法不在本文件，
+ * README 的键清单要由文档那条线补齐；判 FAIL 会让 `npm test` 在补齐前一直红，逼人先关
+ * 闸门 —— 本文件开头「宁可少查一类，也不要假红」说的正是这件事。
+ * **等 README 把 dsh-git-tree:lang 与 dsh-git-tree:sort.v1 补上，6b 应升成 FAIL**
+ * （届时把这段注释与 6b 里的 warns.push 一起改成 fails.push）。 */
 const CLIENT_SRC = (() => {
   try {
     return readFileSync(join(REPO_ROOT, "client.js"), "utf8");
@@ -347,6 +367,180 @@ eachLine((rel, lineNo, line) => {
     });
   }
 });
+// [6b] 隐私段列的 storage 键必须与 client.js 实际用的键一致（只 WARN，升级条件见第 6 类注释）
+/* 为什么单列：第 6 类的注释从一开始就写着「路由与 storage 键前缀一起比对」，实现里却只有路由 ——
+ * README 隐私段因此一路写「六个键」而实际八个（漏 dsh-git-tree:lang / dsh-git-tree:sort.v1）。
+ * 声称会查这一点的门禁从来没查过，这就是「声明 != 实现」。
+ *
+ * 键名怎么抓：只认**带分隔符**的两个前缀 dsh-git-tree: 与 dsh.gittree.。放宽成
+ * /(?:dsh-git-tree|dsh\.gittree)[^'"]*\b/ 之类会抓到 dsh-git-tree/export（导出格式串）、
+ * dsh-git-tree/**（demo 用的 glob）、dsh-git-tree-fallback（DOM id 前缀）—— 全是误报源。
+ * 注释里出现的键名照抓：与代码是同一个键，不算多写。
+ *
+ * 归一化（normalizeStorageKey）：代码写 'dsh.gittree.calls.v1.' + sessionId（前缀常量 + 变量），
+ * 文档写 dsh.gittree.calls.v1.<会话id>；两边都去掉 <...> 占位符与末尾分隔符 . : /，
+ * 收成 dsh.gittree.calls.v1，集合里只算一个键。**只砍尾部、不动中间**：dsh-git-tree:view.v1
+ * 的 .v1 是键名的一部分（与 :sessions.v1 / :sort.v1 并列的三个独立键），动它会把键混成一个。
+ *
+ * 只 WARN 不 FAIL：修法在 README（不在本文件），判红只会逼人先关闸门 —— 与文件开头
+ * 「宁可少查一类，也不要假红」一致。README 补齐后应升 FAIL。
+ */
+const KEY_LITERAL_RE = /['"`]((?:dsh-git-tree:|dsh\.gittree\.)[^'"`\n]*)['"`]/g;
+
+/** 归一化规则见上方注释：只砍「变量实例后缀」，键名内部的分隔符一律保留。 */
+function normalizeStorageKey(raw) {
+  return raw.replace(/<[^>]*>/g, "").replace(/[.:/]+$/, "");
+}
+
+/** 一段文本里出现的 localStorage 键（归一化后、去重）。 */
+function storageKeysIn(text) {
+  const found = new Set();
+  KEY_LITERAL_RE.lastIndex = 0;
+  let hit;
+  while ((hit = KEY_LITERAL_RE.exec(text)) !== null) {
+    const key = normalizeStorageKey(hit[1]);
+    if (key.length > 0) found.add(key);
+  }
+  return found;
+}
+
+const actualKeys = storageKeysIn(CLIENT_SRC);
+
+/** 「localStorage 六个键」「exactly six localStorage keys」里的数量；认不出返回 null。 */
+const KEY_COUNT_RE = /([一二三四五六七八九十两]|\d+)\s*个\s*(?:localStorage\s*)?键/;
+const KEY_COUNT_EN_RE = /\b(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:localStorage\s+)?keys\b/i;
+
+function keyCountClaim(line) {
+  for (const re of [KEY_COUNT_RE, KEY_COUNT_EN_RE]) {
+    const hit = re.exec(line);
+    if (!hit) continue;
+    const value = toNumber(hit[1]);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+eachLine((rel, lineNo, line) => {
+  if (!PRIVACY_HINT_RE.test(line)) return;
+  const listedKeys = storageKeysIn(line);
+  if (listedKeys.size === 0) return; // 这一行没列键名，不归 6b 管
+  const missingKeys = [...actualKeys].filter((key) => !listedKeys.has(key));
+  const extraKeys = [...listedKeys].filter((key) => !actualKeys.has(key));
+  if (missingKeys.length > 0 || extraKeys.length > 0) {
+    warns.push({
+      section: 6,
+      file: rel,
+      line: lineNo,
+      msg: "隐私段列的 storage 键与 client.js 实际不一致（漏 " + missingKeys.length + " 个 / 多 " + extraKeys.length + " 个）",
+      detail: [
+        missingKeys.length ? "文档漏了：" + missingKeys.join("、") : null,
+        extraKeys.length ? "文档多写了（代码里没有）：" + extraKeys.join("、") : null,
+        "client.js 实际 " + actualKeys.size + " 个：" + [...actualKeys].join("、"),
+      ].filter(Boolean),
+    });
+    return;
+  }
+  const claimed = keyCountClaim(line);
+  if (claimed !== null && claimed !== actualKeys.size) {
+    warns.push({
+      section: 6,
+      file: rel,
+      line: lineNo,
+      msg: "隐私段说「" + claimed + " 个键」，client.js 实际 " + actualKeys.size + " 个",
+      detail: ["实际：" + [...actualKeys].join("、")],
+    });
+  }
+});
+
+// [7] 自测条数：文档写的「N 条」必须与脚本 --self-test 的实际条数一致（只 WARN）
+/* 为什么单列一类：README 曾把 scripts/audit-sort-keys.mjs 的 --self-test 写成「5 条」，
+ * 实际 18 条。这个数字从 5 → 8 → 11 → 12 → 15 → 18 一路涨，每次都是加断言、忘改文档 ——
+ * 因为前六类判据没有一类在看「自测条数」。
+ *
+ * 数量从哪来：**不 spawn 子进程**。docs-check 在 npm test 里，再 spawn 一次会拖慢门禁，
+ * 还要处理并发与超时；改为静态解析脚本源码里自测段的断言调用点：
+ *   - `check(...)` 的调用数（audit-sort-keys.mjs 的写法）；
+ *   - `cases.push({...})` 的调用数（check-metric-candidates.mjs 的写法）。
+ * 两种写法都认不出就返回 null 并跳过 —— 宁可漏报，不拿猜出来的数去误报。
+ *
+ * 匹配要窄：只在**同一行**同时出现 scripts/xxx.mjs 与「N 条」时判，绝不跨行
+ * （历史叙述「当时是 5 条」是合理的）；一行里能解析出多个自测脚本时也不猜。
+ * 只 WARN 不 FAIL，理由同版本号一类：历史叙述与「本版没动这 12 条」都合法，
+ * 判红只会逼人去改历史，而让错数字一直绿着才是更贵的那种错。 */
+const SELF_TEST_FLAG = "--self-test";
+
+/** 自测断言调用点：按顺序取第一个有命中的写法，都认不出就返回 null。 */
+const SELF_TEST_COUNT_PATTERNS = [/\bcheck\s*\(/g, /\bcases\.push\s*\(/g];
+
+const SELF_TEST_COUNT_CACHE = new Map();
+
+function selfTestRegion(source) {
+  const start = source.search(/function\s+(?:runSelfTest|selfTestCases)\s*\(/);
+  return start < 0 ? null : source.slice(start);
+}
+
+function selfTestCount(rel) {
+  if (SELF_TEST_COUNT_CACHE.has(rel)) return SELF_TEST_COUNT_CACHE.get(rel);
+  let count = null;
+  try {
+    const source = readFileSync(join(REPO_ROOT, rel), "utf8");
+    if (source.includes(SELF_TEST_FLAG)) {
+      const region = selfTestRegion(source);
+      if (region) {
+        for (const pattern of SELF_TEST_COUNT_PATTERNS) {
+          pattern.lastIndex = 0;
+          const hits = region.match(pattern);
+          if (hits && hits.length > 0) {
+            count = hits.length;
+            break;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    count = null;
+  }
+  SELF_TEST_COUNT_CACHE.set(rel, count);
+  return count;
+}
+
+const SCRIPT_REF_RE = /scripts\/([\w.-]+\.mjs)/g;
+const COUNT_CLAIM_RE = /(\d+)\s*条/g;
+
+/** 「第 2 条」是章节引用，不是数量 —— 不拿它当断言条数的宣称。 */
+function isSectionReference(line, index) {
+  return /第\s*$/.test(line.slice(Math.max(0, index - 2), index));
+}
+
+eachLine((rel, lineNo, line) => {
+  if (!line.includes(SELF_TEST_FLAG)) return;
+  SCRIPT_REF_RE.lastIndex = 0;
+  const names = new Set();
+  let hit;
+  while ((hit = SCRIPT_REF_RE.exec(line)) !== null) names.add(hit[1]);
+  const resolved = [...names]
+    .map((name) => ({ rel: "scripts/" + name, count: selfTestCount("scripts/" + name) }))
+    .filter((entry) => entry.count !== null);
+  // 一行提到 0 个或 2 个以上可解析的自测脚本时，拿哪一对比较都是猜 —— 跳过。
+  if (resolved.length !== 1) return;
+  const actual = resolved[0];
+  const claims = [];
+  COUNT_CLAIM_RE.lastIndex = 0;
+  while ((hit = COUNT_CLAIM_RE.exec(line)) !== null) {
+    if (isSectionReference(line, hit.index)) continue;
+    claims.push(Number(hit[1]));
+  }
+  if (claims.length === 0) return;
+  if (claims.includes(actual.count)) return;
+  warns.push({
+    section: 7,
+    file: rel,
+    line: lineNo,
+    msg: "文档说「" + claims[0] + " 条」，实际 " + actual.rel + " --self-test 有 " + actual.count + " 条",
+    detail: ["该行出现的数量：" + claims.join(" | ")],
+  });
+});
+
 function displayWidth(text) {
   let width = 0;
   for (const char of text) width += /[\u3000-\u9fff\uff00-\uffef]/.test(char) ? 2 : 1;
@@ -354,11 +548,11 @@ function displayWidth(text) {
 }
 
 function header(index, title) {
-  const head = "[" + index + "/6] " + title;
+  const head = "[" + index + "/7] " + title;
   return "  " + head + " " + ".".repeat(Math.max(2, 30 - displayWidth(head)));
 }
 
-const TITLES = ["", "npm script 引用", "文件路径引用", "npm test 组成描述", "版本号", "能力承诺", "隐私清单"];
+const TITLES = ["", "npm script 引用", "文件路径引用", "npm test 组成描述", "版本号", "能力承诺", "隐私清单", "自测条数"];
 
 function report(index, entries, failCount, warnCount) {
   let status = "PASS";
@@ -378,7 +572,7 @@ const warnTotal = warns.length;
 console.log("=== 文档一致性检查 ===");
 console.log("  审计 " + DOCS.length + " 个文件");
 console.log("");
-for (const index of [1, 2, 3, 4, 5, 6]) {
+for (const index of [1, 2, 3, 4, 5, 6, 7]) {
   const sectionFails = bySection(fails, index);
   const sectionWarns = bySection(warns, index);
   report(index, [...sectionFails, ...sectionWarns], sectionFails.length, sectionWarns.length);
