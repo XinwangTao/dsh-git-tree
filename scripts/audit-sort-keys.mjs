@@ -52,11 +52,31 @@
  * （理由见 adjacency() 的注释）—— 宁可漏报也不误报，因为 sparse 是 pass 类，
  * 误报 scale-collapse 却会让人去改一个本来没问题的刻度。
  *
+ * ## 第二条判据：「前 N 名分得开吗」（topDistinct / topCap / topRatio / topVerdict）
+ *
+ * 上面那条 count(M+1)/count(M) 有一个隐含前提：**步长是 1**。众数不是整数时它整条 n/a，
+ * 于是「39 个不同取值、前 10 名却挤在 0.78~0.88」这种键（v1.71.0 的 toolEvenness，
+ * 值序列 0.88 0.87 0.86 0.84 0.82 0.82 0.79 0.79 0.79 0.78）根本没有任何判据覆盖 ——
+ * 它不是塌缩也不是低频，是「前几名读不出差别」。所以另加一条**不做任何步长假设**的判据：
+ * 按这个键降序排，只问前 10 行有几个不同的值。
+ *
+ *   cap   = min(10, distinct)    理论上限（pressure 全库只有 8 个取值 → cap 是 8，不是 10）
+ *   d10   = 前 10 行的不同取值数
+ *   ratio = d10 / cap
+ *
+ * **必须用 ratio 而不是 d10**：pressure 的 d10 恰好是 8，但 8/8 = 100% 是满分 ——
+ * 只看「d10 >= 9」会把一个干净的键误判成缺陷。有值样本不足 10 个时整条判据 n/a（不猜）。
+ *
+ * crowded **不替换** verdict（sparse / scale-collapse / degenerate / collinear /
+ * low-coverage / ok），它是并排的第二列 topVerdict：一个键可以同时是 sparse 和 crowded。
+ * 也**不进** redundant（没有独立信息）的并集：它说的是「排序体验差」，不是「这一维没信息」，
+ * 处方是提高精度（像 v1.71.0 对 toolEvenness 做的那样），不是把这个键删掉。
+ *
  * ## 用法
  *   node scripts/audit-sort-keys.mjs              终端表格（默认 200 个样本）
  *   node scripts/audit-sort-keys.mjs --limit 50   只看前 50 个
  *   node scripts/audit-sort-keys.mjs --json       机器可读（合法 JSON，不含表格）
- *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 8 条断言（不读磁盘、不连 Host）
+ *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 11 条断言（不读磁盘、不连 Host）
  *   node scripts/audit-sort-keys.mjs --help
  *
  * 退出码：0 = 正常（self-test 全过 / 普查跑完）；1 = self-test 有断言失败；
@@ -91,6 +111,18 @@ const SCALE_COLLAPSE_NEXT_RATIO = 0.05
 const LOW_COVERAGE = 50            // 非 null 覆盖率 < 50% 即覆盖不足
 const COLLINEAR_MAX_RHO = 0.8      // 与任一其它键 |rho| > 0.8 即共线
 const MIN_PAIRED = 3               // 算相关系数至少要 3 对（与 check-metric-candidates.mjs 一致）
+
+/* 「前 N 名分得开吗」—— 与上面所有判据**无关的独立维度**，理由见文件头。
+ *
+ * 阈值 0.9 = 前 10 行里至少 9 个不同取值才算分得开。真实数据校准（200 个会话）：
+ *   toolEvenness   d10 7 / cap 10 = 70%  → crowded（真问题：39 个取值，前 10 挤在 0.78~0.88）
+ *   burn           d10 9 / cap 10 = 90%  → ok（刚好过线，不报警）
+ *   callsPerTurn   d10 9 / cap 10 = 90%  → ok
+ *   pressure       d10 8 / cap  8 = 100% → ok（cap 生效，不是缺陷）
+ * 0.9 落在 0.8 与 1.0 之间：toolEvenness 那种「前 10 只有 7 个不同」已经明显读不出差别，
+ * 而 9/10 是「只有一对并列」，排序体验仍然可用。 */
+const TOP_ROWS = 10
+const TOP_CROWDED_RATIO = 0.9
 
 /** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 15 个键。 */
 const SORT_KEYS = [
@@ -241,6 +273,46 @@ function adjacency(mode, modeCount, counts) {
 }
 
 /**
+ * 「按这个键降序排，前 N 行分得开吗」—— 独立于步长的第二条判据（理由见文件头）。
+ *
+ * 为什么不是「前 10 行的最小值 vs 最大值」之类的距离判据：那又要假设步长和量纲
+ * （toolEvenness 的值域 0~1，bytes 是 1e7 量级），而「有几个不同的值」是纯计数的，
+ * 对任何刻度、任何分布形状都成立。
+ *
+ * cap 必须是 min(TOP_ROWS, distinct) 而不是常数 TOP_ROWS：pressure 全库只有 8 个
+ * 取值，不管怎么排前 10 行最多 8 个不同 —— 拿 8 去除以 10 会把它算成 80% 的缺陷，
+ * 而它其实是「这个键能给出的全部信息都分开了」，满分。这也是自测 ⑩ 钉住的那条。
+ *
+ * 有值样本不足 TOP_ROWS 个时不下结论：拿 4 个值算出 ratio 1.0 会让任何键在
+ * 小样本下都看起来健康，那是假象不是证据。返回 n/a，topRatio / topDistinct 均为 null。
+ */
+function topSpread(values) {
+  const present = values.filter((v) => v !== null)
+  const distinct = new Set(present).size
+  if (present.length < TOP_ROWS) {
+    return {
+      topDistinct: null,
+      topCap: null,
+      topRatio: null,
+      topVerdict: 'n/a',
+      topWhy: '有值样本 ' + present.length + ' 个 < ' + TOP_ROWS + '，前 ' + TOP_ROWS + ' 名判据 n/a',
+    }
+  }
+  const top = present.slice().sort((a, b) => b - a).slice(0, TOP_ROWS)
+  const topDistinct = new Set(top).size
+  const topCap = Math.min(TOP_ROWS, distinct)
+  const topRatio = topDistinct / topCap
+  return {
+    topDistinct,
+    topCap,
+    topRatio,
+    topVerdict: topRatio < TOP_CROWDED_RATIO ? 'crowded' : 'ok',
+    topWhy: '前 ' + TOP_ROWS + ' 行（' + fmtVal(top[0]) + ' ~ ' + fmtVal(top[top.length - 1]) + '）只有 ' +
+      topDistinct + ' 个不同取值，上限 ' + topCap + '，ratio ' + (topRatio * 100).toFixed(1) + '%',
+  }
+}
+
+/**
  * 对一个键下判定。顺序就是优先级：
  *   degenerate（取值太少）> scale-collapse / sparse > low-coverage > collinear > ok。
  * 返回 { verdict, why }，why 是一句话说明命中了哪条判据（表格和 JSON 都带它，
@@ -315,6 +387,7 @@ function analyze(samples, keys) {
       }
     }
     const adj = adjacency(d.mode, d.modeCount, d.counts)
+    const top = topSpread(values)
     const row = {
       key,
       coverage: d.coverage,
@@ -324,6 +397,11 @@ function analyze(samples, keys) {
       nextValue: adj.nextValue,
       nextValueCount: adj.nextValueCount,
       nextRatio: adj.nextRatio,
+      topDistinct: top.topDistinct,
+      topCap: top.topCap,
+      topRatio: top.topRatio,
+      topVerdict: top.topVerdict,
+      topWhy: top.topWhy,
       maxRho,
       maxAbsRho: maxRho === null ? null : Math.abs(maxRho),
       maxRhoWith,
@@ -340,21 +418,30 @@ function analyze(samples, keys) {
 }
 
 /** 汇总：各 verdict 计数 + 「没有独立信息」的键（scale-collapse / degenerate / collinear / low-coverage 的并集）。
- *  sparse **不算**没有独立信息：真实低频是健康的分布，把它列进去会让人去改一个没问题的键。 */
+ *  sparse **不算**没有独立信息：真实低频是健康的分布，把它列进去会让人去改一个没问题的键。
+ *  crowded 也不算，理由同上（见文件头）：它是「排序体验差」，处方是提精度不是删键。
+ *  前 N 名那一维单独汇总在 topCounts / crowded / topLine，不混进 counts —— 两列并排。 */
 function summarize(rows) {
   const counts = {
     ok: 0, collinear: 0, sparse: 0, 'scale-collapse': 0, degenerate: 0, 'low-coverage': 0,
   }
   for (const row of rows) counts[row.verdict] += 1
+  const topCounts = { ok: 0, crowded: 0, 'n/a': 0 }
+  for (const row of rows) topCounts[row.topVerdict] += 1
   const redundant = rows.filter((row) => REDUNDANT_VERDICTS.has(row.verdict)).map((row) => row.key)
   const sparse = rows.filter((row) => row.verdict === 'sparse').map((row) => row.key)
+  const crowded = rows.filter((row) => row.topVerdict === 'crowded').map((row) => row.key)
   return {
     counts,
+    topCounts,
     redundant,
     sparse,
+    crowded,
     line: rows.length + ' 个键：ok ' + counts.ok + ' / collinear ' + counts.collinear +
       ' / sparse ' + counts.sparse + ' / scale-collapse ' + counts['scale-collapse'] +
       ' / degenerate ' + counts.degenerate + ' / low-coverage ' + counts['low-coverage'],
+    topLine: '前 ' + TOP_ROWS + ' 名判据：ok ' + topCounts.ok + ' / 拥挤 crowded ' + topCounts.crowded +
+      ' / n/a ' + topCounts['n/a'],
   }
 }
 
@@ -381,7 +468,10 @@ function fmtVal(v) {
 function fmtRatio(v) { return v === null ? 'n/a' : v.toFixed(4) }
 
 function printTable(rows, meta) {
-  const head = ['键', '覆盖', '取值', '众数', '众数值', 'M+1', 'M+1/M', 'max|ρ|', '与之最相关', '判定']
+  const head = [
+    '键', '覆盖', '取值', '众数', '众数值', 'M+1', 'M+1/M',
+    '前10不同', '上限', '前10/上限', '前10判定', 'max|ρ|', '与之最相关', '判定',
+  ]
   const body = rows.map((row) => [
     row.key,
     fmtPct(row.coverage),
@@ -390,6 +480,10 @@ function printTable(rows, meta) {
     fmtVal(row.modeValue),
     row.nextValueCount === null ? 'n/a' : String(row.nextValueCount),
     fmtRatio(row.nextRatio),
+    row.topDistinct === null ? 'n/a' : String(row.topDistinct),
+    row.topCap === null ? 'n/a' : String(row.topCap),
+    fmtRatio(row.topRatio),
+    row.topVerdict,
     fmtRho(row.maxRho),
     row.maxRhoWith === null ? 'n/a' : row.maxRhoWith,
     row.verdict,
@@ -412,10 +506,26 @@ function printTable(rows, meta) {
     '；low-coverage = 覆盖<' + LOW_COVERAGE + '%；collinear = |ρ|>' + COLLINEAR_MAX_RHO)
   console.log('  优先级：degenerate > scale-collapse/sparse > low-coverage > collinear > ok' +
     '；众数不在整数刻度上时 M+1 判据 n/a（不判 sparse / scale-collapse）')
+  console.log('  前 ' + TOP_ROWS + ' 名判据（独立维度，不替换上面的判定）：cap = min(' + TOP_ROWS +
+    ', 不同取值)，ratio = 前 ' + TOP_ROWS + ' 行不同取值数 / cap；ratio < ' + TOP_CROWDED_RATIO +
+    ' = crowded（前几名挤在一起，排序读不出差别，要提精度）' +
+    '；有值样本 < ' + TOP_ROWS + ' 个时 n/a')
   console.log('')
   console.log('  ' + meta.summary.line)
+  console.log('  ' + meta.summary.topLine)
   if (meta.summary.sparse.length > 0) {
     console.log('  真实低频（sparse，不是刻度问题，什么都不用改）：' + meta.summary.sparse.join('、'))
+  }
+  if (meta.summary.crowded.length > 0) {
+    const detail = meta.summary.crowded.map((key) => {
+      const row = rows.find((r) => r.key === key)
+      return key + '（' + fmtPct(row.topRatio * 100) + '，前 ' + TOP_ROWS + ' 行 ' + row.topDistinct +
+        '/' + row.topCap + '）'
+    })
+    console.log('  拥挤（crowded）: ' + meta.summary.crowded.length + ' 个 → ' + detail.join('、') +
+      ' —— 前 ' + TOP_ROWS + ' 名分不开，要提精度（不是删键，不进下面的并集）')
+  } else {
+    console.log('  拥挤（crowded）: 0 个（前 ' + TOP_ROWS + ' 名都分得开）')
   }
   if (meta.summary.redundant.length > 0) {
     console.log('  没有独立信息的键（' + meta.summary.redundant.length + ' 个，' +
@@ -491,9 +601,9 @@ async function fetchSessions(limit) {
   }
 }
 
-/* ---------- self-test：内联 fixture，8 条断言 ---------- */
+/* ---------- self-test：内联 fixture，11 条断言 ---------- */
 
-/** 用「键 -> 10 个值」的列式 fixture 造 10 条样本行。 */
+/** 用「键 -> 一列值」的列式 fixture 造样本行；行长 = 最长那一列（旧的 8 条断言用 10 行，新加的 3 条用 20 行）。 */
 function fixture(columns) {
   const size = Math.max(...Object.values(columns).map((col) => col.length))
   const rows = []
@@ -509,7 +619,7 @@ function rowOf(result, key) {
   return result.rows.find((row) => row.key === key)
 }
 
-/** 8 条断言，全部只看 analyze() / summarize() 的输出 —— 不读磁盘、不连 Host。 */
+/** 11 条断言，全部只看 analyze() / summarize() 的输出 —— 不读磁盘、不连 Host。 */
 function runSelfTest() {
   let pass = 0
   let fail = 0
@@ -519,7 +629,7 @@ function runSelfTest() {
     console.log('  ' + (cond ? 'PASS' : 'FAIL') + '  ' + label + (detail ? '  ' + detail : ''))
   }
   console.log('')
-  console.log('  self-test：8 条断言（内联 fixture，不读磁盘、不连 Host）')
+  console.log('  self-test：11 条断言（内联 fixture，不读磁盘、不连 Host）')
 
   /* ① 刻度塌缩检出：10 个值里 6 个是 1、3 个是 2（比值 3/6 = 0.5 >= 0.05）→ scale-collapse。
    *    陪跑键取完全同序，顺带验证 scale-collapse 压过 collinear（|rho| 会是 1）。
@@ -637,6 +747,60 @@ function runSelfTest() {
       ' modeShare=' + row.modeShare.toFixed(1) + '% |rho|=' + fmtRho(row.maxAbsRho))
   }
 
+  /* ⑨ 前 N 名分不开检出：20 个值、15 种取值，降序前 10 行是 10 10 9 9 8 8 7 7 6 6
+   *    —— 只有 5 个不同取值，cap 仍是 10，ratio 5/10 = 0.5 < 0.9 → crowded。
+   *    这是「步长假设」测不到的那一类：众数占比只有 10%，M+1 判据根本进不去。 */
+  {
+    const crowdedTop = [10, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 4, 3, 2, 1, 0, -1, -2, -3, -4]
+    const r = analyze(fixture({
+      crowdedTop,
+      filler: Array.from({ length: 20 }, (_, i) => i + 1),
+    }), ['crowdedTop', 'filler'])
+    const row = rowOf(r, 'crowdedTop')
+    check('⑨ 前 10 行只有 5 个不同取值（cap 10）→ ratio 0.5 → crowded',
+      row.topVerdict === 'crowded' && row.topDistinct === 5 && row.topCap === 10 &&
+      Math.abs(row.topRatio - 0.5) < 1e-12,
+      'topVerdict=' + row.topVerdict + ' d10=' + row.topDistinct + ' cap=' + row.topCap +
+      ' ratio=' + fmtRatio(row.topRatio))
+  }
+
+  /* ⑩ cap 生效，不是误报（**这条最重要**）：20 个值但总共只有 4 种取值
+   *    （4×3 / 3×3 / 2×3 / 1×11），降序前 10 行恰好把 4 种都取到 → d10 = 4。
+   *    此时 cap = min(10, 4) = 4，ratio = 4/4 = 1.0 → ok。
+   *    如果把 cap 写死成 10（忽略上限），ratio 会变成 4/10 = 0.4 → 误判 crowded。
+   *    这正是真实数据里 pressure（全库只有 8 个取值、8/8 = 满分）会被误判的机制。 */
+  {
+    const fewDistinct = [
+      4, 4, 4, 3, 3, 3, 2, 2, 2,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    ]
+    const r = analyze(fixture({
+      fewDistinct,
+      filler: Array.from({ length: 20 }, (_, i) => i + 1),
+    }), ['fewDistinct', 'filler'])
+    const row = rowOf(r, 'fewDistinct')
+    check('⑩ 总共只有 4 种取值 → cap 4、ratio 4/4 = 1.0 → ok（cap 生效，不是 crowded）',
+      row.topVerdict === 'ok' && row.topDistinct === 4 && row.topCap === 4 &&
+      Math.abs(row.topRatio - 1) < 1e-12,
+      'topVerdict=' + row.topVerdict + ' d10=' + row.topDistinct + ' cap=' + row.topCap +
+      ' ratio=' + fmtRatio(row.topRatio) + '（若 cap 恒 10 则会算出 0.4000 → 误报 crowded）')
+  }
+
+  /* ⑪ 样本不足：只有 5 个非 null → 前 10 行判据 n/a，topRatio / topDistinct 都是 null。
+   *    不拿 5 个值算出一个 1.0 来假装健康：小样本上的满分是假象不是证据。 */
+  {
+    const r = analyze(fixture({
+      thinTop: [5, 4, 3, 2, 1, null, null, null, null, null],
+      filler: Array.from({ length: 10 }, (_, i) => i + 1),
+    }), ['thinTop', 'filler'])
+    const row = rowOf(r, 'thinTop')
+    check('⑪ 只有 5 个有值样本 → topVerdict n/a、topRatio null',
+      row.topVerdict === 'n/a' && row.topRatio === null && row.topDistinct === null &&
+      row.topCap === null,
+      'topVerdict=' + row.topVerdict + ' topRatio=' + String(row.topRatio) +
+      ' present=' + row.present)
+  }
+
   console.log('')
   console.log('  self-test：' + pass + '/' + (pass + fail) + ' 通过' + (fail === 0 ? '' : '（' + fail + ' 条失败）'))
   return fail === 0
@@ -654,7 +818,7 @@ function usage() {
 选项：
   --limit <n>    样本数上限（默认 ${DEFAULT_LIMIT}，与 Host 的 SESSIONS_LIMIT 一致；上限 ${DEFAULT_LIMIT}）
   --json         输出 JSON（合法 JSON，不含表格）
-  --self-test    用内联 fixture 跑 8 条断言（不读磁盘、不连 Host）
+  --self-test    用内联 fixture 跑 11 条断言（不读磁盘、不连 Host）
   --help         显示本说明
 
 判据（改动等于改判据）：
@@ -668,6 +832,15 @@ function usage() {
   ok              以上都不满足
   优先级：degenerate > scale-collapse / sparse > low-coverage > collinear > ok
   众数不在整数刻度上（如 1.5）时 M+1 判据标 n/a，既不判 sparse 也不判 scale-collapse。
+
+  —— 另有一条**独立维度**（不替换上面的 verdict，两列并排）：
+
+  crowded         按该键降序排的前 ${TOP_ROWS} 行分不开：
+                  topRatio = 前 ${TOP_ROWS} 行不同取值数 / min(${TOP_ROWS}, 全部不同取值数) < ${TOP_CROWDED_RATIO}
+                  —— 前几名挤在一起，排序读不出差别，要提精度（不是删键，也**不算**「没有独立信息」）
+  ok（topVerdict） topRatio >= ${TOP_CROWDED_RATIO}：前 ${TOP_ROWS} 行至少 ${Math.ceil(TOP_ROWS * TOP_CROWDED_RATIO)} 个不同取值
+  n/a（topVerdict）有值样本 < ${TOP_ROWS} 个，判不了（topRatio 为 null）
+                  为什么要除 cap 而不是固定 ${TOP_ROWS}：pressure 全库只有 8 个取值，8/8 = 100% 是满分。
 
 被普查的 ${SORT_KEYS.length} 个键：
   ${SORT_KEYS.join(' ')}
@@ -756,6 +929,12 @@ async function main() {
         lowCoverage: LOW_COVERAGE,
         collinearMaxRho: COLLINEAR_MAX_RHO,
         priority: VERDICT_ORDER,
+        topRows: TOP_ROWS,
+        topCrowdedRatio: TOP_CROWDED_RATIO,
+        topRule: 'topDistinct = 按该键降序前 ' + TOP_ROWS + ' 行的不同取值数；topCap = min(' + TOP_ROWS +
+          ', 全部不同取值数)；topRatio = topDistinct/topCap；topRatio < ' + TOP_CROWDED_RATIO +
+          ' = crowded（独立维度，不替换 verdict，不进 redundant 并集）；有值样本 < ' + TOP_ROWS +
+          ' 个时 topVerdict = n/a。每个键另带 topWhy（一句话说明这个判定怎么来的）',
       },
       keys: ordered,
       summary,

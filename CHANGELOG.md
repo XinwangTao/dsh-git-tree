@@ -2,6 +2,37 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.72.0] - 2026-12-12
+
+**判据对数据有假设，就会对不符合假设的数据失效。** v1.70.0 那条「旁边那个值还有没有人」依赖「步长 = 1」：众数不是整数就直接标 `n/a`，**完全不检查** —— 而 `toolEvenness` 的众数恰好是 `0.7`，于是它被这条判据漏掉了整整一版。本版加的第二条判据不做任何步长假设，只问「**按这个键降序排，前 10 行有几个不同的值**」，并且**把分子除以理论上限**（`cap = min(10, distinct)`），避免把「本来就没那么多档」误判成「挤在一起」。
+
+### Added
+
+- **`audit-sort-keys` 新增「前 10 名判据」**：`cap = min(10, 该键的全部不同取值数)`、`d10 = 前 10 行的不同取值数`、`ratio = d10 / cap`，`ratio < 0.9` 判 **`crowded`**；有值样本不足 10 个时标 `n/a`（不猜）。
+- **`--self-test` 从 8 条变 11 条**：⑨ 前 10 行只有 5 个不同取值 → `crowded`；⑩ **`cap` 生效** —— 总共只有 4 种取值，`4 / min(10, 4) = 1.0` → `ok`（若把分母写死成 10，会算出 0.4000 并误报）；⑪ 只有少量有值样本 → `n/a`。
+- **`docs/ARCHITECTURE.md` 新增第 75 节**「前十个名字分不开，排序就白排了」：三条论点（换一个不做假设的问法 / 分子要除以上限 / 为什么 `crowded` 不该进「没用」的名单）与一条可复用判断。
+- **`docs/APPS.md`** 补「前 10 名判据」的独立说明（口径表 + 为什么必须用 ratio 而不是 `d10`）、实测汇总行、`crowded` 与 `verdict` 的关系，以及 `toolEvenness` 与 `pressure` 的对比。
+
+### Changed
+
+- **`crowded` 是独立维度，不替换 `verdict`**：`sparse` / `scale-collapse` / `low-coverage` / `collinear` / `ok` 照旧，`crowded` 与它们并排；一个键可以同时是 `sparse` 和 `crowded`。
+- **`crowded` 不进「没有独立信息」的并集**：它说的是「排序体验差」，处方是提高精度，不是删键。所以「没有独立信息的键」仍是 **6 个**，`toolEvenness` 照旧因覆盖低在里面，但它现在同时被标 `crowded`。
+- **汇总多一列**：`前 10 名判据：ok 14 / 拥挤 crowded 1 / n/a 0` —— 唯一拥挤的是 `toolEvenness`（`7 / 10 = 70%`），`burn` / `callsPerTurn` 是 90% 刚好过线，`pressure` 是 `8 / 8 = 100%` 判 `ok`。
+
+### Verified
+
+- `node scripts/pii-scan.mjs` → `PII clean`，exit 0（新增文字里没有盘符路径、用户目录、token）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，六类全 PASS、失败 0 条 / 警告 0 条，exit 0。
+- `node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空引用 0，exit 0（「第 75 节」有定义）。
+- `node -e` 四条自检：本段 `### Added` / `### Changed` / `### Verified` 三节齐；`docs/ARCHITECTURE.md` 含「前十个名字分不开，排序就白排了」；`docs/APPS.md` 里自测条数是 **11 条**，且不再以 `8 条` 作为自测条数；`docs/APPS.md` 同时出现 `crowded` 与 `cap`，并写了 `pressure` 的 `8 / 8 = 100%` 对比。
+- **没有跑 `npm test`、也没有跑 `test/*.mjs`**：本任务只改文档；`scripts/audit-sort-keys.mjs` 的改动由另一条任务负责，测试链结果不在这里断言。
+
+### 已知限制
+
+1. **`crowded` 的阈值 0.9（前 10 行至少 9 个不同）是从当前数据定的**，不是理论推导 —— 样本变了，这个数可能要重定。
+2. **`crowded` 只影响报告，不影响任何指标的计算或排序行为** —— 它是个诊断字段。
+3. **`crowded` 不进「没有独立信息」并集** —— 它说的是排序体验，处方是提精度，不是删键。
+
 ## [1.71.0] - 2026-12-12
 
 **排序看起来在工作，其实没有信息 —— 因为少给了一位小数。** 默认按 `toolEvenness` 排序时，**前 10 行只有 2 个不同值**（`0.9` × 3、`0.8` × 7）；其余 14 个排序键的前 10 名**至少有 8 个**不同值。根因不是熵算错，而是 `Math.round(entropy / norm * 10) / 10` 把 **40 个不同的原始值压进了 7 个格子**。本版把 Host 的取整改成 2 位，**`client.js` 一个字节都没动** —— 它的 `toolEvennessText` 一直是 `Math.round(v * 100) / 100`。
