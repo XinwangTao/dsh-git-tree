@@ -2280,6 +2280,120 @@ ok('真实形状 fixture：命中节点缓存后返回的节点与首次一致�
   && (realAgain.body || {}).totalRecords === 6,
   JSON.stringify({ n: ((realAgain.body && realAgain.body.nodes) || []).length, total: (realAgain.body || {}).totalRecords }))
 
+/* ===== totalRecords 必须等于「翻页能拿到的节点总数」（含扫描结束时仍未配对的 tool/call） =====
+ * 真缺陷（实测会话 22751 条记录）：翻完所有页是 5508 个节点，最新页 totalRecords 却报 5507。
+ * 根因只有一处：兜底补「未配对 call」的那个循环直接 nodes.push，漏了 totalRecords += 1，
+ * 而其它九处都是「totalRecords += 1 然后 push」。数据一条都没丢，少的是这个数字 ——
+ * 但它是 hasMore 与面板进度的参考，差 1 就是在撒谎。
+ * 这里不钉实现细节，只钉两条不变量：
+ *   ① totalRecords === 该会话的节点总数；
+ *   ② limit=1 翻完全部页，累计节点数 === totalRecords（把「翻页能拿到的」与「声称有的」绑死）。
+ * 同时钉一个配对完整的对照会话，证明修复没有把本来正确的路径改坏。 */
+const ORPHAN_AT = new Date(NOW + 1500)
+// 只有 tool/call、没有对应 tool/result：扫描结束时它还在 calls 里，走兜底分支（就是原先漏计数那一处）
+const ORPHAN_RECORDS = [
+  { type: 'session', version: 4, id: 'sess-orphan-call' },
+  { type: 'user/message', seq: 1, time: 3001, data: { content: [{ type: 'text', text: '让助手去跑一条命令' }] } },
+  { type: 'assistant/message', seq: 2, time: 3002, data: { message: { content: [{ type: 'text', text: '好的，调用 pwsh' }] } } },
+  { type: 'tool/call', seq: 3, time: 3003, data: { callId: 'call_ORPHAN', name: 'pwsh', arguments: '{"command":"ls -la"}' } },
+]
+const ORPHAN_DIR = join(SESS_PROJECT, 'sess-orphan-call')
+writePlainSession(ORPHAN_DIR, ORPHAN_RECORDS, ORPHAN_AT)
+
+// 对照：1 call + 1 result 配对完整（这条路径本来就对着，修复不许碰坏）
+const PAIRED_AT = new Date(NOW + 1600)
+const PAIRED_RECORDS = [
+  { type: 'session', version: 4, id: 'sess-paired-control' },
+  { type: 'user/message', seq: 1, time: 3101, data: { content: [{ type: 'text', text: '配对完整的对照会话' }] } },
+  { type: 'tool/call', seq: 2, time: 3102, data: { callId: 'call_PAIR', name: 'read', arguments: '{"path":"a.txt"}' } },
+  { type: 'tool/result', seq: 3, time: 3103, data: { message: { source: { kind: 'tool', callId: 'call_PAIR' }, toolCallId: 'call_PAIR', content: [{ type: 'text', text: 'ok' }], isError: false } } },
+]
+const PAIRED_DIR = join(SESS_PROJECT, 'sess-paired-control')
+writePlainSession(PAIRED_DIR, PAIRED_RECORDS, PAIRED_AT)
+
+/* 半配对：A 配上、B 没配上 —— 这才是真会话的常态（未配对的 call 往往只有一两条）。
+ * 节点应当是 user(1) / result(3) / 兜底(4) / assistant(5) 共 4 个。 */
+const MIXED_AT = new Date(NOW + 1700)
+const MIXED_RECORDS = [
+  { type: 'session', version: 4, id: 'sess-mixed-pairing' },
+  { type: 'user/message', seq: 1, time: 3201, data: { content: [{ type: 'text', text: '一次配对、一次没配对的会话' }] } },
+  { type: 'tool/call', seq: 2, time: 3202, data: { callId: 'call_A', name: 'read', arguments: '{"path":"a.txt"}' } },
+  { type: 'tool/result', seq: 3, time: 3203, data: { message: { toolCallId: 'call_A', content: [{ type: 'text', text: 'ok' }], isError: false } } },
+  { type: 'tool/call', seq: 4, time: 3204, data: { callId: 'call_B', name: 'grep', arguments: '{"pattern":"x"}' } },
+  { type: 'assistant/message', seq: 5, time: 3205, data: { message: { content: [{ type: 'text', text: '还没等到第二个结果' }] } } },
+]
+const MIXED_DIR = join(SESS_PROJECT, 'sess-mixed-pairing')
+writePlainSession(MIXED_DIR, MIXED_RECORDS, MIXED_AT)
+mod.resetSessionsCache()
+
+const orphanRes = await call('/git-tree/history?sessionId=sess-orphan-call')
+const oNodes = (orphanRes.body && orphanRes.body.nodes) || []
+ok('未配对 tool/call：totalRecords 计入兜底节点（3 个节点 → totalRecords=3，修复前是 2）',
+  orphanRes.status === 200 && oNodes.length === 3 && orphanRes.body.totalRecords === 3,
+  JSON.stringify({ status: orphanRes.status, n: oNodes.length, total: (orphanRes.body || {}).totalRecords }))
+
+ok('未配对 tool/call：兜底节点形状不变（seq 取 call 的 seq、kind=tool-result、带 callId/name/argsRaw、isError=false）',
+  (() => {
+    const n = oNodes.find(x => x.callId === 'call_ORPHAN') || {}
+    return n.seq === 3 && n.kind === 'tool-result' && n.name === 'pwsh'
+      && typeof n.argsRaw === 'string' && n.argsRaw.includes('ls -la') && n.isError === false
+  })(),
+  JSON.stringify(oNodes.map(n => ({ seq: n.seq, kind: n.kind, callId: n.callId }))))
+
+const pairedRes = await call('/git-tree/history?sessionId=sess-paired-control')
+const pairNodes = (pairedRes.body && pairedRes.body.nodes) || []
+ok('对照（配对完整）：totalRecords 与节点数仍一致（2 个节点 → 2），没把已正确的路径改坏',
+  pairedRes.status === 200 && pairNodes.length === 2 && pairedRes.body.totalRecords === 2,
+  JSON.stringify({ n: pairNodes.length, total: (pairedRes.body || {}).totalRecords }))
+
+const mixedRes = await call('/git-tree/history?sessionId=sess-mixed-pairing')
+const mixNodes = (mixedRes.body && mixedRes.body.nodes) || []
+ok('半配对会话：1 配对 + 1 未配对 → 4 个节点且 totalRecords=4（修复前 3）',
+  mixedRes.status === 200 && mixNodes.length === 4 && mixedRes.body.totalRecords === 4,
+  JSON.stringify({ n: mixNodes.length, total: (mixedRes.body || {}).totalRecords, seqs: mixNodes.map(n => n.seq) }))
+
+/** 用 limit=1 翻完一个会话的全部页：返回累计的 seq（含重复）与该会话声称的 totalRecords。 */
+async function pagedSeqs(sessionId) {
+  const seqs = []
+  let before = null
+  let total = null
+  let pages = 0
+  for (;;) {
+    const url = '/git-tree/history?sessionId=' + sessionId + '&limit=1'
+      + (before === null ? '' : '&before=' + before)
+    const res = await call(url)
+    if (res.status !== 200) return { status: res.status, seqs, total, pages }
+    if (total === null) total = res.body.totalRecords
+    for (const n of res.body.nodes || []) seqs.push(n.seq)
+    pages += 1
+    if (!res.body.nextBefore) break
+    before = res.body.nextBefore
+    if (pages > 50) break
+  }
+  return { status: 200, seqs, total, pages }
+}
+
+const orphanPaged = await pagedSeqs('sess-orphan-call')
+ok('翻页不变量：未配对会话 limit=1 翻完 3 页，累计节点数 === totalRecords=3 且 seq 不重复',
+  orphanPaged.status === 200 && orphanPaged.seqs.length === 3
+  && new Set(orphanPaged.seqs).size === 3 && orphanPaged.total === 3,
+  JSON.stringify({ pages: orphanPaged.pages, seqs: orphanPaged.seqs, total: orphanPaged.total }))
+
+const mixedPaged = await pagedSeqs('sess-mixed-pairing')
+ok('翻页不变量：半配对会话 limit=1 翻完 4 页，累计节点数 === totalRecords=4 且 seq 不重复',
+  mixedPaged.status === 200 && mixedPaged.seqs.length === 4
+  && new Set(mixedPaged.seqs).size === 4 && mixedPaged.total === 4,
+  JSON.stringify({ pages: mixedPaged.pages, seqs: mixedPaged.seqs, total: mixedPaged.total }))
+
+/* 老 fixture 一并对齐这条不变量：totalRecords 与「一页拿满时的节点数」必须相等，
+ * 保证改动只补上漏的那 1，不会顺手把别处也改了。 */
+const histAll = await call('/git-tree/history?sessionId=sess-hist&limit=2000')
+const realAll = await call('/git-tree/history?sessionId=sess-real&limit=2000')
+ok('回归不变量：sess-hist / sess-real 的 totalRecords 仍等于各自节点总数（6 / 6）',
+  ((histAll.body && histAll.body.nodes) || []).length === 6 && histAll.body.totalRecords === 6
+  && ((realAll.body && realAll.body.nodes) || []).length === 6 && realAll.body.totalRecords === 6,
+  JSON.stringify({ hist: [((histAll.body && histAll.body.nodes) || []).length, histAll.body.totalRecords], real: [((realAll.body && realAll.body.nodes) || []).length, realAll.body.totalRecords] }))
+
 /* ===== 压缩代价与轮次结束：compaction 行不许是空的 =====
  * 这套 fixture 复用上面同一套写法（临时根 + writePlainSession + /history），
  * 钉的是三件真实落盘的事：

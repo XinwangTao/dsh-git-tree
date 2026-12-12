@@ -1600,7 +1600,14 @@ function mapRecords(lines) {
     if (call.time !== null) node.time = call.time
     if (call.name) node.name = call.name
     if (call.argsRaw !== undefined) node.argsRaw = call.argsRaw
-    nodes.push(node)
+    /* 计数必须跟着节点走（与上面九处同一形状）：少了这一行，totalRecords 会比真实节点数少，
+     * 实测 22751 条记录的会话翻完全部页是 5508 个节点、totalRecords 却报 5507。
+     * 用 push() 而不是 nodes.push()：push 内部判 `typeof node.seq === 'number'`。
+     * 这里 seq 一定有限 —— 进 calls 的唯一入口是上面的 `typeof record.seq === 'number'`
+     * 闸门（seq 为 null 就 continue 了），且 JSON.parse 产不出 NaN/Infinity，所以 push() 必定真的入数组，
+     * 不会出现「计了数却没入数组」的反向偏差。 */
+    totalRecords += 1
+    push(node)
   }
 
   nodes.sort((a, b) => a.seq - b.seq)
