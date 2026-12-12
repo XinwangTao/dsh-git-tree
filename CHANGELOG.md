@@ -2,6 +2,40 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.57.0] - 2026-12-12
+
+这一版修一个**只在搜索时现形**的表述缺陷：会话列表的计数写成 `显示 {shown} / 共 {total} 个`，把**过滤后的行数**和**过滤前的目录总数**拼进了同一句话。真实浏览器实测搜「持续迭代」命中 1 行，屏幕写 `显示 1 / 共 1077 个` —— 读起来像「一共 1077 个匹配」。Host 的 `total` 口径本身是对的（协议写明是「扫到的会话目录总数」，搜索不缩小它是有意为之），**错的是客户端把两个不同口径的数字塞进一个没有名词的句式**。
+
+### Added
+
+- **`client.js` 新增文案 `sessionsShownSearch`**：zh `显示 {shown} 个匹配 / 共 {total} 个会话` / en `showing {shown} matches of {total} sessions`。**「匹配」与「会话」两个名词各管一个数字**，读者不会把 1077 读成匹配数。
+- **新增函数 `sessionsCountText(shown, total, searching, lang)`**：计数文案的唯一入口。`searching === true` 走新键，否则逐字沿用 `sessionsShown`（不搜索时 `200 < 1077` 的含义是「只发了前 200 个」，原句是准的）。只认布尔 `true`，缺省不改变任何旧行为。
+- **新增函数 `sessionsMoreLabel(searching, lang)` + 文案 `sessionsLoadMoreSearch`**：zh `加载更多匹配的会话` / en `Load more matching sessions`。搜索态请示的是「还有更多匹配行」，不是「更早的会话」。
+- **空态新增第四种 `emptyMatch`**（文案 `sessionsEmptySearch`：zh `没有匹配的会话` / en `No sessions match`）：库里有 N 个会话、只是没有一个匹配，此时说「没有会话」既不对、又与上一行的「共 N 个会话」打架。
+
+### Changed
+
+- 计数行仍挂在同一个 `data-gt="sessions-count"` 的 `span` 上，**DOM 层级未变**；变的只是这个 `span` 里的文字来源。
+- `sessionsEmptyNotice(info, lang, searching)` 多一个参数：`rootAbsent` → `missing` → `searching` → `empty` 的优先级顺序不变，**新状态排在最后一位**，旧两种状态一个都不受影响。
+- 翻页按钮只在**搜索态**换文案：zh 由 `加载更早的会话` 变 `加载更多匹配的会话`。**按钮出不出现仍由 `hasMore` 一处决定，判据没动。**
+- 搜索态判据取 `sessQuery`（Host 真的收到了 `q`），不是「输入框里有字」——防抖期间列表还没过滤，文案不能提前改口；清空搜索时也跟着回到「不搜索」的说法。
+- **只改客户端**：`index.js` / `scripts/*` / `package.json` / `README.md` / `docs/APPS.md` 一行未动，**API 无变化**。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`（扫描 40 个文件，0 条命中），exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据全 PASS，`RESULT=passed`（失败 0 条 / 警告 0 条），exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 63 节后重跑仍全绿）。
+- 结构自检：`[1.57.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含「两个数字放在一句话里」（两条 `node -e`，各 exit 0）。
+- **只读核对实现，不改代码**：`sessionsCountText` / `sessionsMoreLabel` / `sessionsEmptyNotice` 的 `searching === true` 判据、`sessSearching` 取自 `sessQuery`、`data-gt="sessions-count"` 都写在 `client.js`，本版只按它们改文档。
+- **不在本节验证范围内**：client 372（+7，断言编号 366–372）、四场景真浏览器实测、以及两次回退验证（去掉计数换文案 → 367/368/369 三条红；去掉翻页文案分支 → 369/371 两条红）都是**实现方声明的数字**，本节不代为背书；**按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`**。
+
+### 已知限制
+
+- **API 的 `total` 口径未变**：仍是「扫到的会话目录总数」，不随 `q` 缩小 —— 本版只改客户端的展示，不改协议。换别的客户端读同一份响应时，仍要自己给两个数字配名词。
+- **翻页按钮的判据未变**：仍只看 `hasMore`，本版只改搜索态的文案。真 Host 在 >200 个匹配时确实能翻出下一批，**藏起按钮才是 bug**。
+- **搜索没命中的空态是新增的第四种**（`emptyMatch`）：`rootAbsent` / `missing` 仍优先于它 —— 目录不存在或读不到时，说的还是那两件事。
+
 ## [1.56.0] - 2026-12-12
 
 这一版修一个**只在 1/14 的排序键上发作**的缺陷：会话列表的计数后缀 `sessNullCount` 只数 `s.burn` 是不是有限数，却摆在「当前排序」那句话的后面。用户按 `toolEvenness` 排序时，该键为 `null` 的行沉到末尾，**后缀一个字都没有** —— 它们就在列表最后，界面却什么也没说。
