@@ -2,6 +2,39 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.75.0] - 2026-12-12
+
+**加一条用 ρ 量不到的判据：切换排序键后，用户看到的是不是同一份列表。** 15 个键两两比前 20 名 id 集合，实测 **5 个键判 `dup`**：`compactions` 与 `pressure` **前 20 名完全相同（20/20）** —— 用户在这两个选项之间切换，看到的是**一字不差的同一份列表**；`burn` 与 `toolCalls`（18/20）、`records` 与 `burn`（17/20）同理。而 `collinear` 只按 |ρ| 标出前一对，**ρ 量的是值的单调相关，用户看的是列表 —— 这两件事不是一回事**：`mtime` 与 `compactions` 的 ρ 只有 0.15，前 20 名却重叠 **15/20**（因为 `compactions` 96% 是 0，相等值下按 `mtime` 降序做次级排序，前段其实由时间决定）。
+
+### Added
+
+- **`scripts/audit-sort-keys.mjs` 新增「前 20 名重叠」判据**：对每个键调用一次 `/git-tree/sessions?limit=<n>&sort=<key>&order=desc`，取前 `OVERLAP_ROWS = 20` 个 id；与其它 14 个键逐一算交集，取最大者。`topOverlap / 20 >= OVERLAP_DUP_RATIO (0.8)` → `dup`，否则 `ok`；有值会话凑不满 20 个 → `n/a`（**不拿 3 个样本硬比 20 个位置**）。
+- **新增 `--skip-overlap` 开关**：该判据要按 15 个键各排一次（本机约 40 秒），慢环境可跳过；**跳过时 `summary.overlapLine` 为 `null`，其余输出一字不变**。
+- **表格新增三列** `前20重叠` / `与谁重叠` / `重叠判定`，与既有 `前10判定`、`max|ρ|` 并排 —— **不替换** `verdict`，也**不替换** `topVerdict`。
+- **`--self-test` 从 12 条扩到 15 条**：⑬ 两个键前 20 名 id 完全相同 → 都判 `dup`；⑭ 完全不同 → `ok`（防「只要重叠就算」，那会让 105 对全报）；⑮ 凑不满 20 个 → `n/a`。
+
+### Changed
+
+- **`fetchSessions(limit)` 增加第二个参数 `sortKey`**：传了就拼 `&sort=<key>&order=desc`，不传与原来逐字节一致（现有调用方无需改动）。
+- **`summarize(rows)` 增加可选第二参数 `overlaps`**：不传（或传 `null`）时 `summary` 里**不出现** `overlapCounts` / `dup` / `overlapLine`，原有 12 条自测行为不变。
+- **`dup` 进 `summary.redundant` 并集**：理由与 `collinear` 不同但处方相同 —— 用户切过去看到同一份列表，**这个选项没有带来新视角**。
+- **修掉 4 处硬编码的「12 条断言」**（文件头、节标题、函数注释、运行输出），运行输出改成不写死条数。
+
+### Verified
+
+- `node scripts/audit-sort-keys.mjs --self-test` → **15/15 通过**，exit 0。
+- `node scripts/audit-sort-keys.mjs` → 汇总 `前 20 名重叠判据：ok 10 / 重复 dup 5 / n/a 0`，exit 0。
+- **回退验证（两条，各红 1 条）**：① `OVERLAP_DUP_RATIO = 0.8` → `0` 时 ⑭ 变红（0/20 被判 `dup`）；② 同时破坏两处「凑不满」判断 → ⑮ 变红（`3/20` 被判 `ok`）。还原后 sha256 一致、15/15 复绿。
+- `node test/logic.mjs` → `PASS extras 392/392`；`node test/apps-host.mjs` → **392 ok / 0 FAIL**；`fresh` 31 ok；`examples` 34 ok。
+- `node scripts/docs-check.mjs` → `RESULT=passed`；`node scripts/check-doc-refs.mjs` → 三类全绿；`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`；`node scripts/pii-scan.mjs` → `PII clean`。
+- **本版只改 `scripts/audit-sort-keys.mjs` 与 `package.json`**，`index.js` / `client.js` / `test/*` 一个字未动 —— 所以 `verdict` 与 `topVerdict` 的既有结论不变。
+
+### 已知限制
+
+1. **`dup` 的阈值 0.8（16/20）是从当前数据定的**，不是理论推导；`mtime`~`compactions` 的 15/20 = 0.75 **落在阈值之下、判 `ok`** —— 它确实是「前段被次级排序带偏」的缺陷，但重叠度不够报警，**这条判据漏报它**。
+2. **判据要额外发 15 次请求**（本机约 40 秒），且**每次请求的样本可能因会话写入而略有不同**（`mtime` 会漂移）；`total` 从 1172 到 1173 这样的变动会让某几对重叠数在 ±1 之间抖动。**稳定的结论是「20/20 与 17~18/20 这两个量级」，不要拿某一个具体数字当基准。**
+3. **`--json` 输出里 `dup` 字段只在跑过 overlap 时出现**；`--skip-overlap` 时相关字段为 `null`，解析方需判空。
+
 ## [1.74.0] - 2026-12-12
 
 **上一版的结论被实测推翻，这一版按测量结果改回来。** v1.73.0 说 `toolEvenness` 的前 10 名「原始 entropy 本来就几乎相同」，所以「提高精度没用」。**真去量了原始值，结论相反**：前 10 名的原始值 `0.8157656084` / `0.8202665795` / `0.7929921734` / `0.7927156490` / `0.7940890276` —— **10 个值互不相同**，最小差 **0.00028**。2 位只能分辨 0.01、3 位 0.001，**0.00028 需要 4 位**。改成 4 位后，本机 200 个会话里 **68 个有值会话 68 个不同取值**，众数只出现 1 次（**1.5%**）。

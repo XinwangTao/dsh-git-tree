@@ -83,7 +83,7 @@
  *   node scripts/audit-sort-keys.mjs              终端表格（默认 200 个样本）
  *   node scripts/audit-sort-keys.mjs --limit 50   只看前 50 个
  *   node scripts/audit-sort-keys.mjs --json       机器可读（合法 JSON，不含表格）
- *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 12 条断言（不读磁盘、不连 Host）
+ *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 15 条断言（不读磁盘、不连 Host）
  *   node scripts/audit-sort-keys.mjs --help
  *
  * 退出码：0 = 正常（self-test 全过 / 普查跑完）；1 = self-test 有断言失败；
@@ -431,7 +431,60 @@ function analyze(samples, keys) {
  *  dense 也不算，理由同上（见文件头）：它只是一个中性观察（前 N 名有重复取值），
  *  脚本拿不到原始值，分不清「取整压平」与「本来就相等」，所以既不报警也不进并集。
  *  前 N 名那一维单独汇总在 topCounts / dense / topLine，不混进 counts —— 两列并排。 */
-function summarize(rows) {
+/** 前 20 名 id 重叠判据：与其它键的前 20 名列表重叠 >= 80%（16/20）就算 dup。
+ *  为什么不用 rho：rho 量的是「值的单调相关」，而用户切排序键时看到的是「列表」。
+ *  实测 mtime~compactions 的 rho 只有 0.15，但前 20 名重叠 15/20 —— 因为 compactions
+ *  96% 是 0，相等值下按 mtime 降序做次级排序，前段其实由时间决定。rho 看不出这件事。 */
+const OVERLAP_ROWS = 20
+const OVERLAP_DUP_RATIO = 0.8
+
+/** 两个 id 列表的交集大小。 */
+function overlapOf(a, b) {
+  const setB = new Set(b)
+  let n = 0
+  for (const id of a) if (setB.has(id)) n += 1
+  return n
+}
+
+/**
+ * 对每个键算出「与其它键的前 N 名 id 列表的最高重叠」。
+ * tops: Map<key, string[]>（已按该键降序排好的前 N 个 id）
+ * 返回 Map<key, { count, with, verdict, ratio }>
+ * 样本不足（任一键的前 N 名不足 N 个）时 verdict = 'n/a'。
+ */
+function overlapMatrix(tops, keys, n) {
+  const out = new Map()
+  for (const key of keys) {
+    const mine = tops.get(key) || []
+    if (mine.length < n) {
+      out.set(key, { count: null, with: null, ratio: null, verdict: 'n/a' })
+      continue
+    }
+    let best = -1
+    let bestWith = null
+    for (const other of keys) {
+      if (other === key) continue
+      const theirs = tops.get(other) || []
+      if (theirs.length < n) continue
+      const count = overlapOf(mine, theirs)
+      if (count > best) { best = count; bestWith = other }
+    }
+    if (best < 0) {
+      out.set(key, { count: null, with: null, ratio: null, verdict: 'n/a' })
+      continue
+    }
+    const ratio = best / n
+    out.set(key, {
+      count: best,
+      with: bestWith,
+      ratio,
+      verdict: ratio >= OVERLAP_DUP_RATIO ? 'dup' : 'ok',
+    })
+  }
+  return out
+}
+
+function summarize(rows, overlaps) {
   const counts = {
     ok: 0, collinear: 0, sparse: 0, 'scale-collapse': 0, degenerate: 0, 'low-coverage': 0,
   }
@@ -441,17 +494,32 @@ function summarize(rows) {
   const redundant = rows.filter((row) => REDUNDANT_VERDICTS.has(row.verdict)).map((row) => row.key)
   const sparse = rows.filter((row) => row.verdict === 'sparse').map((row) => row.key)
   const dense = rows.filter((row) => row.topVerdict === 'dense').map((row) => row.key)
+  /* overlap 是可选的：不传（或传 null）时 summary 里不出现 overlap 字段，
+   * 这样 --self-test 与「只想看 rho」的调用方行为不变。 */
+  const overlapCounts = { ok: 0, dup: 0, 'n/a': 0 }
+  const dup = []
+  if (Array.isArray(overlaps) && overlaps.length > 0) {
+    for (const item of overlaps) overlapCounts[item.verdict] += 1
+    for (const item of overlaps) if (item.verdict === 'dup') dup.push(item.key)
+  }
+  const hasOverlap = Array.isArray(overlaps) && overlaps.length > 0
   return {
     counts,
     topCounts,
+    overlapCounts,
     redundant,
     sparse,
     dense,
+    dup,
     line: rows.length + ' 个键：ok ' + counts.ok + ' / collinear ' + counts.collinear +
       ' / sparse ' + counts.sparse + ' / scale-collapse ' + counts['scale-collapse'] +
       ' / degenerate ' + counts.degenerate + ' / low-coverage ' + counts['low-coverage'],
     topLine: '前 ' + TOP_ROWS + ' 名判据：ok ' + topCounts.ok + ' / 重复 dense ' + topCounts.dense +
       ' / n/a ' + topCounts['n/a'],
+    overlapLine: hasOverlap
+      ? '前 ' + OVERLAP_ROWS + ' 名重叠判据：ok ' + overlapCounts.ok + ' / 重复 dup ' + overlapCounts.dup +
+        ' / n/a ' + overlapCounts['n/a']
+      : null,
   }
 }
 
@@ -480,7 +548,8 @@ function fmtRatio(v) { return v === null ? 'n/a' : v.toFixed(4) }
 function printTable(rows, meta) {
   const head = [
     '键', '覆盖', '取值', '众数', '众数值', 'M+1', 'M+1/M',
-    '前10不同', '上限', '前10/上限', '前10判定', 'max|ρ|', '与之最相关', '判定',
+    '前10不同', '上限', '前10/上限', '前10判定', 'max|ρ|', '与之最相关',
+    '前20重叠', '与谁重叠', '重叠判定', '判定',
   ]
   const body = rows.map((row) => [
     row.key,
@@ -496,6 +565,9 @@ function printTable(rows, meta) {
     row.topVerdict,
     fmtRho(row.maxRho),
     row.maxRhoWith === null ? 'n/a' : row.maxRhoWith,
+    row.topOverlap === undefined || row.topOverlap === null ? 'n/a' : String(row.topOverlap),
+    row.topOverlapWith === undefined || row.topOverlapWith === null ? 'n/a' : row.topOverlapWith,
+    row.overlapVerdict === undefined || row.overlapVerdict === null ? 'n/a' : row.overlapVerdict,
     row.verdict,
   ])
   const widths = head.map((h, i) => Math.max(h.length, ...body.map((r) => r[i].length)))
@@ -520,9 +592,15 @@ function printTable(rows, meta) {
     ', 不同取值)，ratio = 前 ' + TOP_ROWS + ' 行不同取值数 / cap；ratio < ' + TOP_DENSE_RATIO +
     ' 记为 dense（前 ' + TOP_ROWS + ' 名有重复取值；中性观察，不是缺陷）' +
     '；有值样本 < ' + TOP_ROWS + ' 个时 n/a')
+  if (meta.summary.overlapLine) {
+    console.log('  前 ' + OVERLAP_ROWS + ' 名重叠判据（独立维度）：与其它键前 ' + OVERLAP_ROWS +
+      ' 名 id 列表重叠 >= ' + (OVERLAP_DUP_RATIO * 100) + '% 记为 dup —— 用户切换排序键看到的是同一份列表' +
+      '；rho 量不到这件事（rho 量值的相关，用户看的是列表）')
+  }
   console.log('')
   console.log('  ' + meta.summary.line)
   console.log('  ' + meta.summary.topLine)
+  if (meta.summary.overlapLine) console.log('  ' + meta.summary.overlapLine)
   if (meta.summary.sparse.length > 0) {
     console.log('  真实低频（sparse，不是刻度问题，什么都不用改）：' + meta.summary.sparse.join('、'))
   }
@@ -535,6 +613,16 @@ function printTable(rows, meta) {
       ' 个 → ' + detail.join('、'))
   } else {
     console.log('  前 ' + TOP_ROWS + ' 名重复（dense，仅供参考，不是缺陷）：0 个（前 ' + TOP_ROWS + ' 名都分得开）')
+  }
+  if (meta.summary.dup && meta.summary.dup.length > 0) {
+    const detail = meta.summary.dup.map((key) => {
+      const row = rows.find((r) => r.key === key)
+      return key + '（' + row.topOverlap + '/' + OVERLAP_ROWS + ' 与 ' + row.topOverlapWith + '）'
+    })
+    console.log('  前 ' + OVERLAP_ROWS + ' 名重叠（dup，切换后看到同一份列表）：' + meta.summary.dup.length +
+      ' 个 → ' + detail.join('、'))
+  } else if (meta.summary.overlapLine) {
+    console.log('  前 ' + OVERLAP_ROWS + ' 名重叠（dup）：0 个（各键的头部列表都不同）')
   }
   if (meta.summary.redundant.length > 0) {
     console.log('  没有独立信息的键（' + meta.summary.redundant.length + ' 个，' +
@@ -553,7 +641,7 @@ function printTable(rows, meta) {
 /* ---------- 真实数据：起假 ctx，拿 Host 的 /sessions ---------- */
 
 /** 与 scripts/verify-history-real.mjs 同一套手法：假 ctx 只实现注册路由必需的三个口子。 */
-async function fetchSessions(limit) {
+async function fetchSessions(limit, sortKey) {
   const mod = await import(pathToFileURL(join(REPO, 'index.js')).href)
   if (typeof mod.resetSessionsCache === 'function') mod.resetSessionsCache()
 
@@ -565,7 +653,7 @@ async function fetchSessions(limit) {
   }
   mod.apply(ctx)
 
-  const path = '/git-tree/sessions?limit=' + limit
+  const path = '/git-tree/sessions?limit=' + limit + (sortKey ? '&sort=' + sortKey + '&order=desc' : '')
   const route = routes.find((r) => {
     if (r.path === '/git-tree/sessions') return true
     if (r.kind === 'prefix' && path.startsWith(r.path)) return true
@@ -610,7 +698,7 @@ async function fetchSessions(limit) {
   }
 }
 
-/* ---------- self-test：内联 fixture，12 条断言 ---------- */
+/* ---------- self-test：内联 fixture，15 条断言 ---------- */
 
 /** 用「键 -> 一列值」的列式 fixture 造样本行；行长 = 最长那一列（旧的 8 条断言用 10 行，新加的 3 条用 20 行）。 */
 function fixture(columns) {
@@ -628,7 +716,7 @@ function rowOf(result, key) {
   return result.rows.find((row) => row.key === key)
 }
 
-/** 12 条断言，全部只看 analyze() / summarize() 的输出 —— 不读磁盘、不连 Host。 */
+/** 15 条断言，只看 analyze() / summarize() / overlapMatrix() 的输出 —— 不读磁盘、不连 Host。 */
 function runSelfTest() {
   let pass = 0
   let fail = 0
@@ -638,7 +726,7 @@ function runSelfTest() {
     console.log('  ' + (cond ? 'PASS' : 'FAIL') + '  ' + label + (detail ? '  ' + detail : ''))
   }
   console.log('')
-  console.log('  self-test：12 条断言（内联 fixture，不读磁盘、不连 Host）')
+  console.log('  self-test：（内联 fixture，不读磁盘、不连 Host；条数以实际跑完为准）')
 
   /* ① 刻度塌缩检出：10 个值里 6 个是 1、3 个是 2（比值 3/6 = 0.5 >= 0.05）→ scale-collapse。
    *    陪跑键取完全同序，顺带验证 scale-collapse 压过 collinear（|rho| 会是 1）。
@@ -833,6 +921,38 @@ function runSelfTest() {
       ' dense=' + JSON.stringify(summary.dense) + ' redundant=' + JSON.stringify(summary.redundant))
   }
 
+  /* ⑬ 两个键的前 20 名 id 完全相同 → 都判 dup。
+   *    这条钉的是「用户切换排序键看到同一份列表」这个可感知事实。 */
+  {
+    const ids = Array.from({ length: 20 }, (_, i) => 's' + i)
+    const tops = new Map([['a', ids], ['b', ids.slice()]])
+    const m = overlapMatrix(tops, ['a', 'b'], 20)
+    check('⑬ 两个键前 20 名 id 完全相同 → 都判 dup（20/20 = 1.0 >= 0.8）',
+      m.get('a').verdict === 'dup' && m.get('b').verdict === 'dup' &&
+      m.get('a').count === 20 && m.get('a').with === 'b' && m.get('a').ratio === 1,
+      'a=' + JSON.stringify(m.get('a')) + ' b=' + JSON.stringify(m.get('b')))
+  }
+
+  /* ⑭ 两个键前 20 名完全不同 → ok（不能因为「有个别的键」就报警）。
+   *    这条防的是把 dup 写成「只要重叠就算」，那会让 105 对全报。 */
+  {
+    const a = Array.from({ length: 20 }, (_, i) => 'a' + i)
+    const b = Array.from({ length: 20 }, (_, i) => 'b' + i)
+    const m = overlapMatrix(new Map([['a', a], ['b', b]]), ['a', 'b'], 20)
+    check('⑭ 两个键前 20 名 id 完全不同 → ok（重叠 0/20 = 0 < 0.8）',
+      m.get('a').verdict === 'ok' && m.get('a').count === 0 && m.get('a').ratio === 0,
+      'a=' + JSON.stringify(m.get('a')))
+  }
+
+  /* ⑮ 有值会话不足 20 个 → n/a（不拿 10 个样本去比 20 个位置）。 */
+  {
+    const short = ['x1', 'x2', 'x3']
+    const m = overlapMatrix(new Map([['a', short], ['b', short.slice()]]), ['a', 'b'], 20)
+    check('⑮ 前 20 名凑不满 → n/a（不拿 3 个样本硬比）',
+      m.get('a').verdict === 'n/a' && m.get('a').count === null && m.get('a').ratio === null,
+      'a=' + JSON.stringify(m.get('a')))
+  }
+
   console.log('')
   console.log('  self-test：' + pass + '/' + (pass + fail) + ' 通过' + (fail === 0 ? '' : '（' + fail + ' 条失败）'))
   return fail === 0
@@ -850,7 +970,8 @@ function usage() {
 选项：
   --limit <n>    样本数上限（默认 ${DEFAULT_LIMIT}，与 Host 的 SESSIONS_LIMIT 一致；上限 ${DEFAULT_LIMIT}）
   --json         输出 JSON（合法 JSON，不含表格）
-  --self-test    用内联 fixture 跑 12 条断言（不读磁盘、不连 Host）
+  --self-test    用内联 fixture 跑 15 条断言（不读磁盘、不连 Host）
+  --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 15 个键各排一次，约 40 秒）
   --help         显示本说明
 
 判据（改动等于改判据）：
@@ -885,12 +1006,13 @@ function usage() {
 }
 
 function parseArgs(argv) {
-  const options = { limit: DEFAULT_LIMIT, json: false, selfTest: false, help: false }
+  const options = { limit: DEFAULT_LIMIT, json: false, selfTest: false, help: false, skipOverlap: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--json') { options.json = true; continue }
     if (arg === '--self-test') { options.selfTest = true; continue }
     if (arg === '--help' || arg === '-h') { options.help = true; continue }
+    if (arg === '--skip-overlap') { options.skipOverlap = true; continue }
     if (arg === '--limit') {
       const raw = argv[i + 1]
       const value = Number(raw)
@@ -933,7 +1055,30 @@ async function main() {
   }
   const { sampleSize, rows } = analyze(fetched.samples, SORT_KEYS)
   const ordered = orderRows(rows)
-  const summary = summarize(ordered)
+
+  /* 前 N 名重叠：需要按每个键各排一次（15 次 GET），拿前 OVERLAP_ROWS 个 id。
+   * 这条判据量的是「用户切换排序键时看到的是不是同一份列表」，rho 量不到这件事。
+   * --skip-overlap 可以跳过（慢启动场景）。 */
+  let overlaps = null
+  if (!options.skipOverlap) {
+    const tops = new Map()
+    const want = Math.max(OVERLAP_ROWS, options.limit)
+    for (const key of SORT_KEYS) {
+      const one = await fetchSessions(want, key)
+      tops.set(key, one.samples.slice(0, OVERLAP_ROWS).map((s) => String(s.id)))
+    }
+    const matrix = overlapMatrix(tops, SORT_KEYS, OVERLAP_ROWS)
+    overlaps = SORT_KEYS.map((key) => ({ key, ...matrix.get(key) }))
+    for (const row of ordered) {
+      const o = matrix.get(row.key)
+      row.topOverlap = o.count
+      row.topOverlapWith = o.with
+      row.topOverlapRatio = o.ratio
+      row.overlapVerdict = o.verdict
+    }
+  }
+
+  const summary = summarize(ordered, overlaps)
   const meta = {
     sampleSize,
     root: fetched.root,
