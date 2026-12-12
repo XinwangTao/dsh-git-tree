@@ -285,6 +285,10 @@
        * 过半数但不是同一份列表（对比 burn / records / toolCalls 的 16~17/20），
        * 所以写「部分」，既不夸成「同序」也不说成「完全不同」。 */
       sessionsSortCallsPerTurn: '每轮调用（部分同序）',
+      /* 这个会话被 LLM 重试过几次（llm/retry 事件条数）：只描述次数，不判好坏 ——
+       * 重试多可能是网络抖动，也可能是超长任务被迫重来，绝不写「稳定性 / 失败率」。
+       * 4 个字；同 395 那条尺子（按实测最长 en 25 / zh 11 钉住，不再按像素折算）。 */
+      sessionsSortLlmRetries: '重试次数',
       /* 调用间隔变异系数（3 位小数）：也只描述、不评价 —— 波动大不代表坏
        * （先想很久再连着做，是正常的阵发式工作方式），所以绝不用「规律性」「节奏感」
        * 「稳定性」这类词。与「工具密度趋势（方向）」区分：那个问方向，这个问波动大小。 */
@@ -662,6 +666,8 @@
        * "(partly same)" is measured: top-20 overlap with burn is 12/20 — over half, but not
        * the same list (burn / records / toolCalls are at 16-17/20). Say "partly", not "same". */
       sessionsSortCallsPerTurn: 'Calls/turn (partly same)',
+      // Count of llm/retry events only: no verdict (retries can be jitter, not a bad session).
+      sessionsSortLlmRetries: 'LLM retries',
       // Same caliber as zh: spread only, no verdict (bursty calls can be exactly right).
       sessionsSortCallGapCv: 'call gap variability',
       sessionsLoading: 'Loading…',
@@ -959,7 +965,12 @@
    * 显式分支（null 排末尾），/sessions 清单也带这个值 —— 客户端少一条 = 行上有数字、下拉框
    * 不给入口（v1.19.0 的反面缺陷，本仓库已记过多次）。位置与 Host 逐字一致：插在 callGapCv
    * 之前，不挪走 373 号用例的现场锚点（列表最后一个键仍是 callGapCv）。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'callGapCv'];
+  /* llmRetries 也必须在这份表里（v1.79.0）：Host 已经把它列进 SESSION_SORT_KEYS
+   * （index.js），sortValue 有显式分支（null 排末尾）—— 客户端少一条 = Host 能按它排、
+   * 界面却不给入口（v1.19.0 的反面缺陷，本仓库已记过多次）。
+   * 位置与 Host 逐字一致：插在 callsPerTurn 之后、callGapCv 之前（列表最后一个键仍是
+   * callGapCv，373 号用例的现场锚点不动）。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -993,6 +1004,10 @@
      * 有多少件事）是两个方向完全不同的量，别混。只描述次数 —— **调用多不代表好**
      * （可能是反复试错），所以绝不用「效率 / 积极度 / 勤奋」这类评价词。 */
     callsPerTurn: 'sessionsSortCallsPerTurn',
+    /* 会话被 LLM 重试过几次（llm/retry 事件条数）：只描述次数、不判好坏 ——
+     * 重试多可能是网络抖动，也可能是超长任务被迫重来，不代表这个会话「差」，
+     * 所以绝不用「稳定性 / 可靠性 / 失败率」这类词。 */
+    llmRetries: 'sessionsSortLlmRetries',
     /* 调用间隔变异系数：也只描述、不评价 —— 波动大可能正是「先想很久再连着做」，
      * 那是正常的工作方式，所以绝不用「规律性 / 节奏感 / 稳定性」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
@@ -1769,9 +1784,9 @@
    *
    * 只有六个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
    * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn）。
-   * 其余 9 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
-   * toolEvenness / callDensityTrend）在行上都有各自的固定格，返回空串 = 不额外渲染，
-   * 行 DOM 与 v1.51.0 完全一致。
+   * 其余 10 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
+   * toolEvenness / callDensityTrend / llmRetries）在行上都不额外渲染（前九个各有固定格，
+   * llmRetries 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
    * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
    * ⚠️ 但上面「也不画 0」有**三个例外**——它们都是「量出来的 0」（有效观测），必须上屏，

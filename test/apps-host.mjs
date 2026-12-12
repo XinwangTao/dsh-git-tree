@@ -3489,6 +3489,121 @@ ok('retries 是顶层追加键，session 对象里没有；calls / turns / dispa
   && Object.prototype.hasOwnProperty.call(retryTwo.body, 'rhythm'),
   JSON.stringify({ keys: Object.keys(retryTwo.body).sort().join(',') }))
 
+/* ===== 第 16 个排序键 llmRetries（v1.80.0）：每会话 LLM 重试次数 =====
+ * 准入条件：本机 60 个真实会话实测每会话重试次数有 7 种取值（0/1/2/4/6/14/26），非零占 38.3%，
+ * 不是「全 0 的伪指标」。口径极简：**llm/retry 事件条数**，不看失败严重性、不设阈值。
+ * 这里钉三件事（第 2 条最重要）：
+ *   ① 条数真的被统计（含没有 failure.code 的重试 —— 只数事件，不靠 code）
+ *   ② **0 与 null 严格分开**：读到文件但 0 条 = 0；读不到 / 解压失败 / 空目录 = null
+ *   ③ 排序可用：sort=llmRetries 降序按值排，null 一律末尾（升序也在末尾）
+ * fixture 故意混入 rc-broken（魔数在、帧坏 → 解压失败）—— 这是「读不到」的真实形状之一。 */
+const RCNT_ROOT = join(FIXTURE_DIR, 'sessions-retrycount')
+const RCNT_PROJECT = join(RCNT_ROOT, '--retrycount-project--')
+/** 一条 llm/retry：code 缺省时 data.failure 整个不写（模拟「重试了但没记原因」）。 */
+const rcRetry = (seq, code) => ({
+  type: 'llm/retry', seq, time: 1000 + seq,
+  data: code ? { retry: 1, maxRetries: 4, failure: { code } } : { retry: 1, maxRetries: 4 },
+})
+const rcPlain = (n) => Array.from({ length: n }, (_, i) => ({ type: 'step/start', seq: 100 + i, time: 2000 + i }))
+mkdirSync(RCNT_PROJECT, { recursive: true })
+// 3 条重试（其中一条没有 failure.code）→ 仍然必须数到 3
+writePlainSession(join(RCNT_PROJECT, 'rc-three'), [
+  { type: 'session', version: 4 },
+  { type: 'tool/call', seq: 1, data: { name: 'pwsh' } },
+  rcRetry(2, 'TRANSPORT'), rcRetry(3, 'SERVER'), rcRetry(4, null),
+  ...rcPlain(2),
+], new Date(NOW - 4000))
+// 7 条重试（真实数据里出现过 6 / 14 / 26 这些档；这里取 7 便于断言）
+writePlainSession(join(RCNT_PROJECT, 'rc-seven'), [
+  { type: 'session', version: 4 },
+  rcRetry(2, 'TRANSPORT'), rcRetry(3, 'TRANSPORT'), rcRetry(4, 'TRANSPORT'),
+  rcRetry(5, 'SERVER'), rcRetry(6, 'SERVER'),
+  rcRetry(7, 'TIMEOUT'), rcRetry(8, null),
+], new Date(NOW - 3000))
+// 读到了、但一条 llm/retry 都没有 → **真实的 0**，不是 null
+writePlainSession(join(RCNT_PROJECT, 'rc-zero'), [
+  { type: 'session', version: 4 },
+  { type: 'tool/call', seq: 1, data: { name: 'grep' } },
+  ...rcPlain(6),
+], new Date(NOW - 2000))
+// 空目录 → 没有可读文件 → null（没量到 ≠ 0 次重试）
+mkdirSync(join(RCNT_PROJECT, 'rc-empty'), { recursive: true })
+utimesSync(join(RCNT_PROJECT, 'rc-empty'), new Date(NOW - 1000), new Date(NOW - 1000))
+// 魔数在、帧坏 → feedZstd 解不出来 → null（**不许**因为「扫过这个目录」就报 0）
+mkdirSync(join(RCNT_PROJECT, 'rc-broken'), { recursive: true })
+writeFileSync(join(RCNT_PROJECT, 'rc-broken', 'session.v4.jsonl.zstd'),
+  Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('not-a-frame-at-all')]))
+utimesSync(join(RCNT_PROJECT, 'rc-broken'), new Date(NOW), new Date(NOW))
+process.env.GITTREE_SESSIONS_ROOT = RCNT_ROOT
+mod.resetSessionsCache()
+
+const rcRes = await call('/git-tree/sessions?sort=llmRetries&order=desc')
+const rcRows = (rcRes.body || {}).sessions || []
+const rcById = Object.fromEntries(rcRows.map(s => [s.id, s]))
+const rcDescIds = rcRows.map(s => s.id)
+
+// L1) 字段契约：每一行都**有**这个键（不是 undefined），类型只允许 number|null，且必须是整数
+ok('每行都有 llmRetries(number|null) 键，且只可能是整数（重试次数没有小数）',
+  rcRows.length === 5
+  && rcRows.every(s => Object.prototype.hasOwnProperty.call(s, 'llmRetries')
+    && (s.llmRetries === null || typeof s.llmRetries === 'number'))
+  && rcRows.every(s => s.llmRetries === null || Number.isInteger(s.llmRetries)),
+  JSON.stringify(rcRows.map(s => s.id + ':' + s.llmRetries)))
+
+// L2) 条数真的被统计：3 条 / 7 条，且**不看 failure.code**（rc-three 里有一条没有 code）
+ok('llmRetries 真的按 llm/retry 条数统计：rc-three=3、rc-seven=7（缺 failure.code 的那条也算）',
+  (rcById['rc-three'] || {}).llmRetries === 3
+  && (rcById['rc-seven'] || {}).llmRetries === 7,
+  JSON.stringify({ three: rcById['rc-three'], seven: rcById['rc-seven'] }))
+
+// L3) ⚠️ 0 与 null 严格分开（这条钉的是「绝不伪造 0」）：
+//     读到文件但 0 条重试 → 0（Object.is 排除 -0）；空目录 / 坏 zstd 帧 → null
+ok('0 与 null 分开：rc-zero === 0（真实零，不是 null）；rc-empty / rc-broken 都是 null',
+  Object.is((rcById['rc-zero'] || {}).llmRetries, 0)
+  && (rcById['rc-zero'] || {}).llmRetries !== null
+  && (rcById['rc-empty'] || {}).llmRetries === null
+  && (rcById['rc-broken'] || {}).llmRetries === null,
+  JSON.stringify({ zero: rcById['rc-zero'], empty: rcById['rc-empty'], broken: rcById['rc-broken'] }))
+
+// L4) 排序可用（降序）：7 → 3 → 0，两个 null 在末尾 —— 且没有被回落成默认 burn 排序
+ok('sort=llmRetries&order=desc：7 → 3 → 0 → null → null（真按这个键排，null 末尾）',
+  rcRes.status === 200
+  && rcDescIds.slice(0, 3).join(',') === 'rc-seven,rc-three,rc-zero'
+  && rcDescIds.slice(3).every(id => (rcById[id] || {}).llmRetries === null)
+  && rcDescIds.length === 5,
+  rcDescIds.join(','))
+
+// L5) 升序时 null 仍在末尾（不能被当成 0 排到最前冒充「零重试」）
+const rcAsc = await call('/git-tree/sessions?sort=llmRetries&order=asc')
+const rcAscIds = ((rcAsc.body || {}).sessions || []).map(s => s.id)
+ok('sort=llmRetries&order=asc：0 → 3 → 7，null 仍在末尾',
+  rcAscIds.slice(0, 3).join(',') === 'rc-zero,rc-three,rc-seven'
+  && rcAscIds.slice(3).every(id => (rcById[id] || {}).llmRetries === null),
+  rcAscIds.join(','))
+
+// L6) /stats 与清单走同一份投影：llmRetries 不是只在清单里出现
+const rcStats = await call('/git-tree/stats?sessionId=rc-seven')
+ok('stats 的 session 里也有 llmRetries=7（与清单同一份 publicSession 投影）',
+  rcStats.status === 200 && (rcStats.body.session || {}).llmRetries === 7,
+  JSON.stringify({ status: rcStats.status, llmRetries: (rcStats.body.session || {}).llmRetries }))
+
+/* L7) 纯函数边界：**「一个文件都没读到」必须是 null，不是 0**。
+ * 真实盘上很难构造「所有文件都读不到」（空目录与坏帧都在 NO_STATS 那条路上，
+ * 走不到这个函数），所以直接钉函数契约 —— 有人把 readFiles 那一支删掉（永远返回
+ * codes.length）时，这条会红，而那正是「把失败伪装成 0」这个缺陷的唯一入口。 */
+const rcPure = [
+  mod.llmRetriesOf([], 1),            // 读到文件、0 条重试 → 0
+  mod.llmRetriesOf(['TRANSPORT', null, 'SERVER'], 2), // 3 条（code 缺失也算）
+  mod.llmRetriesOf([], 0),            // 一个文件都没读到 → null
+  mod.llmRetriesOf(['TRANSPORT'], 0), // 有 code 但没读到文件 → 仍是 null（没量到）
+  mod.llmRetriesOf(null, 1),          // 非数组 → null
+  mod.llmRetriesOf(undefined, 3),     // 非数组 → null
+]
+ok('llmRetriesOf 边界：读到文件 0 条=0；读到 3 条=3；**没读到文件（readFiles=0）一律 null**',
+  Object.is(rcPure[0], 0) && rcPure[1] === 3 && rcPure[2] === null && rcPure[3] === null
+  && rcPure[4] === null && rcPure[5] === null,
+  JSON.stringify(rcPure))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()

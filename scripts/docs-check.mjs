@@ -24,6 +24,8 @@
  *      路由判 FAIL；键暂判 WARN（升级条件写在第 6 类的注释里）。
  *   7. 文档里的「<script>.mjs --self-test」旁写的「N 条」必须与源码里的断言调用数一致。
  *      只 WARN：历史叙述「当时是 5 条」是合理的，但错数字必须出现在门禁输出里。
+ *   8. 文档里的「N 个排序键」必须等于 index.js 里 SESSION_SORT_KEYS 的真实条数。
+ *      只 WARN：文档里有大量历史口径（「本节保留 v1.66.0 的说法」），写旧数字是对的。
  *
  * ## 设计取舍：宁可少查一类，也不要假红
  * 本仓库有过「假红教人忽略闸门」的先例（见 README 的 CHANGELOG 闸门一段），所以：
@@ -541,6 +543,160 @@ eachLine((rel, lineNo, line) => {
   });
 });
 
+// [8] 排序键数：「N 个排序键」必须等于 index.js 里 SESSION_SORT_KEYS 的真实条数（只 WARN）
+/* 为什么单列一类：v1.80.0 把排序键从 15 个加到 16 个（新增 llmRetries），代码里两份键表都
+ * 同步了，文档里却还有 8 处写「15 个键」—— 前七类判据没有一类在看「到底有几个排序键」。
+ * 这是「加字段忘改文档」的第 N 次，与本文件开头那串「存在 != 准确」同型。
+ *
+ * 真实键数怎么拿：**不 spawn 子进程**，与第 7 类同一条路 —— 读 index.js 源码，越过
+ * const SESSION_SORT_KEYS = [ 之后按括号配对走到收尾的 ]，只认带引号的字符串字面量，
+ * 注释（行注释 / 块注释）与换行都跳过。数组里出现非字符串项（展开运算符、别的常量名、
+ * 模板字符串）就整条放弃 → 返回 null 并跳过：拿一个猜出来的数去比，会把正确的文档判成错，
+ * 那是本文件最忌讳的假红。
+ *
+ * 匹配规则（保守优先，宁漏勿误）：只在**同一行**同时出现
+ *   a) 计数：形如「15 个排序键」「排序键共 15 个」「十五个键」；且
+ *   b) 该行提及 排序 / sort / SESSION_SORT_KEYS
+ * 时才判，绝不跨行（一行写数字、下一行写「排序」是正常排版）。以下情形直接跳过：
+ *   - 行内含 dsh-git-tree: / dsh.gittree. 键字面量或 localStorage：那种「N 个键」是
+ *     隐私段的 localStorage 键数（第 6b 类的地盘），且键名 sort.v1 自带 sort，极易串味；
+ *   - 计数前紧挨「其余 / 其它 / 其他 / 另有 / 剩下 / 剩余」（以及与它们等价的写法）：
+ *     说的是子集，不是总数（例：「与其它 15 个键的最高 Spearman」）。
+ *
+ * 历史叙述豁免：**同一行带版本号（如 v1.66.0）就跳过**。文档里「本节保留 v1.66.0 的口径」
+ * 「15 个键里判 dense 的只有 toolEvenness」这类历史口径写 15 是对的。只认版本号这一条：
+ * 「当时 / 本节」这类词在同时讲现状的句子里也常出现，拿它豁免会把真错误一起放过。
+ *
+ * 只 WARN 不 FAIL：修法在文档（不在本文件），判红会逼人先关闸门 —— 与文件开头
+ * 「宁可少查一类，也不要假红」一致；而且历史口径永远存在，这类数字天生要人读上下文。 */
+const HOST_SRC = (() => {
+  try {
+    return readFileSync(join(REPO_ROOT, "index.js"), "utf8");
+  } catch (err) {
+    return "";
+  }
+})();
+
+/** index.js 里 SESSION_SORT_KEYS 的键名数组；解析不动（非字符串项 / 结构不认识）返回 null。 */
+function sessionSortKeysOf(source) {
+  const opening = /(?:const|let|var)\s+SESSION_SORT_KEYS\s*=\s*\[/.exec(source);
+  if (!opening) return null;
+  const keys = [];
+  let index = opening.index + opening[0].length; // 越过左方括号
+  while (index < source.length) {
+    const char = source[index];
+    if (char === "/" && source[index + 1] === "/") {
+      const end = source.indexOf("\n", index);
+      if (end < 0) return null;
+      index = end + 1;
+      continue;
+    }
+    if (char === "/" && source[index + 1] === "*") {
+      const end = source.indexOf("*/", index + 2);
+      if (end < 0) return null;
+      index = end + 2;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      const quote = char;
+      let end = index + 1;
+      let text = "";
+      while (end < source.length && source[end] !== quote) {
+        if (source[end] === "\\") {
+          text += source[end + 1] ?? "";
+          end += 2;
+          continue;
+        }
+        if (source[end] === "\n") return null; // 字面量里换行：不是简单字符串，放弃
+        text += source[end];
+        end += 1;
+      }
+      if (end >= source.length) return null;
+      if (text.length === 0) return null;
+      keys.push(text);
+      index = end + 1;
+      continue;
+    }
+    if (char === "]") return keys.length > 0 ? keys : null;
+    if (char === "," || /\s/.test(char)) {
+      index += 1;
+      continue;
+    }
+    return null; // 展开运算符 / 标识符 / 数字 / 嵌套数组：不猜
+  }
+  return null;
+}
+
+const SESSION_SORT_KEYS_ACTUAL = sessionSortKeysOf(HOST_SRC);
+const SORT_KEY_COUNT = SESSION_SORT_KEYS_ACTUAL ? SESSION_SORT_KEYS_ACTUAL.length : null;
+const SORT_HINT_RE = /排序|SESSION_SORT_KEYS|\bsort\b/i;
+const STORAGE_LITERAL_RE = /dsh-git-tree:|dsh\.gittree\.|localStorage/i;
+const HISTORY_VERSION_RE = /(?<![\d.])v?\d+\.\d+\.\d+(?![\d.])/;
+const SUBSET_QUALIFIER_RE = /(?:其余|其它|其他|另有|剩下|余下|剩余)\s*$/;
+const SORT_KEY_CLAIMS = [
+  // 「15 个排序键」「十五个排序键」
+  /([一二三四五六七八九十两]{1,3}|\d+)\s*个\s*排序键/g,
+  // 「排序键共 **15 个**」（「共」与数字之间夹 markdown 标记也认）
+  /排序键\s*(?:共|一共|总共|总共有)\s*[*_~]{0,4}\s*(\d+)\s*个/g,
+  // 「15 个键」（只在行内另提排序时才用得上，见上面的门）
+  /([一二三四五六七八九十两]{1,3}|\d+)\s*个\s*键/g,
+];
+
+/** 「十五」/「二十」这类两位中文数；认不出返回 null。 */
+function cnNumber(token) {
+  if (/^\d+$/.test(token)) return Number(token);
+  const digits = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  const chars = [...token];
+  const value = (char) => (Object.prototype.hasOwnProperty.call(digits, char) ? digits[char] : null);
+  if (chars.length === 1) return value(chars[0]);
+  if (chars.length === 2 && chars[1] === "十") {
+    const tens = value(chars[0]);
+    return tens === null || tens === 10 ? null : tens * 10;
+  }
+  if (chars.length === 2 && chars[0] === "十") {
+    const ones = value(chars[1]);
+    return ones === null || ones === 10 ? null : 10 + ones;
+  }
+  if (chars.length === 3 && chars[1] === "十") {
+    const tens = value(chars[0]);
+    const ones = value(chars[2]);
+    if (tens === null || tens === 10 || ones === null || ones === 10) return null;
+    return tens * 10 + ones;
+  }
+  return null;
+}
+
+if (SORT_KEY_COUNT !== null) {
+  eachLine((rel, lineNo, line) => {
+    if (!SORT_HINT_RE.test(line)) return; // 这一行没提排序，不归第 8 类管
+    if (STORAGE_LITERAL_RE.test(line)) return; // 隐私段的 localStorage 键数，见上方注释
+    if (HISTORY_VERSION_RE.test(line)) return; // 同一行带版本号 = 历史口径
+    const claims = [];
+    for (const pattern of SORT_KEY_CLAIMS) {
+      pattern.lastIndex = 0;
+      let hit;
+      while ((hit = pattern.exec(line)) !== null) {
+        const claimed = cnNumber(hit[1]);
+        if (claimed === null || claimed === 1) continue; // 「每加一个排序键」不是数量宣称，不判
+        if (SUBSET_QUALIFIER_RE.test(line.slice(0, hit.index))) continue; // 「其余 9 个排序键」是子集
+        claims.push({ text: hit[0].replace(/\s+/g, " ").trim(), value: claimed });
+      }
+    }
+    const wrong = claims.filter((claim) => claim.value !== SORT_KEY_COUNT);
+    if (wrong.length === 0) return;
+    warns.push({
+      section: 8,
+      file: rel,
+      line: lineNo,
+      msg: "文档说「" + wrong[0].text + "」，index.js 里 SESSION_SORT_KEYS 实际 " + SORT_KEY_COUNT + " 个",
+      detail: [
+        "该行出现的数量：" + claims.map((claim) => claim.value).join(" | "),
+        "若这是历史口径（旧版本的键数，不是现状），忽略即可；本类只 WARN",
+      ],
+    });
+  });
+}
+
 function displayWidth(text) {
   let width = 0;
   for (const char of text) width += /[\u3000-\u9fff\uff00-\uffef]/.test(char) ? 2 : 1;
@@ -548,11 +704,11 @@ function displayWidth(text) {
 }
 
 function header(index, title) {
-  const head = "[" + index + "/7] " + title;
+  const head = "[" + index + "/8] " + title;
   return "  " + head + " " + ".".repeat(Math.max(2, 30 - displayWidth(head)));
 }
 
-const TITLES = ["", "npm script 引用", "文件路径引用", "npm test 组成描述", "版本号", "能力承诺", "隐私清单", "自测条数"];
+const TITLES = ["", "npm script 引用", "文件路径引用", "npm test 组成描述", "版本号", "能力承诺", "隐私清单", "自测条数", "排序键数"];
 
 function report(index, entries, failCount, warnCount) {
   let status = "PASS";
@@ -572,7 +728,7 @@ const warnTotal = warns.length;
 console.log("=== 文档一致性检查 ===");
 console.log("  审计 " + DOCS.length + " 个文件");
 console.log("");
-for (const index of [1, 2, 3, 4, 5, 6, 7]) {
+for (const index of [1, 2, 3, 4, 5, 6, 7, 8]) {
   const sectionFails = bySection(fails, index);
   const sectionWarns = bySection(warns, index);
   report(index, [...sectionFails, ...sectionWarns], sectionFails.length, sectionWarns.length);

@@ -2,6 +2,59 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.80.0] - 2026-12-12
+
+**会话列表有 15 个排序键，没有一个回答「这个会话被 LLM 重试了几次」—— 而重试正是「这一轮为什么这么慢」最常见的原因。** 本版加第 16 个键 `llmRetries`（每会话 `llm/retry` 事件条数）。准入条件先做数据、后写代码：60 个真实会话里每会话重试次数有 **7 种取值**（0/1/2/4/6/14/26），非零会话占 **38.3%**，不是「全 0 的伪指标」。口径刻意做到最简 —— **只数事件条数，不看失败严重性、不设阈值、不认 code 白名单**：`failure.code` 缺失的那条照样计入（它确实重试了），未来新增的 code 也不需要改代码。真正要守的是另一条线：**0 与 null 必须分开** —— 读到文件、里面一条重试都没有是 **0**（有效观测）；一个文件都没读到（空目录 / 解压失败 / 超预算）是 **null**（没量到），绝不伪造 0。
+
+### Added
+
+- **`index.js`：`SESSION_SORT_KEYS` 15 → 16**，`llmRetries` 插在 `callGapCv` **之前**（与 `callsPerTurn` 同一处理由：`callGapCv` 是 373 号用例的「列表最后一个键」现场锚点，追加到末尾会把那个历史锚点挪走）。
+- **统计复用同一趟扫描**：`measureSession` 里早就有 `retryCodes`（`llm/retry` 的 `failure.code` 数组，`/stats` 的 `retries` 用它），本版直接用它的长度当条数 —— **不新增读盘、不新增解析、不新增内存**。大会话 3 万行 / 30MB，第二遍扫是纯白烧。
+- **`llmRetriesOf(codes, readFiles)` 纯函数并导出**：`readFiles === 0` → `null`，否则 `codes.length`。真实盘上「所有文件都读不到」几乎构造不出来（空目录与坏帧都走 `NO_STATS`），所以把这条契约做成可直接测的纯函数 —— 谁删掉那一支，`test/apps-host.mjs` 立刻红。
+- **`publicSession` / `sortValue` 显式分支**：`typeof === 'number' ? 值 : null`；`NO_STATS` 与 `makeSession` 的初值都是 `null`。`null` 交给既有的「升/降序都在末尾」规则，真实的 `0` 照常参与排序。
+- **`test/apps-host.mjs` 新增 7 条断言**（392 → 399 ok）：字段契约（每行都有键、只可能是整数或 `null`）、条数真的被统计（`rc-three=3` / `rc-seven=7`，含一条没有 `failure.code` 的重试）、**0 与 null 分开**（`rc-zero===0`、空目录与坏 zstd 帧都是 `null`）、降序 `7→3→0→null→null`、升序 `0→3→7` 且 `null` 仍在末尾、`/stats` 与清单同投影、`llmRetriesOf` 边界（`readFiles=0` 一律 `null`）。
+- **`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 补第 16 个键**（插在 `callGapCv` 之前，与 `index.js` 逐字同序），脚本头两处「15 个」改成 16；`--self-test` 用的内联 fixture 自带键表，**18/18 不变**。
+
+### Changed
+
+- **刻意绕开 `turn/end.reason`**：本键只数 `llm/retry`，不碰 `turn/end.reason.kind` —— 后者是**对象**（`{kind:"completed"}`），本项目历史上被当字符串用坑过两次。要 `kind` 的人必须写 `reason.kind`，这里不需要它就不引入这个风险。
+- **重试次数与「重试原因种类」是两件事**：`/stats` 的 `retries.kinds` / `byCode` 仍然回答「几种原因」，列表里的 `llmRetries` 只回答「几次」。同一个数可以来自完全不同的病（92 次 TRANSPORT / 12 次 SERVER / 6 次 TIMEOUT 是本机实测比例），所以**不把条数当严重性**。
+
+### Verified
+
+- `node --check index.js` → exit 0。
+- `node test/apps-host.mjs` → **399 ok / 0 FAIL**（本版新增 7 条，原 392 条一条没删没改），exit 0。
+- `node test/logic.mjs` → `PASS 7/7` + **`FAIL extras 394/395`，唯一失败是 278「客户端 SESSION_SORT_KEYS 与 Host 逐字一致」** —— 预期内的红：`client.js` 不在本版改动范围，它仍是 15 键，而 Host 已是 16 键。这条必须由同步 `client.js` 的另一片转绿，不是本键的统计错。
+- `node scripts/audit-sort-keys.mjs --self-test` → **18/18 通过**，exit 0。
+- `node scripts/pii-scan.mjs` → `PII clean`（扫描 41 个文件，0 条命中）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，失败 0 条 / 警告 0 条。
+- **真实会话盘实测（`limit=200`）**：非 null **200**、为 0 **188**、为 null **0**；前 10 名 `32 / 14 / 13 / 11 / 10 / 6 / 4 / 1 / 1 / 1`（降序单调，`null` 全在末尾）。60 个会话的普查里出现过 0/1/2/4/6/14/26 七档，200 个会话里最高 32。
+- **扫描耗时没变**：同一台机、同一批 200 个会话，`/sessions` 改前中位数 **8046.31 ms**（8038.97 / 8046.31 / 8233.75）；改后两次各 3 跑，中位数 **8030.80 ms**（8007.44 / 8030.80 / 8120.30）与 **7984.99 ms**（7895.71 / 7984.99 / 7992.67）。差异在噪声内 —— 因为统计就长在同一趟扫描里，没有第二次读盘。
+- **回退验证 ①**：把 `llmRetries` 恒置 `0` → `test/apps-host.mjs` 变红 **4 条**（L2 条数统计、L4 降序、L5 升序、L6 `/stats` 投影），exit 1。
+- **回退验证 ②**：删掉 `llmRetriesOf` 里的 `readFiles > 0` 判据（「读不到也返回 0」）→ 变红 **1 条**（L7 `llmRetriesOf` 边界）。这两条一起钉住「绝不伪造 0」：改值会红，改语义也会红。
+- 还原后 `sha256sum -c` 与回退前的快照一致（`index.js` = `f6ae4c09…5002df`），未使用 `git checkout`。
+
+### 已知限制
+
+1. **278 号断言现在是红的，要等另一片同步 `client.js`**：Host 已是 16 键，客户端下拉框仍是 15 键（少 `llmRetries`），所以 `node test/logic.mjs` 停在 `extras 394/395`。在客户端补上这个键并把文案（`sessionsSortLlmRetries` 等）一起加好之前，**排序键在界面上没有入口**，只有 API 能按它排。
+2. **只数条数，不看严重性与形状**：26 次全是 `TRANSPORT` 与 26 次全是 `SERVER` 取值相同；「一次调用重试 26 次」与「26 次调用各重试 1 次」也取值相同。要区分这两种病得看 `/stats` 的 `retries.byCode` 或 `data.retry` / `step`，本键不承担这个判断。
+3. **跨 provider 不能直接比**：重试次数受 provider 的 `maxRetries` / `policyKey` 决定（实测同一台机上有 `maxRetries:4` 也有 10），换个 provider 同一个会话可能是另一个数。这个键适合**同 provider 内横向比**，不适合当「谁的模型更稳」的证据。
+
+### 文档同步（排序键 15 → 16 的计数对齐）
+
+- **`docs/APPS.md`**：`/sessions` 参数表的排序键枚举补 `llmRetries`（位置在 `callsPerTurn` 之后）、计数 15 → 16；「哪些排序键真的有信息」按 **16 键重跑**写回 —— **`ok 7 / collinear 5 / sparse 3 / scale-collapse 0 / degenerate 0 / low-coverage 1`**、前 10 名判据 **`ok 14 / 重复 dense 2 / n/a 0`**（`callsPerTurn` 80.0%、`llmRetries` 87.5%）；「与其它 14 个键」改成 15 个；`sparse` 名单补上 `llmRetries`。
+- **`docs/APPS.md` 新增第 16 键的实测段**：覆盖 **99.5%**、**8** 种取值、众数 `0` 占 **95.0%**、`count(M+1)/count(M)` = **4 / 189 = 0.0212** → 判 **`sparse`**（真实低频，不是缺陷）；前 10 名 `32 / 14 / 13 / 11 / 10 / 4 / 1 / 1 / 1 / 1`。**分布极度集中（`0` 占 95%），按实测写，没有美化成「区分度好」**；「没有独立信息」仍是 **6 个**，`llmRetries` 不计入。
+- **`docs/ARCHITECTURE.md`**：新增第 79 节（十六个选项，还是六个没有独立信息）；第 70 节标题**不改**（它是 v1.66.0 的历史结论），节首加口径说明、正文两处 15 键叙述标明「当时口径」；第 75 节的 `dense` 计数同样只加历史标注、不覆盖。
+- **`README.md`**：`--self-test` 那一行的「15 个排序键的质量普查脚本」改成 16 个。
+- 本段只改文档：**没有动 `index.js` / `client.js` / `test/*` / `scripts/*`**，排序键语义、判定判据、阈值一个字没动。
+- **注（关于上面「已知限制 1」）**：`client.js` 的同步已完成 —— `SESSION_SORT_KEYS` 现为 **16 键**、`llmRetries` 在 `callsPerTurn` 之后，与 Host 的 `index.js` 逐字同序；「客户端下拉框仍是 15 键 / 排序键在界面上没有入口」这一条**已被随后的客户端同步解除**（本段不改那一行，只在此标注）。
+
+**文档同步的已知限制**：
+
+1. `docs/APPS.md` 的逐键表仍是 v1.66.0 的 **15 行快照**（已标注「不要当成现状」），第 16 键的实测单独成段 —— 不塞进表里，是因为表里的众数占比 / `max|ρ|` 是那一次测量的结果，混进本次数据会把「历史快照」和「本次重跑」搅成一张表。
+2. 审计数字绑在**本机会话盘与测量时刻**：`burn` 的众数占比在两次测量之间从 59.0% 掉到 10.6%，`pressure` 的取值数从 9 掉到 7 —— 文档写的是本次值，**换机器复跑会得到不同的数，判据不变**。
+3. 排序键数量现在散在四处描述，**没有门禁检查「文档写的键数 = `SESSION_SORT_KEYS.length`」**；下次加键仍要靠人把这几处一起改。
+
 ## [1.79.0] - 2026-12-12
 
 **`scripts/docs-check.mjs` 第 6 类（隐私清单）的注释写着「把路由**与 storage 键前缀**抓出来，和 README 隐私段做集合比对」，实现里却只有路由那一半。** 于是 README 隐私段一路写「localStorage 六个键」，而 `client.js` 实际用了 **8** 个 —— 漏掉 `dsh-git-tree:lang` 与 `dsh-git-tree:sort.v1`，挂了很久没人发现。**不是没人查，是「以为有人在查」**：门禁的输出一直是干净的，而干净和「查过了、通过了」长得一模一样。本版把注释里那句承诺**补成实现**（新增 `[6b]`），顺带修掉 `docs/APPS.md` 里一处已经漂移的计数。

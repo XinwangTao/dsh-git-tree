@@ -4,14 +4,14 @@
  *
  * ## 为什么要有这个脚本
  *
- * 插件有 15 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
+ * 插件有 16 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
  * 一次 200 个真实会话的普查结论是相当严峻的：5 个键与别的键 |rho| > 0.8（同一条轴换个说法），
  * 2 个键众数占比 96%，1 个键只有 38% 的会话有值。那 2 个 96% 的键后来查明是
  * **两种完全不同的病**（见下），旧判据把它们一起报成了 degenerate。
  * 那些数字以前只存在于一次对话里 —— 没有脚本、没有断言，下次谁也不知道怎么复现。
  *
  * 这个脚本把那次普查变成可复跑的：起一个假 ctx 拿到 Host 的 /sessions 路由（与
- * scripts/verify-history-real.mjs 同一套 fixture 手法），对于 15 个键逐个算
+ * scripts/verify-history-real.mjs 同一套 fixture 手法），对于 16 个键逐个算
  * 覆盖 / 取值数 / 众数占比 / 与其它 14 键的最高 |rho|，并按固定判据给出 verdict。
  *
  * ## 判据（「一个值占了绝大多数行」有两种病，处方相反，必须分开判）
@@ -170,7 +170,8 @@ const TOP_DENSE_RATIO = 0.9
  * 不是让它在两个标签之间摇摆的理由。 */
 const TIE_HIGH_SHARE = 0.5
 
-/** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 15 个键。 */
+/** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 16 个键。
+ *  v1.80.0 新增 llmRetries，插在 callGapCv 之前 —— 与 index.js 的顺序逐字保持一致。 */
 const SORT_KEYS = [
   'burn',
   'mtime',
@@ -186,6 +187,7 @@ const SORT_KEYS = [
   'outputInputRatio',
   'userMessageShare',
   'callsPerTurn',
+  'llmRetries',
   'callGapCv',
 ]
 

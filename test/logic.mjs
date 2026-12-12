@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 395; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长） */
+const EXTRA_TOTAL = 396; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -7150,20 +7150,20 @@ testExtra('387 注释的「三个例外」= userMessageShare / callGapCv / calls
     'callGapCvText 的注释没点到 callsPerTurnCellText（三个是一组）');
 });
 
-/* 388 注释「其余 9 个键」与实际差集（15 − 6 = 9）逐个一致 */
-testExtra('388 注释「其余 9 个键」= SESSION_SORT_KEYS 减去六个值格键（逐个点名，顺序一致）', () => {
+/* 388 注释「其余 10 个键」与实际差集（16 − 6 = 10）逐个一致 */
+testExtra('388 注释「其余 10 个键」= SESSION_SORT_KEYS 减去六个值格键（逐个点名，顺序一致）', () => {
   const doc = sortValueDocSrc();
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 15,
-    '排序键总数从 15 变了（注释里的「其余 9 个键」必须跟着改）');
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 16,
+    '排序键总数从 16 变了（注释里的「其余 10 个键」必须跟着改）');
   const branch = sortValueBranchKeys();
   // Array.from 先把 vm 域数组转成宿主域数组：deepStrictEqual 会连原型一起比
   const rest = Array.from(X.SESSION_SORT_KEYS).filter((k) => branch.indexOf(k) < 0);
-  assert.strictEqual(rest.length, 9, '注释说「其余 9 个键」，实际 ' + rest.length + ' 个：' + rest.join(','));
-  assert.ok(doc.indexOf('其余 9 个键') >= 0, '文档注释没有写「其余 9 个键」');
+  assert.strictEqual(rest.length, 10, '注释说「其余 10 个键」，实际 ' + rest.length + ' 个：' + rest.join(','));
+  assert.ok(doc.indexOf('其余 10 个键') >= 0, '文档注释没有写「其余 10 个键」');
   // 从注释里把括号中的列举原样切出来，与差集逐项对比（多一个 / 少一个 / 顺序变都红）
-  const open = doc.indexOf('（', doc.indexOf('其余 9 个键'));
+  const open = doc.indexOf('（', doc.indexOf('其余 10 个键'));
   const close = doc.indexOf('）', open);
-  assert.ok(open >= 0 && close > open, '「其余 9 个键」后面没有括号列举');
+  assert.ok(open >= 0 && close > open, '「其余 10 个键」后面没有括号列举');
   const listed = doc.slice(open + 1, close)
     .replace(/\s*\n\s*\*\s*/g, ' ') // 列举跨了两行，先把注释行首的 '* ' 抹成空格
     .split(' / ').map((s) => s.trim());
@@ -7299,7 +7299,7 @@ testExtra('393 六个无独立信息的键：下拉文案与审计结论一致�
   });
 
   // ⑤ 只改了文案：选项数、键名、文案键映射都不许动（删选项 = 破坏 localStorage 里的排序偏好）
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 15, '排序键数变了: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 16, '排序键数变了: ' + X.SESSION_SORT_KEYS.join(','));
   assert.strictEqual(X.SESSION_SORT_LABELS.burn, 'sessionsSortBurn');
   assert.strictEqual(X.SESSION_SORT_LABELS.records, 'sessionsSortRecords');
   assert.strictEqual(X.SESSION_SORT_LABELS.toolCalls, 'sessionsSortToolCalls');
@@ -7308,14 +7308,14 @@ testExtra('393 六个无独立信息的键：下拉文案与审计结论一致�
   assert.strictEqual(X.SESSION_SORT_LABELS.toolEvenness, 'sessionsSortToolEvenness');
 });
 
-/* 394 通用尺子：**所有 15 个键**的文案都要短到不会把工具栏挤成两行（zh <= 12 / en <= 32）。
+/* 394 通用尺子：**所有 16 个键**的文案都要短到不会把工具栏挤成两行（zh <= 12 / en <= 32）。
  * .gt-sessions-sort 是 max-width:100% + 按内容取自然宽（v1.55.1 起没有像素上限），
  * 过长的选项撑不破工具栏，只会被 .gt-sessions-bar 的 flex-wrap 兜成第二行 —— 换行是降级，不是想要的结果。
  * 228 / 283 / 291 只各盯一个键；v1.77.0 一次改了 6 个键的文案，如果只有个别键有尺子，
  * 剩下 9 个键谁超长也没人管。这条把 228 的尺子套到全表上 —— 只会更严，不会放松任何一条。
  * 这两条阈值仍是经验值（没有真实浏览器实测宽度）；真正数过字符的是 395。 */
-testExtra('394 全部 15 个排序键的文案都要短到不会把工具栏挤成两行（zh<=12 / en<=32）', () => {
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 15, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
+testExtra('394 全部 16 个排序键的文案都要短到不会把工具栏挤成两行（zh<=12 / en<=32）', () => {
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 16, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
   X.SESSION_SORT_KEYS.forEach((k) => {
     const labelKey = X.SESSION_SORT_LABELS[k];
     assert.ok(labelKey, k + ' 缺少文案键（下拉里会出现一行空白）');
@@ -7360,6 +7360,44 @@ testExtra('395 排序键文案的实测最长不许被顶破（en <= ' + SORT_LA
     'en 最长排序文案变长了（' + enMax.key + ' ' + enMax.len + ' 字符 > 上限 ' + SORT_LABEL_MAX.en + '）—— 下拉框会更宽、把工具栏挤到换行');
   assert.ok(zhMax.len <= SORT_LABEL_MAX.zh,
     'zh 最长排序文案变长了（' + zhMax.key + ' ' + zhMax.len + ' 字 > 上限 ' + SORT_LABEL_MAX.zh + '）—— 下拉框会更宽、把工具栏挤到换行');
+});
+
+/* 396 第 16 个排序键 llmRetries（v1.79.0）的文案不判好坏。
+ *
+ * 这个键 = 会话文件里 llm/retry 事件的条数，即「这个会话被重试过几次」。
+ * 本机 200 个会话实测：188 个是 0，前 10 名是 32 / 14 / 13 / 11 / 10 / 6 / 4 / 1 / 1 / 1。
+ * 分布极度偏斜，但**重试多不等于会话有问题**：可能是网络抖动、被限流，也可能是超长任务
+ * 被迫重来 —— 行上没有任何证据能支持「差 / 不稳定 / 失败率高」这种判断。
+ *
+ * 这条和 283 / 382 / 393 是同一把尺子（只描述事实、不判好坏），但它守的是一个新键，
+ * 所以单独一条：把禁忌词钉成表，谁把文案改成评价性说法，谁就红。
+ * 中英各查一遍（en 用小写化后的子串查，避免大小写漏网）。 */
+testExtra('396 llmRetries 文案只描述重试次数、中英都不出现评价词', () => {
+  const labelKey = X.SESSION_SORT_LABELS.llmRetries;
+  assert.strictEqual(labelKey, 'sessionsSortLlmRetries',
+    'llmRetries 的文案键被改了（278 / 279 靠它把下拉选项接到 STRINGS）: ' + labelKey);
+  const zh = X.STRINGS.zh[labelKey];
+  const en = X.STRINGS.en[labelKey];
+  assert.strictEqual(typeof zh, 'string', 'zh 的 ' + labelKey + ' 不是字符串');
+  assert.strictEqual(typeof en, 'string', 'en 的 ' + labelKey + ' 不是字符串');
+  // 必须点明量的是什么：文案退化成空壳或换个词（「尝试」「轮次」）也算没接上
+  assert.ok(zh.indexOf('重试') >= 0, 'zh 文案应写明量的是「重试」: ' + zh);
+  assert.ok(/retr/i.test(en), 'en 文案应写明量的是 retry: ' + en);
+  // 评价性词汇表：出现任一个就是「替用户下判断」
+  const bannedZh = ['稳定', '可靠', '失败', '错误', '质量', '差', '坏', '风险', '弱'];
+  const bannedEn = ['stab', 'relia', 'fail', 'error', 'quality', 'bad', 'worst', 'brittle', 'risk'];
+  bannedZh.forEach((w) => {
+    assert.strictEqual(zh.indexOf(w), -1,
+      'zh 文案出现评价词「' + w + '」（重试多不代表会话差）: ' + zh);
+  });
+  bannedEn.forEach((w) => {
+    assert.strictEqual(en.toLowerCase().indexOf(w), -1,
+      'en 文案出现评价词「' + w + '」: ' + en);
+  });
+  // 反向自检：这张表真的抓得住典型改写 —— 否则「禁忌词表」本身成了摆设
+  const trap = '重试失败率';
+  assert.ok(bannedZh.some((w) => trap.indexOf(w) >= 0),
+    '禁忌词表必须能抓住「' + trap + '」这种评价性改写');
 });
 
 if (extraFailures.length) {

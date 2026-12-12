@@ -427,8 +427,10 @@ const SESSIONS_MAX_OFFSET = 100000
  *  **波动大不代表坏**（先想很久再连着做，是正常的阵发式工作方式），所以名字只描述离散度。 */
 /* callsPerTurn 插在 callGapCv **之前**（不是追加到末尾）：末尾那一格是 373 号用例的
  * 现场锚点（缺陷里用户选的正是「列表最后一个键」= callGapCv），追加会把那个历史锚点挪走。
- * 键的顺序不影响排序语义，只影响下拉框里的位置。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'callGapCv']
+ * 键的顺序不影响排序语义，只影响下拉框里的位置。
+ * llmRetries（v1.80.0）同样插在 callGapCv 之前，理由与 callsPerTurn 相同：
+ * 373 号用例断言「列表最后一个键是 callGapCv」，追加到末尾会把那个历史锚点挪走。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -513,6 +515,10 @@ function makeSession(id, project, dir, files) {
      * **0 是有效观测**（有回合、但这几轮里一次工具都没调），与「没量到」不是一回事 ——
      * 这里初始值只能是 null，量到之后才可能是 0。 */
     callsPerTurn: null,
+    /* LLM 重试次数（整数）：null = 没量到（文件读不到 / 解压失败 / 超预算）；
+     * **0 是有效观测**（文件读到了、里面一条 llm/retry 都没有），与「没量到」不是一回事 ——
+     * 这里初始值只能是 null，量到之后才可能是 0。 */
+    llmRetries: null,
   }
 }
 
@@ -882,6 +888,10 @@ function publicSession(session, burn) {
      * 没量到 —— 绝不退回 0 或 Infinity。**0 会原样发出去**（有回合但一次工具没调），
      * 那是量出来的 0，不是「没量到」。列表与 /stats 共用这一份投影，两边逐字相同。 */
     callsPerTurn: typeof session.callsPerTurn === 'number' ? session.callsPerTurn : null,
+    /* LLM 重试次数（整数，v1.80.0）：同一个 measureSession 在同一趟扫描里数出来的 llm/retry 条数。
+     * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）；**0 会原样发出去** ——
+     * 那是「文件读到了、一条重试都没有」这个有效观测，不是「没量到」。绝不把 null 折成 0。 */
+    llmRetries: typeof session.llmRetries === 'number' ? session.llmRetries : null,
   }
 }
 
@@ -1126,7 +1136,9 @@ function makeCounter() {
     turnStarts: [],
     turnEnds: [],
     /* 重试原因的原料：每条 llm/retry 的 data.failure.code（字符串），没有 code 的记 null
-     * （仍计入 total）。不写死枚举 —— 以后新增的 code 照样进 byCode。 */
+     * （仍计入 total）。不写死枚举 —— 以后新增的 code 照样进 byCode。
+     * llmRetries（v1.80.0）直接用这个数组的长度：**同一趟扫描**已经解析过每一条 llm/retry，
+     * 不再为此读第二遍盘（大会话 30MB / 3 万行，第二遍是纯白烧）。 */
     retryCodes: [],
     carry: '',
     line(line) {
@@ -1817,6 +1829,9 @@ const NO_STATS = {
   userMessageShare: null,
   // 每轮调用次数同理：没量到只能是 null；有回合但 0 次调用才是真实的 0（由 measureSession 给）
   callsPerTurn: null,
+  // 重试次数同理：没量到（空目录 / 解压失败 / 超预算）只能是 null；
+  // 文件读到了、里面没有 llm/retry 才是真实的 0（由 measureSession 给）
+  llmRetries: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1830,10 +1845,14 @@ async function measureSession(session, deadline) {
     return { ...NO_STATS, degraded: true }
   }
   const counter = makeCounter()
+  /* 真正读成功（解压成功 / 明文读成功）的文件数：llmRetries 用它区分「读到 0 条重试」与
+   * 「一个文件都没读到」。混为一谈就是把失败伪装成 0 —— 那正是本文件最忌讳的一件事。 */
+  let readFiles = 0
   for (const file of session.files) {
     if (Date.now() > deadline) return null
     if (file.zstd) {
       if (!(await feedZstd(file.path, deadline, counter))) return null
+      readFiles += 1
     } else {
       let text
       try {
@@ -1841,6 +1860,7 @@ async function measureSession(session, deadline) {
       } catch {
         continue
       }
+      readFiles += 1
       if (Date.now() > deadline) return null
       counter.feed(text)
     }
@@ -1898,6 +1918,11 @@ async function measureSession(session, deadline) {
     dispatch: subagentDispatchStats(counter.dispatchCalls, counter.waitCalls),
     // 每轮工具调用数（1 位小数）：分子分母都来自上面那一趟扫描，不额外读盘
     callsPerTurn,
+    /* LLM 重试次数 = 同一趟扫描收到的 llm/retry 条数（retryCodes 的长度）。
+     * 不设任何阈值 / 不看失败严重性，只回答「这个会话被重试了几次」。
+     * ⚠️ readFiles === 0（所有文件都读不到）→ null：那是「没量到」，不是「0 次重试」。
+     * 只要有一个文件真读到了、里面没有 llm/retry，就是量出来的 0。 */
+    llmRetries: llmRetriesOf(counter.retryCodes, readFiles),
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
@@ -1931,6 +1956,20 @@ async function enrichSessions(list, budgetMs) {
   for (let i = 0; i < Math.min(SESSIONS_CONCURRENCY, list.length); i += 1) workers.push(worker())
   await Promise.all(workers)
   return partial
+}
+
+/**
+ * LLM 重试次数：该会话文件里 llm/retry 事件的条数（v1.80.0，第 16 个排序键）。
+ *   · codes 是同一趟扫描收到的 failure.code 数组（长度就是条数；code 缺失也算一条）；
+ *   · readFiles 是**真正读成功**的文件数 —— 0 就是「一个文件都没读到」→ null。
+ * 这两件事必须分开：读到文件、里面一条重试都没有 → 0（有效观测）；
+ * 一个文件都没读到（权限 / 解压失败 / 空目录）→ null（没量到，绝不伪造 0）。
+ * 导出给自测：真实会话里「所有文件都读不到」很难构造，但函数契约可以直接钉死。
+ */
+export function llmRetriesOf(codes, readFiles) {
+  if (!Array.isArray(codes)) return null
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  return codes.length
 }
 
 /** 30 秒缓存（键是 root）：/health 与 /stats 都读它，只有 /sessions 会触发扫盘。 */
@@ -2091,6 +2130,10 @@ function sortValue(session, key, scores) {
    * 没量到）交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「每轮零次调用」。
    * 真实的 0（有回合、一次工具没调）在这里是普通数字 0，照常参与排序。 */
   if (key === 'callsPerTurn') return typeof session.callsPerTurn === 'number' ? session.callsPerTurn : null
+  /* LLM 重试次数（整数）：与 publicSession 同一个字段。null（没量到）交给末尾规则 ——
+   * 拿 0 顶替会在降序里排到「零重试」那一头，冒充「一次都没重试过」。
+   * 真实的 0（读到文件、里面没有 llm/retry）在这里是普通数字 0，照常参与排序。 */
+  if (key === 'llmRetries') return typeof session.llmRetries === 'number' ? session.llmRetries : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }
