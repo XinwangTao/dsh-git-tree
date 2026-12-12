@@ -422,7 +422,7 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
-| `sort` | `burn` | 排序键共 **15 个**：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` / `callDensityTrend` / `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callsPerTurn` / `callGapCv`（Host 的 `SESSION_SORT_KEYS` 与客户端下拉框逐字一致） |
+| `sort` | `burn` | 排序键共 **15 个**：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` / `callDensityTrend` / `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callsPerTurn` / `callGapCv`（Host 的 `SESSION_SORT_KEYS` 与客户端下拉框逐字一致）。**这 15 个键里有 8 个没有独立信息**（3 退化 / 4 共线 / 1 覆盖低），逐键实测见下文「哪些排序键真的有信息」 |
 | `order` | `desc` | `desc` 大的在前、`asc` 小的在前 |
 | `limit` | 200 | 本次最多返回多少个会话（夹在 1–200 之间，超出上限按 200）；上限与扫盘统计上限 `SESSIONS_LIMIT = 200` 一致 —— 超出这个范围的行没有统计，返回它们只会堆出一片 `burn: null`；被截断时 `truncated` 为 `true` |
 | `offset` | 0 | 翻页起点：从**过滤排序后**的第几条开始发。夹在 0–100000 之间；缺省 / 空串 / 负数 / 非数字一律当 **0**（不报 400，与 `limit` 同一套宽容策略）。超出总数时 `slice` 自然给出空数组，仍 200 —— 100000 只是防荒谬值的护栏，不是「最多能翻到这里」 |
@@ -439,6 +439,50 @@ burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions
 - 权重对应三种「烧」：`records`（0.5）上下文消耗、`compactions`（0.3）压缩压力、`toolCalls`（0.2）工作量。
 - 三项统计（`records` / `compactions` / `toolCalls`）**全为 `null`** 时，`burn` 直接返回 `null`（未统计），**不按 0 计** —— 拿不到就报 `null`，这是本仓库从 1.3.0 起的原则，`records` 的 `null` 与它同源。只有部分为 `null` 时，该项按 **0** 计入，其余照常算分；三个分母按**本次扫描到的全部会话**取最大值，不是按 `limit` 之后的那一页 —— 否则同一个会话的 `burn` 会随 `limit` 变化。
 - 排序时被比较字段为 `null` 的行**一律排在末尾**（不论 `desc` 还是 `asc`）：`null` 的含义是「没算出来」，不是「很轻」，排进比较里等于把「未知」当成「0」。按 `burn` 排时，`burn` 为 `null` 的行同样排末尾（`desc` / `asc` 都是）—— 三项统计全空的会话就是这一类，它的 `burn` 自己为 `null`，不再靠 `records` 特判；`mtime` / `bytes` 扫盘时必有值，不会 `null`。按 `pressure` 排同理：`records` 为 `null` 或 `0` 的行没有 `pressure`，也排末尾。
+
+### 哪些排序键真的有信息 / Which sort keys actually carry information
+
+15 个键到底有几个真的在区分会话？**从来没人系统回答过。** 本版加了 `node scripts/audit-sort-keys.mjs`（零依赖 ESM，只读本机会话目录，不联网），对 `/sessions?limit=200` 的 200 个真实会话逐键算出 **覆盖 / 取值数 / 众数占比 / 与其它 14 个键的最高 Spearman |ρ|**，再按固定判据给判定 —— 结论可复跑，不是采样印象。
+
+| 键 | 覆盖 | 取值 | 众数占比 | max\|ρ\| | 与之最相关 | 判定 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `compactions` | 100% | 10 | **95.5%** | 0.9998 | `pressure` | **degenerate** |
+| `pressure` | 100% | 9 | **95.5%** | 0.9998 | `compactions` | **degenerate** |
+| `burn` | 100% | 14 | **59.0%** | 0.8769 | `records` | **degenerate** |
+| `records` | 100% | 172 | 1.0% | 0.9274 | `toolCalls` | collinear |
+| `toolCalls` | 100% | 94 | 5.0% | 0.9274 | `records` | collinear |
+| `bytes` | 100% | 200 | 0.5% | 0.9261 | `records` | collinear |
+| `callsPerTurn` | 99% | 93 | 4.0% | 0.8380 | `toolCalls` | collinear |
+| `toolEvenness` | **34.5%** | 7 | 33.3% | -0.3339 | `records` | **low-coverage** |
+| `userMessageShare` | 100% | 128 | 2.5% | -0.7304 | `callsPerTurn` | ok |
+| `eventsPerCall` | 100% | 167 | 1.5% | -0.4682 | `toolCalls` | ok |
+| `outputInputRatio` | 100% | 166 | 2.0% | -0.4370 | `userMessageShare` | ok |
+| `callDensityTrend` | 100% | 57 | 7.5% | -0.3656 | `callGapCv` | ok |
+| `callGapCv` | 100% | 156 | 2.0% | -0.3656 | `callDensityTrend` | ok |
+| `tokenInputPerEvent` | 100% | 199 | 1.0% | -0.3635 | `outputInputRatio` | ok |
+| `mtime` | 100% | 200 | 0.5% | -0.1457 | `eventsPerCall` | ok |
+
+**汇总：`ok 7 / collinear 4 / low-coverage 1 / degenerate 3`。** 判定判据（写死在脚本里，按此顺序取第一个命中的）：
+
+| 判定 | 判据 |
+| --- | --- |
+| `degenerate` | 众数占比 **> 50%**，或取值数 **< 3** |
+| `low-coverage` | 覆盖率 **< 50%** |
+| `collinear` | 与其它 14 个键的最高 **\|ρ\| > 0.8** |
+| `ok` | 以上都不满足 |
+
+**优先级：`degenerate` > `low-coverage` > `collinear` > `ok`** —— 一个键既退化又共线时只报 `degenerate`，因为「自己不分档」比「和别人一样」更根本。
+
+**没有独立信息的键是 8 个**：`compactions` / `pressure` / `burn`（退化）、`records` / `toolCalls` / `bytes` / `callsPerTurn`（共线）、`toolEvenness`（覆盖低）。
+
+**这 8 个不会删。** 排序键是可被用户存进 `localStorage` 的偏好（`dsh-git-tree:sort.v1`），**删一个键，存了它的用户下次打开就会失配**。删选项是破坏性变更，所以本版只把事实写清楚、不动选项 —— 「知道它没用」和「替用户决定它不该存在」是两件事。取舍的完整推理见 `docs/ARCHITECTURE.md` 第 70 节。
+
+**两条具体发现**（比「8 个」这个数更值得记）：
+
+1. **`burn` 的众数是 `burn = 1`**：分布是 `1`(59%) / `2`(26%) / `3`(8%) / `0`(2.5%) —— **这四档合计 95.5%（59.0 + 26.0 + 8.0 + 2.5），只有 2 个值跑到 83 / 95**。它是一个几乎不能区分会话的分数，**却正好是默认排序键**（缺省 `sort` = `burn`）。
+2. **`toolEvenness` 覆盖只有 34.5%，但 null 组不是「没调用」**：null 组 `toolCalls` 中位是 **38**（不是 0），非 null 组是 **79**。**null 的意思是「工具种类不足 2 种，均匀度无定义」**，不是「这个会话什么都没干」—— 把 null 读成「没调用」会得到完全相反的结论。
+
+复跑：`node scripts/audit-sort-keys.mjs`。脚本零依赖、直接读本机会话目录；**它的输出里带本机绝对路径，抄进文档前必须删掉**。
 
 ### `truncated` 与 `hasMore` 不是一件事
 

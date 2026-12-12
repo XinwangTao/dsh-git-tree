@@ -2,6 +2,36 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.66.0] - 2026-12-12
+
+**这一版不新增任何指标，只回答一个从没被系统回答过的问题：15 个排序键里，哪些真的有信息。** 答案是 **8 个没有**（3 退化 / 4 共线 / 1 覆盖低）—— 而这 8 个**一个都没删**：删排序键是破坏性变更。
+
+### Added
+
+- **`scripts/audit-sort-keys.mjs`**（零依赖 ESM，`node scripts/audit-sort-keys.mjs`）：对 `/sessions?limit=200` 的 200 个真实会话，逐键算 **覆盖 / 取值数 / 众数占比 / 与其它 14 个键的最高 Spearman |ρ|**，并按固定判据给出 `degenerate` / `low-coverage` / `collinear` / `ok` 四档判定。
+- **`docs/APPS.md` 新小节「哪些排序键真的有信息」**：15 键逐行实测表（覆盖 / 众数 / 最大 |ρ| / 与之最相关 / 判定）、判据与优先级、8 个没有独立信息的键名，以及两条具体发现。
+- **`docs/ARCHITECTURE.md` 第 70 节「十五个选项，八个没有独立信息」**：三个论点 —— 选项多不等于选择多 / 退化与共线是两种病 / 为什么不删。
+
+### Changed
+
+- **`docs/APPS.md` 的 `sort` 参数行**加了一句指路：15 个键里有 8 个没有独立信息（3 退化 / 4 共线 / 1 覆盖低），详见新增小节。
+- **退化与共线被拆成两种病**：退化（众数 > 50% 或取值 < 3）**要修指标**，共线（与其它键 |ρ| > 0.8）**要删选项** —— 尽管本版两种都没动。判定优先级写死为 `degenerate` > `low-coverage` > `collinear` > `ok`。
+
+**汇总：`ok 7 / collinear 4 / low-coverage 1 / degenerate 3`。** 没有独立信息的 8 个键是 `compactions` / `pressure` / `burn` / `records` / `toolCalls` / `bytes` / `callsPerTurn` / `toolEvenness`。
+
+### Verified
+
+- `node scripts/docs-check.mjs` → `RESULT=passed`，六类全 PASS（npm script 引用 / 文件路径引用 / npm test 组成描述 / 版本号 / 能力承诺 / 隐私清单）。
+- `node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空引用 0，exit 0（新增的「第 70 节」引用有定义，`scripts/audit-sort-keys.mjs` 真实存在）。
+- `node scripts/pii-scan.mjs` → `PII clean`，exit 0（新增文字里没有盘符路径、用户目录、token）。
+- `node -e` 三条自检：新 CHANGELOG 段含 `### Added` / `### Changed` / `### Verified` 三节；`docs/APPS.md` 含 8 个键名与 `degenerate`；`docs/ARCHITECTURE.md` 含第 70 节标题且不含盘符路径。
+
+### 已知限制
+
+- **普查只覆盖 `/sessions?limit=200`**（`SESSIONS_LIMIT = 200`），本机实际有 1129 个会话目录 —— **样本是最大的 200 个，不是随机 200 个**，所以众数占比这类数偏向大会话。
+- **`toolEvenness` 的 34.5% 覆盖率**有一部分来自旧 Host 不返回该字段，不全是「工具种类不足 2 种」。
+- **本版只加脚本与文档，不改任何排序键的行为、不删任何选项** —— 15 个键的计算与排序结果与 v1.65.0 完全一致。
+
 ## [1.65.0] - 2026-12-12
 
 **这轮修的是流程，不是文档。** 同一个错误（发布时漏写 CHANGELOG 段）犯了两次（v1.55.1、v1.64.0），每次都要删本地 tag + 删远端 tag + 重打 + force push。**根因不是「忘了」，是门禁放错了位置。**
