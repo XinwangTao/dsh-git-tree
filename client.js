@@ -1581,12 +1581,16 @@
    * 一律返回空串 —— 调用方据此整段不渲染。**绝不显示成 0**：0 是「算出来完全偏科」，
    * null 是「没算出来」（工具 0 次 / 不同工具名 < 2），两者不能混成同一个数。
    *
-   * 精度：最多保留 2 位小数（Host 给 0.66 就显示 0.66），**不补零** —— 补成
-   * 「0.70」等于凭空多报一位精度。整数 1 显示成「1」。
+   * 精度：最多保留 4 位小数（Host 给 0.8158 就显示 0.8158），**不补零** —— 补成
+   * 「0.7930」等于凭空多报一层精度。整数 1 显示成「1」。
+   * 为什么是 4 位（与 index.js toolEvennessOf 同一个刻度）：2 位时前 10 名的原始值差只有
+   * 0.00028~0.0045，会被压成同一个 0.79 / 0.82；4 位（分辨率 0.0001）留得住这段差。
+   * 实测本机 200 个会话：取值数 39 → 72，前 10 / 20 / 50 名从 8 / 13 / 25 个不同值
+   * 变成 10 / 20 / 50（也就是「都不同」）。
    * 只有分布没有好坏：偏科不一定差（3 个工具深挖 vs 20 个工具乱试），文案里不出现价值判断。 */
   function toolEvennessText(evenness, lang) {
     if (typeof evenness !== 'number' || !isFinite(evenness) || evenness < 0 || evenness > 1) return '';
-    const short = String(Math.round(evenness * 100) / 100);
+    const short = String(Math.round(evenness * 10000) / 10000);
     return t(isLang(lang) ? lang : 'zh', 'sessionsToolEvenness', { value: short });
   }
 
@@ -4609,7 +4613,22 @@
            加 8 个间隙 64 + 左右内边距 20 = 596px（含「当前」徽章 +38 → 634px）
          · 阈值 = 634 + 40px 标题余量 = 674 → 取整 680（同 620/560/500 的取整口径）
        621~680 这一段：体积撤掉、趋势还在 —— 该段最坏需要 466+56+20+38 = 580px，
-       620 及以下交给下面原有的三档，所以窄档几何与加这一格之前完全一致。 */
+       620 及以下交给下面原有的三档，所以窄档几何与加这一格之前完全一致。
+
+       精度注（toolEvenness 2 位 → 4 位，v1.73.x）：均匀度那一格的数字从最宽「0.82」（4 字符）
+       变成「0.8158」（6 字符）。上面那个 51px 是按「工具均匀 1」量的（标签 + 1 个数字）：
+       2 位最宽约 70px、4 位最宽约 83px（tabular-nums 10.5px ≈ 6.3px/字符，估算是 +13px）。
+       所以下面重算时按 **+31px** 加：其中约 19px 是文档里那个 51px 原本就少算的
+       （它是按「1」量的，2 位最宽时已经是 70px 了），真正来自 4 位小数的只有约 13px。
+       全按最保守的 +31px 重算，四档都还装得下：
+         620 档（趋势还在）   542 + 31 = 573 < 620
+         560 档（撤趋势）     474 + 31 = 505 < 560
+         500 档（撤均匀度）   415px —— 该格这一档起整格不渲染
+         680 档（撤体积）     596 + 31 = 627（+「当前」徽章 38 ≈ 665）< 680
+       **这一格 flex:0 0 auto 没有定宽**，所以它不会被裁切或截断：多出的宽度一律由标题
+       （flex:1 1 auto + min-width:0 + 省略号）让出 —— 这也是「有定宽才需要放宽」这条
+       不适用于它的原因（对应断言：test/logic.mjs 272c）。
+       结论：阈值一个都不动，只是各档留给标题的余量比原来小一些。 */
     '@container (max-width: 680px) { .gt-session-bytes { display:none; } }',
     '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
     '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
@@ -7221,7 +7240,7 @@
              * formatPressure 返回空串 → 这一格整条不渲染，行的 DOM 与改动前完全一致。 */
             const pressHeavy = !!(s && s.pressureHeavy === true);
             const pressText = formatPressure(s ? s.pressure : null, pressHeavy, lang);
-            /* 工具分布均匀度（Host：toolEvenness，0–1 一位小数）。老 Host 没有这个键 →
+            /* 工具分布均匀度（Host：toolEvenness，0–1 四位小数）。老 Host 没有这个键 →
              * 空串 → 这一格整段不渲染（不画「—」占位：74% 的会话有值，给剩下 26% 画占位符
              * 会让四分之一的行看着像坏了）。见 toolEvennessText 的「绝不显示成 0」。 */
             /* 会话体积（Host：bytes，扫盘时就有、永不 null）。老 Host 没有这个键 / 值坏形状 →

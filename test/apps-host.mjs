@@ -1121,14 +1121,19 @@ ok('sort=pressure&limit=2 只回 2 行且仍是压力最高的两行（limit 不
  * 全部纯 .jsonl（不依赖 zstd，Node 20 上也能跑），把公式与 null 边界钉死：
  *   even-uniform  4 种工具各 5 次      → 1（完全均摊）
  *   even-two      2 种工具各 5 次      → 1（最小样本的均摊）
- *   even-mid      20 / 1 / 1           → 0.33（有偏但没到极端）
- *   even-skew     99 + 1 + 1 + 1       → 0.12（极度偏科，但**不是 0**）
+ *   even-mid      20 / 1 / 1           → 0.3346（有偏但没到极端）
+ *   even-skew     99 + 1 + 1 + 1       → 0.119（极度偏科，但**不是 0**）
+ *   even-precise  198 / 67             → 0.8157（原始 0.8157331…：2 位会显示 0.82）
  *   even-single   只有 1 种工具 20 次  → null（只有一种工具时均匀度恒为 1，那是常量不是指标）
  *   even-notools  0 次工具调用         → null（分布不存在，不是 0 也不是 1）
  *
- * 精度是 2 位小数：1 位时实测 200 个真实会话只剩 7 个不同取值、前 10 名只有 2 个值
- * （0.9 / 0.8），排序等于没有；2 位把取值数拉到 40、前 10 名 7 个值。even-mid 的 0.33
- * 与 even-skew 的 0.12 都是**非 x.0** 值，本身就是精度落地的证据（1 位时它们会是 0.3 / 0.1）。 */
+ * 精度是 4 位小数：1 位时实测 200 个真实会话只剩 7 个不同取值、前 10 名只有 2 个值
+ * （0.9 / 0.8），排序等于没有；2 位把取值数拉到 ~40、前 10 名 7~8 个值 —— 但**仍然是塌缩的**：
+ * 前 10 名的原始值本来就两两不同（实测最小差 0.00028），2 位把它们压成同一个 0.79 / 0.82。
+ * 「样本小所以原始值相同」是从样本量推的推断，量原始值才看得见这些差，所以刻度必须到 4 位
+ * （分辨率 0.0001）：本机实测取值数 39 → 72，前 10 / 20 / 50 名从 8 / 13 / 25 变成 10 / 20 / 50。
+ * even-mid 的 0.3346、even-skew 的 0.119、even-precise 的 0.8157 都是**非 x.0** 值，
+ * 最后一层有意义的数字本身就是精度落地的证据。 */
 const EVEN_ROOT = join(FIXTURE_DIR, 'sessions-evenness')
 const EVEN_PROJECT = join(EVEN_ROOT, '--even-project--')
 /** 按 {工具名: 次数} 造记录：工具名走 data.name（与真实会话里的 tool/call 一致）。 */
@@ -1144,6 +1149,8 @@ const EVEN_SESSIONS = [
   ['even-two', { pwsh: 5, read: 5 }, 5000],
   ['even-mid', { pwsh: 20, read: 1, grep: 1 }, 4000],
   ['even-skew', { pwsh: 99, read: 1, grep: 1, write: 1 }, 3000],
+  /* 198 / 67：H/log2(2) = 0.8157331…，2 位是 0.82、4 位是 0.8157 —— 精度回归闸门的真会话。 */
+  ['even-precise', { pwsh: 198, read: 67 }, 3500],
   ['even-single', { pwsh: 20 }, 2000],
   ['even-notools', {}, 1000],
 ]
@@ -1159,11 +1166,11 @@ const evenRows = (evenRes.body || {}).sessions || []
 const evenById = Object.fromEntries(evenRows.map(s => [s.id, s]))
 const evenIds = (body) => ((body && body.sessions) || []).map(s => s.id)
 
-// 85) 字段契约：每行都有 toolEvenness，类型只允许 number|null，且都落在 2 位小数网格上
-ok('每行都有 toolEvenness(number|null)，数值都只有 2 位小数',
-  evenRows.length === 6
+// 85) 字段契约：每行都有 toolEvenness，类型只允许 number|null，且都落在 4 位小数网格上
+ok('每行都有 toolEvenness(number|null)，数值都只有 4 位小数',
+  evenRows.length === 7
   && evenRows.every(s => s.toolEvenness === null
-    || (typeof s.toolEvenness === 'number' && Math.round(s.toolEvenness * 100) / 100 === s.toolEvenness)),
+    || (typeof s.toolEvenness === 'number' && Math.round(s.toolEvenness * 10000) / 10000 === s.toolEvenness)),
   JSON.stringify(evenRows.map(s => s.id + ':' + s.toolEvenness)))
 
 // 86) 完全均摊 = 1
@@ -1176,9 +1183,9 @@ ok('2 种工具各 5 次 → toolEvenness=1（最小样本的均摊）',
   (evenById['even-two'] || {}).toolEvenness === 1,
   JSON.stringify(evenById['even-two']))
 
-// 88) 极度偏科：H≈0.238 / log2(4)=2 → 0.1190 → 0.12（<0.5 且 >0，绝不能是 0）
-ok('1 个工具 99 次 + 3 个各 1 次 → toolEvenness=0.12（<0.5 且 >0）',
-  (evenById['even-skew'] || {}).toolEvenness === 0.12
+// 88) 极度偏科：H≈0.238 / log2(4)=2 → 0.1190 → 0.119（尾零不显示；<0.5 且 >0，绝不能是 0）
+ok('1 个工具 99 次 + 3 个各 1 次 → toolEvenness=0.119（<0.5 且 >0）',
+  (evenById['even-skew'] || {}).toolEvenness === 0.119
   && evenById['even-skew'].toolEvenness > 0 && evenById['even-skew'].toolEvenness < 0.5,
   JSON.stringify(evenById['even-skew']))
 
@@ -1195,25 +1202,25 @@ ok('0 次工具调用 → toolEvenness=null（不是 0，也不是 1）',
   JSON.stringify(evenById['even-notools']))
 
 // 91) 公式直测：出口与排序都只读同一个字段，公式本身用共用函数钉死
-ok('toolEvennessOf：均摊=1 / 偏科=0.12 / 唯一<2=null / 0 次=null',
+ok('toolEvennessOf：均摊=1 / 偏科=0.119 / 唯一<2=null / 0 次=null',
   mod.toolEvennessOf([5, 5, 5, 5]) === 1
-  && mod.toolEvennessOf([99, 1, 1, 1]) === 0.12
+  && mod.toolEvennessOf([99, 1, 1, 1]) === 0.119
   && mod.toolEvennessOf([20]) === null
   && mod.toolEvennessOf([]) === null
   && mod.toolEvennessOf(new Map([['a', 5], ['b', 5]])) === 1,
   JSON.stringify([mod.toolEvennessOf([5, 5, 5, 5]), mod.toolEvennessOf([99, 1, 1, 1]),
     mod.toolEvennessOf([20]), mod.toolEvennessOf([])]))
 
-// 91b) 精度回归闸门：原始 0.4508 的分布必须给 0.45，不能是 1 位的 0.4 / 0.5
-/* [48, 5] 的 H/log2(2) = 0.45079…：1 位小数会取成 0.5（Math.round(4.5079)/10），
- * 所以这条能抓住「有人把 * 100 改回 * 10」—— 一改回就红。
- * 同时钉住 /sessions 投影里的 0.33（even-mid）：证明 2 位不是只在函数里生效。 */
+// 91b) 精度回归闸门：原始 0.4508 的分布必须给 0.4508，不能是 2 位的 0.45 / 1 位的 0.5
+/* [48, 5] 的 H/log2(2) = 0.45079…：2 位小数会取成 0.45、1 位取成 0.5，
+ * 所以这条能抓住「有人把 * 10000 改回 * 100 / * 10」—— 一改回就红。
+ * 同时钉住 /sessions 投影里的 0.3346（even-mid）：证明 4 位不是只在函数里生效。 */
 const evenCraft = mod.toolEvennessOf([48, 5])
-ok('2 位精度真的生效：0.4508 → 0.45（不是 0.4 / 0.5），且清单里 even-mid = 0.33',
-  evenCraft === 0.45
-  && mod.toolEvennessOf([20, 1, 1]) === 0.33
-  && mod.toolEvennessOf([99, 1, 1, 1]) === 0.12
-  && (evenById['even-mid'] || {}).toolEvenness === 0.33,
+ok('4 位精度真的生效：0.4508 → 0.4508（不是 0.45 / 0.5），且清单里 even-mid = 0.3346',
+  evenCraft === 0.4508
+  && mod.toolEvennessOf([20, 1, 1]) === 0.3346
+  && mod.toolEvennessOf([99, 1, 1, 1]) === 0.119
+  && (evenById['even-mid'] || {}).toolEvenness === 0.3346,
   JSON.stringify([evenCraft, mod.toolEvennessOf([20, 1, 1]), mod.toolEvennessOf([99, 1, 1, 1]),
     (evenById['even-mid'] || {}).toolEvenness]))
 
@@ -1231,40 +1238,72 @@ ok('端点不变：全均摊 === 1（不是 0.99/1.01）、单工具 null、极�
   JSON.stringify([mod.toolEvennessOf([5, 5, 5, 5]), mod.toolEvennessOf([3, 3, 3]),
     mod.toolEvennessOf([999, 1, 1, 1]), mod.toolEvennessOf([20])]))
 
-// 91d) 取值已不在 1 位小数的网格上：result*10 不是整数、result*100 才是整数
-/* 1 位小数的任何取值 x 都满足 Number.isInteger(x*10)，所以只要有一个值不满足，
+// 91d) 取值已不在 2 位小数的网格上：result*100 不是整数、*10000 才落在整数网格上
+/* 2 位小数的任何取值 x 都满足 Number.isInteger(x*100)，所以只要有一个值不满足，
  * 就说明刻度真的变了 —— 这是「精度提升」最直接的算术证据，不依赖任何期望值口径。 */
-const evenGrid = [mod.toolEvennessOf([99, 1, 1, 1]), mod.toolEvennessOf([20, 1, 1])]
-ok('不再是 1 位小数的倍数：result*10 不是整数，result*100 是整数',
+const evenGrid = [mod.toolEvennessOf([99, 1, 1, 1]), mod.toolEvennessOf([20, 1, 1]), mod.toolEvennessOf([198, 67])]
+ok('不再落在 2 位小数的网格上：result*100 不是整数（*10000 才是整数网格）',
   evenGrid.every(v => typeof v === 'number'
-    && Number.isInteger(v * 100) && !Number.isInteger(v * 10)),
+    && !Number.isInteger(v * 100)
+    && Math.abs(v * 10000 - Math.round(v * 10000)) < 1e-9),
   JSON.stringify(evenGrid))
 
-// 92) 排序键真的生效：降序 1 → 0.33 → 0.12，两个 null 在末尾
+// 91e) 4 位精度真的生效：原始 0.8157331… 必须给 0.8157（**不是** 0.82）
+/* 这条专门抓「把 * 10000 改回 * 100」：2 位时 [198, 67] 会算成 0.82，一改回就红。
+ * 也同时钉住 /sessions 投影里的 even-precise —— 精度不能只在函数里生效、在清单里丢掉。 */
+const evenPrecise = mod.toolEvennessOf([198, 67])
+ok('4 位精度生效：0.8157331… → 0.8157（不是 0.82），清单里 even-precise 同一个数',
+  evenPrecise === 0.8157
+  && evenPrecise !== 0.82
+  && String(evenPrecise) === '0.8157'
+  && (evenById['even-precise'] || {}).toolEvenness === 0.8157,
+  JSON.stringify([evenPrecise, (evenById['even-precise'] || {}).toolEvenness]))
+
+// 91f) 4 位口径下端点仍然不变：全均摊正好 1、单工具 / 0 次仍然 null（绝不填 1 或 0）
+ok('4 位口径下端点不变：[5,5,5,5] / [2,2] === 1，单工具与 0 次 === null',
+  mod.toolEvennessOf([5, 5, 5, 5]) === 1
+  && mod.toolEvennessOf([2, 2]) === 1
+  && mod.toolEvennessOf([7]) === null
+  && mod.toolEvennessOf([]) === null
+  && mod.toolEvennessOf(new Map([['read', 3]])) === null,
+  JSON.stringify([mod.toolEvennessOf([5, 5, 5, 5]), mod.toolEvennessOf([2, 2]),
+    mod.toolEvennessOf([7]), mod.toolEvennessOf([])]))
+
+// 91g) 刻度塌缩回归：5 个相邻分布（46/5 … 50/5）在 2 位下只剩 3 个取值，4 位下 5 个都不同
+/* 这正是「2 位不够」的现场：差别在 0.004 级，2 位直接把 5 个会话压成 0.46/0.45/0.44 三堆。
+ * 断言同时钉住两端 —— 「2 位会塌缩」和「4 位不塌缩」，只要有人把刻度改回 2 位，后半条就红。 */
+const evenNeighborhood = [46, 47, 48, 49, 50].map(n => mod.toolEvennessOf([n, 5]))
+ok('相邻分布不再塌缩：2 位只剩 3 个取值，4 位下这 5 个两两不同',
+  new Set(evenNeighborhood.map(v => Math.round(v * 100) / 100)).size === 3
+  && new Set(evenNeighborhood).size === 5,
+  JSON.stringify(evenNeighborhood))
+
+// 92) 排序键真的生效：降序 1 → 0.8157 → 0.3346 → 0.119，两个 null 在末尾
 const evenDesc = await call('/git-tree/sessions?sort=toolEvenness&order=desc')
 const evenDescIds = evenIds(evenDesc.body)
-ok('sort=toolEvenness&order=desc：1 → 0.33 → 0.12，两个 null 在末尾',
+ok('sort=toolEvenness&order=desc：1 → 0.8157 → 0.3346 → 0.119，两个 null 在末尾',
   evenDesc.status === 200
   && new Set(evenDescIds.slice(0, 2)).size === 2
   && evenDescIds.slice(0, 2).every(id => (evenById[id] || {}).toolEvenness === 1)
-  && evenDescIds[2] === 'even-mid' && evenDescIds[3] === 'even-skew'
-  && new Set(evenDescIds.slice(4)).size === 2
-  && evenDescIds.slice(4).every(id => (evenById[id] || {}).toolEvenness === null),
+  && evenDescIds[2] === 'even-precise' && evenDescIds[3] === 'even-mid' && evenDescIds[4] === 'even-skew'
+  && new Set(evenDescIds.slice(5)).size === 2
+  && evenDescIds.slice(5).every(id => (evenById[id] || {}).toolEvenness === null),
   evenDescIds.join(','))
 
 // 93) 关键反例：升序时 null 仍然在末尾（不能被当成最小值排到最前）
 const evenAsc = await call('/git-tree/sessions?sort=toolEvenness&order=asc')
 const evenAscIds = evenIds(evenAsc.body)
-ok('sort=toolEvenness&order=asc：0.12 → 0.33 → 1 → 1，null 仍在末尾',
-  evenAscIds.length === 6 && evenAscIds[0] === 'even-skew' && evenAscIds[1] === 'even-mid'
-  && evenAscIds.slice(2, 4).every(id => (evenById[id] || {}).toolEvenness === 1)
-  && evenAscIds.slice(4).every(id => (evenById[id] || {}).toolEvenness === null),
+ok('sort=toolEvenness&order=asc：0.119 → 0.3346 → 0.8157 → 1 → 1，null 仍在末尾',
+  evenAscIds.length === 7 && evenAscIds[0] === 'even-skew' && evenAscIds[1] === 'even-mid'
+  && evenAscIds[2] === 'even-precise'
+  && evenAscIds.slice(3, 5).every(id => (evenById[id] || {}).toolEvenness === 1)
+  && evenAscIds.slice(5).every(id => (evenById[id] || {}).toolEvenness === null),
   evenAscIds.join(','))
 
 // 94) /stats 与清单走同一份投影（publicSession），字段不会只在一处出现
 const evenSkewStats = await call('/git-tree/stats?sessionId=even-skew')
-ok('stats 的 session 里也有 toolEvenness=0.12（与清单同一份投影）',
-  evenSkewStats.status === 200 && (evenSkewStats.body.session || {}).toolEvenness === 0.12,
+ok('stats 的 session 里也有 toolEvenness=0.119（与清单同一份投影）',
+  evenSkewStats.status === 200 && (evenSkewStats.body.session || {}).toolEvenness === 0.119,
   JSON.stringify((evenSkewStats.body || {}).session))
 
 // ===== 工具密度趋势 callDensityTrend = 会话内部「在加速还是减速」的方向量 =====

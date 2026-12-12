@@ -546,7 +546,7 @@ export function pressureOf(session) {
 }
 
 /**
- * 工具分布均匀度 = 香农熵 / log2(唯一工具名数)，保留 2 位小数。
+ * 工具分布均匀度 = 香农熵 / log2(唯一工具名数)，保留 4 位小数。
  *   H = -Σ(p_i · log2 p_i)，p_i = 该工具调用次数 / 工具调用总数。
  *
  * 为什么除掉 log2(唯一工具名数)：原始熵会随「有几种工具」一起长，
@@ -581,11 +581,18 @@ export function toolEvennessOf(counts) {
   }
   const norm = Math.log2(values.length)
   if (!(norm > 0) || !Number.isFinite(entropy)) return null
-  /* 2 位小数：与 callDensityTrend 同一个口径（pressure / callsPerTurn 仍是 1 位，因为那两个
-   * 量本身就粗）。1 位在这里不够用 —— 实测 200 个会话只有 7 个不同取值，前 10 名只剩
-   * 0.9 / 0.8 两个值，排序等于没有；2 位把取值数拉到 40 左右，前 10 名有 7 个不同值。
-   * 界面侧 client.js 的 toolEvennessText 本来就按 Math.round(x*100)/100 显示，精度一步到位。 */
-  return Math.round(entropy / norm * 100) / 100
+  /* 4 位小数（分辨率 0.0001）。两轮提精度，每一轮都是用「真实取值数」验的，没有靠推断：
+   *  · 1 位：实测 200 个会话只剩 7 个不同取值，前 10 名只有 0.9 / 0.8 两个值，排序等于没有；
+   *  · 2 位：取值数约 40、前 10 名 7~8 个不同值 —— **但仍是塌缩的**：前 10 名的原始值两两
+   *    不同，实测最小差只有 0.00028（0.7929921734 vs 0.7927156490），2 位把它们压成同一个
+   *    0.79；「样本小所以值相同」是从样本量推出来的推断，量原始值才看得见这些差；
+   *  · 4 位：本机 200 个会话取值数 39 → 72，前 10 / 20 / 50 名各有 10 / 20 / 50 个不同值，
+   *    众数占比 6.9% → 1.4%，排序真的分得出先后（0.8158 / 0.793 / 0.7927 …）。
+   *    ⚠️ 这些绝对数字随会话增长而漂移（重跑时取值数 72→68、众数 1.4%→1.5% 都正常）；
+   *    **稳定的结论是前 10 / 20 / 50 名全部两两不同**，别拿某个具体数字当断言基准。
+   * 界面侧 client.js 的 toolEvennessText 同步按 Math.round(x*10000)/10000 显示且**不补零**：
+   * 0.793 显示成 0.793（不补成 0.7930），数字本身没有那一层精度就不虚报。 */
+  return Math.round(entropy / norm * 10000) / 10000
 }
 
 /* ── 工具调用密度趋势 callDensityTrend = 会话内部「在加速还是减速」的方向量 ────────
@@ -621,7 +628,8 @@ export function callDensityTrendOf(events, callsFirst, callsSecond) {
   const value = (callsSecond / second) / (callsFirst / half)
   if (!Number.isFinite(value)) return null
   /* 2 位小数：这个量实测集中在 0.85~1.2，1 位会把绝大多数会话挤成 0.9/1.0/1.2，
-   * 等于把方向量又拍回水平量（toolEvenness 也已从 1 位提到 2 位，同一个理由）。 */
+   * 等于把方向量又拍回水平量（toolEvenness 走的是同一条路：1 位 → 2 位 → 4 位，
+   * 每一档都用「真实取值数」验过）。 */
   return Math.round(value * 100) / 100
 }
 
@@ -846,7 +854,7 @@ function publicSession(session, burn) {
     // 每千条记录的压缩次数：没统计出来 / 0 条记录时是 null，不是 0。
     pressure,
     pressureHeavy: pressure !== null && pressure >= PRESSURE_HEAVY,
-    // 工具分布均匀度（1 位小数）：measureSession 里按工具名分布算好，算不出就是 null，
+    // 工具分布均匀度（4 位小数）：measureSession 里按工具名分布算好，算不出就是 null，
     // 绝不退回 0 —— 0 读起来是「极度偏科」，而「没算出来」是另一件事。
     toolEvenness: typeof session.toolEvenness === 'number' ? session.toolEvenness : null,
     /* 工具密度趋势（2 位小数，方向量）：同一条 measureSession 算好。null = 事件太少（< 20）、

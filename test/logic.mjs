@@ -819,7 +819,7 @@ function fakeRuntimeSmoke() {
   }));
   const sessionsNoPressureCapture = { nodes: captured.nodes, text: captured.text };
 
-  /* (k4b) 工具分布均匀度（Host 契约：publicSession.toolEvenness，0–1 一位小数）。
+  /* (k4b) 工具分布均匀度（Host 契约：publicSession.toolEvenness，0–1 四位小数）。
    *      0.44 = 少数工具吃掉绝大多数调用、0.83 = 接近均摊 —— 两行都要上屏且各带自己的数；
    *      第三行 toolEvenness=null（工具 0 次 / 不同工具名 < 2）→ **整段不渲染**。
    *      这条是端到端看门狗：把 client.js 里 evenText 的判空改成显示 0，
@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 390;
+const EXTRA_TOTAL = 392; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -5080,6 +5080,36 @@ testExtra('272 均匀度：有值就上屏，0.44 与 0.83 显示成不同的数
   assert.ok(en.indexOf('0.44') >= 0 && /even/i.test(en), 'en 也要带数值与标签: ' + en);
 });
 
+/* 272b 4 位精度真的上屏：Host 已算到 4 位，界面不许又舍回 2 位。
+ *      0.8158 → 「工具均匀 0.8158」（2 位会显示成 0.82，两层刻度就对不上了）。
+ *      这条与 Host 侧 apps-host 的 91e（0.8157）成对：一边守算，一边守显示。 */
+testExtra('272b 均匀度按 4 位渲染：0.8158 上屏（不是 0.82），有几位就显示几位', () => {
+  const four = X.toolEvennessText(0.8158, 'zh');
+  assert.ok(four.indexOf('0.8158') >= 0, '4 位没渲染出来: ' + four);
+  assert.strictEqual(four.indexOf('0.82'), -1, '被舍回 2 位了（0.82）: ' + four);
+  assert.ok(X.toolEvennessText(0.8158, 'en').indexOf('0.8158') >= 0, 'en 也要 4 位');
+  // 不补零：Host 给 0.793（本身只有 3 位有意义的数字）就显示 0.793，不补成 0.7930
+  const three = X.toolEvennessText(0.793, 'zh');
+  assert.ok(three.indexOf('0.793') >= 0, '0.793 没原样显示: ' + three);
+  assert.strictEqual(three.indexOf('0.7930'), -1, '补零等于凭空多报一层精度: ' + three);
+  // 0.82 这种本来就只有 2 位的值仍然显示 0.82（不因为刻度变细就补零到 4 位）
+  assert.ok(X.toolEvennessText(0.82, 'zh').indexOf('0.82') >= 0, '0.82 应原样显示');
+});
+
+/* 272c 列宽：4 位小数（0.8158）比 2 位（0.82）宽 2 个字符，会不会被裁？
+ *      这一格是 flex:0 0 auto 且**没有定宽**，多出的宽度由标题（flex:1 1 auto + min-width:0 +
+ *      省略号）让出，不会溢出也不会截断 —— 所以不需要「放宽列宽」；反过来说，谁给它加了
+ *      width / flex-basis / min-width，谁就必须在这里同时改宽，这条断言会先变红。 */
+testExtra('272c 均匀度格没有定宽：4 位小数由标题让出宽度，不裁切不换行', () => {
+  const bodies = cssRuleBodies('.gt-session-evenness');
+  assert.ok(bodies.length >= 1, '找不到 .gt-session-evenness 规则块，断言不能空转');
+  const all = bodies.join(' | ');
+  assert.ok(/flex\s*:\s*0\s+0\s+auto/.test(all), '该格不是 flex:0 0 auto（会参与伸缩）: ' + all);
+  assert.strictEqual(/(?:^|;)\s*(?:min-)?width\s*:/.test(all), false,
+    '该格被加了定宽：4 位小数（0.8158 比 0.82 宽 2 字符）会被裁掉，必须一并放宽: ' + all);
+  assert.ok(/white-space\s*:\s*nowrap/.test(all), '该格必须 nowrap（换行会撑高整行）: ' + all);
+});
+
 /* 273 null = 没算出来（工具 0 次 / 不同工具名 < 2）→ 整段不渲染。
  *     绝不能画成「—」或「0」：除零/单工具本来就算不出熵，那是缺失不是 0。 */
 testExtra('273 均匀度 null / 缺失：整段空串（不画 — 也不画 0）', () => {
@@ -5484,7 +5514,9 @@ testExtra('296 存在 @container 且至少两档不同宽度，从宽到窄阶�
     '宽度档必须从大到小排列（宽档在前，窄档在后）。现有: ' + JSON.stringify(found));
 });
 
-/* 297 两格必须都被 @container 覆盖：趋势 60px、均匀度 51px，是最先要撤的两格。 */
+/* 297 两格必须都被 @container 覆盖：趋势 60px、均匀度 51px（2 位口径；4 位小数后最宽
+ *      「工具均匀 0.8158」约 83px —— 见 272c 与 client.js 里 680 档的「精度注」），
+ *      是最先要撤的两格。 */
 testExtra('297 @container 里隐藏趋势格与均匀度格，且趋势先撤', () => {
   const grab = (sel) => {
     const re = new RegExp('@container\\s*\\(max-width:\\s*(\\d+)px\\)\\s*\\{\\s*' + sel
@@ -5505,6 +5537,8 @@ testExtra('297 @container 里隐藏趋势格与均匀度格，且趋势先撤', 
  *   含趋势 466 固定格 + 56 间隙 + 20 内边距 = 542px
  *   撤趋势 406 + 48 + 20 = 474px
  *   撤均匀度 355 + 40 + 20 = 415px
+ * 均匀度改 4 位小数后含它的两行各 +约31px（573 / 505，见 client.js 的「精度注」）：
+ * 620 与 560 两档仍高于需要宽，所以下面 NEED 不动 —— 动的只是标题余量。
  * 隐藏点必须 >= 该档需要宽，否则「已降级」的那一段仍然溢出（就是这次的 bug）。 */
 testExtra('298 容器查询阈值不低于实测「整行装得下的最小行宽」', () => {
   const NEED = { trend: 542, evenness: 474, meta: 415 };
