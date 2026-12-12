@@ -4427,6 +4427,192 @@ ok('statsReadyOf 边界：null/undefined/degraded → false；量到全 0 的会
   && srPure[3] === false && srPure[4] === true && srPure[5] === true,
   JSON.stringify(srPure))
 
+/* ===== 解压热路径（v1.83.1 性能改动）：稀疏 deadline 检查 + 跳过空 carry 拼接 =====
+ * 两处都是纯性能改动，所以这里印的是**不变量**，不是实现细节：
+ *   P1) 预算在**帧循环中途**耗尽时，这个会话整体返回 null（statsReady=false），绝不半算。
+ *       改法把内层重试循环的 Date.now 稀疏成每 32 次一次 —— 帧边界那次检查必须还在，
+ *       否则 200 帧的文件会被读完才「发现」超时。
+ *       怎么做到确定性：临时把 Date.now 换成「每取一次就前进 1 秒」，预算 8 秒 →
+ *       第 9 次取值必然过期。不依赖真实时钟快慢，CI 上每次结果一样。
+ *   P2) 帧边界落在**行中间**（carry 非空）时，统计与同一批记录的纯 .jsonl 逐字段一致。
+ *       跳过「(carry + text) 里的空串拼接」不能丢半行、不能把两行粘成一行。
+ * 两个都不碰 /sessions 的口径，只钉「优化不改变结论」。 */
+const PP_ROOT = join(FIXTURE_DIR, 'sessions-pipeline')
+const PP_PROJECT = join(PP_ROOT, '--pipeline-project--')
+mkdirSync(PP_PROJECT, { recursive: true })
+
+if (HAS_ZSTD) {
+  /* P1) 200 帧的会话 + 「每次取值前进 1 秒」的假时钟：必须在帧循环中途被截断。 */
+  const ppManyDir = join(PP_PROJECT, 'pp-many')
+  mkdirSync(ppManyDir, { recursive: true })
+  const ppManyFrames = []
+  for (let i = 0; i < 200; i += 1) {
+    ppManyFrames.push(zlib.zstdCompressSync(Buffer.from(JSON.stringify({ type: 'tool/call', data: { name: 'bash' } }) + '\n')))
+  }
+  const ppManyFile = join(ppManyDir, 'session.v4.jsonl.zstd')
+  writeFileSync(ppManyFile, Buffer.concat(ppManyFrames))
+  const ppMany = {
+    id: 'pp-many',
+    files: [{ path: ppManyFile, size: 1, mtime: NOW, zstd: true }],
+    records: 999, // 先填假值：证明 null 是判断出来的，不是初始值碰巧对
+    toolCalls: 999,
+    statsReady: true,
+  }
+  const realNow = Date.now
+  let ppTicks = 0
+  let ppRun
+  try {
+    // 用基准时刻 + 递增偏移：不依赖真实时钟，也不会因为测试跑得慢而变成另一种结局
+    const ppBase = realNow()
+    Date.now = () => ppBase + (ppTicks++ * 1000)
+    ppRun = await mod.enrichSessions([ppMany], 8000)
+  } finally {
+    Date.now = realNow
+  }
+  ok('预算在帧循环中途耗尽（200 帧文件 + 假时钟，第 9 次取值必过期）：整条会话为 null，不半算',
+    ppMany.statsReady === false
+    && ppMany.records === null
+    && ppMany.toolCalls === null
+    && ppRun.partial === true
+    && ppRun.statsMissing === 1
+    && ppTicks < 200, // 没读完 200 帧就停：帧边界那次检查真的还在
+    JSON.stringify({ statsReady: ppMany.statsReady, records: ppMany.records, ticks: ppTicks, run: ppRun }))
+
+  /* P2) 同一批记录写两种文件：磁盘切帧（帧边界落在行中间，carry 非空）vs 纯 .jsonl。 */
+  const ppRecords = [{ type: 'session', version: 4 }]
+  for (let i = 0; i < 30; i += 1) {
+    ppRecords.push({ type: 'tool/call', data: { name: 'bash', turn: 1, step: i } })
+    ppRecords.push({ type: 'tool/result', data: { message: { isError: i % 5 === 0 } } })
+  }
+  ppRecords.push({ type: 'user/message', data: { content: [{ type: 'text', text: 'carry 拼接跳过了也不能丢行' }] } })
+  ppRecords.push({ type: 'compaction/start', data: {} })
+  ppRecords.push({ type: 'llm/retry', data: { failure: { code: 'rate-limit' } } })
+  const ppText = ppRecords.map(r => JSON.stringify(r)).join('\n') + '\n'
+  const ppBytes = Buffer.from(ppText)
+  /* 切点选在**非换行的 ASCII 字节**上：既保证落在行中间（carry 一定非空），
+   * 又不会把多字节 UTF-8 字符拦腰切开（那会让每一帧各自解码出替换字符，测的就不是拼接而是坏数据）。 */
+  const ppFrameCount = 9
+  const ppStep = Math.floor(ppBytes.length / (ppFrameCount + 1))
+  const ppCuts = []
+  for (let i = 1; i <= ppFrameCount; i += 1) {
+    let at = ppStep * i
+    while (at < ppBytes.length && ((ppBytes[at] & 0xC0) === 0x80 || ppBytes[at] === 0x0A)) at += 1
+    ppCuts.push(at)
+  }
+  const ppChunks = []
+  let ppPrev = 0
+  for (const at of ppCuts) {
+    ppChunks.push(ppBytes.subarray(ppPrev, at))
+    ppPrev = at
+  }
+  ppChunks.push(ppBytes.subarray(ppPrev))
+  const ppSplitDir = join(PP_PROJECT, 'pp-split')
+  mkdirSync(ppSplitDir, { recursive: true })
+  const ppSplitFile = join(ppSplitDir, 'session.v4.jsonl.zstd')
+  writeFileSync(ppSplitFile, Buffer.concat(ppChunks.map(chunk => zlib.zstdCompressSync(chunk))))
+  const ppPlainDir = join(PP_PROJECT, 'pp-plain')
+  writePlainSession(ppPlainDir, ppRecords, new Date(NOW - 1000))
+
+  const ppSplit = {
+    id: 'pp-split',
+    files: [{ path: ppSplitFile, size: 1, mtime: NOW, zstd: true }],
+    statsReady: false,
+  }
+  const ppPlain = {
+    id: 'pp-plain',
+    files: [{ path: join(ppPlainDir, 'session.v1.jsonl'), size: 1, mtime: NOW, zstd: false }],
+    statsReady: false,
+  }
+  const ppRun2 = await mod.enrichSessions([ppSplit, ppPlain], 60 * 1000)
+  const ppKeys = ['records', 'toolCalls', 'compactions', 'title', 'toolFailRatio', 'llmRetries', 'userMessageShare']
+  ok('帧边界落在行中间（carry 非空）时，统计与纯 .jsonl 逐字段一致（跳过空拼接不丢行）',
+    ppSplit.statsReady === true
+    && ppPlain.statsReady === true
+    && ppRun2.statsMissing === 0
+    && ppKeys.every(k => ppSplit[k] === ppPlain[k])
+    && ppSplit.records === ppRecords.length,
+    JSON.stringify({ split: ppKeys.map(k => ppSplit[k]), plain: ppKeys.map(k => ppPlain[k]), records: ppSplit.records }))
+} else {
+  // Node < 22.15 没有 zstd：这两条测的是解压热路径，如实跳过（与上面 sess-zstd 的降级分支同一策略）
+  ok('[SKIP] 本机没有 zstd API，解压热路径的两条断言改为验证降级（statsReady=false）', true, 'skip')
+  ok('[SKIP] 本机没有 zstd API，carry 拼接一致性无法验证', true, 'skip')
+  console.log('  [skip] 本机 Node ' + process.versions.node + ' 没有 zstd API，已改验降级路径')
+}
+
+/* ===== 前缀扫描（性能改动）：8 次全文 includes → 1 次 64 字符前缀 =====
+ * 改动的前提：事件行的 type 一定落在行首 64 字符内（20 个大会话 / 350440 行 / 1230MB 实测 0 例外）。
+ * 这里不测实现细节，只钉**口径不变量**（改回全文 includes 应当全绿，因为两者等价）：
+ *   X1) 同一批记录换个行首（每行前面加两个空格，type 不在第 0 个字符、但仍在窗口内）
+ *       → 所有对外统计字段逐项一致；
+ *   X2) data.usage 被长正文推到第 64 字符之后，照样累加（用绝对值钉：107 输入 / 43 输出）；
+ *   X3) 超长行（200KB）仍然计 records；空行 / 纯空白行不计数（新 trim 快速路径不能动这个口径）。
+ * ⚠️ 最容易被写错的是 X2：把 usage 的闸门改成「前缀里找 'usage'」会立刻红 —— 这个词只在行尾。 */
+const PX_ROOT = join(FIXTURE_DIR, 'sessions-prefix')
+const PX_PROJECT = join(PX_ROOT, '--prefix-project--')
+mkdirSync(PX_PROJECT, { recursive: true })
+
+const pxRecords = [
+  { type: 'session', version: 4 },
+  { type: 'user/message', seq: 1, time: 2001, data: { content: [{ type: 'text', text: '前缀判断 vs 全文判断' }] } },
+  { type: 'tool/call', seq: 2, time: 2002, data: { turn: 1, step: 1, name: 'bash' } },
+  { type: 'tool/result', seq: 3, time: 2003, data: { message: { isError: false } } },
+  // 200 字符正文把 data.usage 推到行尾：前 64 字符里根本没有 'usage' 这个词
+  { type: 'assistant/message', seq: 4, time: 2004, data: { message: { content: [{ type: 'text', text: 'x'.repeat(200) }] }, usage: { inputTokens: 100, outputTokens: 40 } } },
+  { type: 'compaction/start', seq: 5, time: 2005, data: {} },
+  // compaction/summary 也带 data.usage（实测 3483 条 summary 全部如此），同样要累加
+  { type: 'compaction/summary', seq: 6, time: 2006, data: { shadowedTokenCount: 50, usage: { inputTokens: 7, outputTokens: 3 } } },
+  { type: 'llm/retry', seq: 7, time: 2007, data: { failure: { code: 'rate-limit' } } },
+  { type: 'job/settled', seq: 8, time: 2008, data: { startedAt: 1000, finishedAt: 1500 } },
+  { type: 'turn/start', seq: 9, time: 2009, data: { turn: 1 } },
+  { type: 'turn/end', seq: 10, time: 2109, data: { turn: 1 } },
+]
+const pxWrite = (name, lines, at) => {
+  const dir = join(PX_PROJECT, name)
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'session.v1.jsonl')
+  writeFileSync(file, lines.join('\n') + '\n')
+  utimesSync(file, at, at)
+  utimesSync(dir, at, at)
+}
+// ① 标准序列化：type 在第 0 个字符
+pxWrite('px-canon', pxRecords.map(r => JSON.stringify(r)), new Date(NOW - 7000))
+// ② 每行前面加两个空格：type 不在第 0 个字符，但仍在 64 字符窗口内 → 口径必须逐项一致
+pxWrite('px-padded', pxRecords.map(r => '  ' + JSON.stringify(r)), new Date(NOW - 6000))
+// ③ 超长行 + 空行 + 纯空白行：records 只数非空行，200KB 的大行照样算一条
+const pxBig = JSON.stringify({
+  type: 'tool/result', seq: 2, time: 3002,
+  data: { message: { isError: false }, text: 'y'.repeat(200 * 1024) },
+})
+pxWrite('px-long', [
+  '', '   ', '\t',
+  JSON.stringify({ type: 'session', version: 4 }),
+  '  ' + JSON.stringify({ type: 'user/message', seq: 1, time: 3001, data: { content: [{ type: 'text', text: '超长行也要计 records' }] } }),
+  pxBig,
+], new Date(NOW - 5000))
+process.env.GITTREE_SESSIONS_ROOT = PX_ROOT
+mod.resetSessionsCache()
+const pxRes = await call('/git-tree/sessions?sort=records&order=desc')
+const pxById = Object.fromEntries(((pxRes.body || {}).sessions || []).map(s => [s.id, s]))
+const pxKeys = ['title', 'records', 'compactions', 'toolCalls', 'burn', 'pressure', 'pressureHeavy',
+  'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio',
+  'callGapCv', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'jobDurationMs', 'toolFailRatio', 'statsReady']
+ok('X1 同一批记录：type 在行首 vs 前面有空格的两种写法 → 全部对外统计字段逐项一致（前缀判断 = 全文判断）',
+  pxRes.status === 200
+  && pxKeys.every(k => JSON.stringify((pxById['px-canon'] || {})[k]) === JSON.stringify((pxById['px-padded'] || {})[k]))
+  && (pxById['px-canon'] || {}).records === pxRecords.length,
+  JSON.stringify({ canon: (pxById['px-canon'] || {}).records, padded: (pxById['px-padded'] || {}).records }))
+ok('X2 data.usage 落在第 64 字符之后（长正文把它推到行尾）照样累加：9.73 token/事件、0.402 输出/输入',
+  (pxById['px-canon'] || {}).tokenInputPerEvent === 9.73
+  && (pxById['px-canon'] || {}).outputInputRatio === 0.402
+  && (pxById['px-padded'] || {}).tokenInputPerEvent === 9.73
+  && (pxById['px-padded'] || {}).outputInputRatio === 0.402,
+  JSON.stringify({ canon: [(pxById['px-canon'] || {}).tokenInputPerEvent, (pxById['px-canon'] || {}).outputInputRatio], padded: (pxById['px-padded'] || {}).tokenInputPerEvent }))
+ok('X3 超长行（200KB）仍然计 records；空行 / 纯空白行不计数（records = 3，且这行真的被解析）',
+  (pxById['px-long'] || {}).records === 3
+  && (pxById['px-long'] || {}).statsReady === true
+  && (pxById['px-long'] || {}).toolFailRatio === 0,
+  JSON.stringify({ records: (pxById['px-long'] || {}).records, ready: (pxById['px-long'] || {}).statsReady, toolFailRatio: (pxById['px-long'] || {}).toolFailRatio }))
+
 // 收尾：还原真配置（幂等）
 restoreConfig()
 ok('跑完后本机 apps.json 与开跑前一致', hadUserConfig

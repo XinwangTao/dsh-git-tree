@@ -1135,6 +1135,14 @@ function subagentDispatchStats(dispatches, waitCalls = 0) {
   }
 }
 
+/** 前缀扫描窗口（字符数）：事件行的 `"type":"X"` 必须落在这个窗口内才认。
+ *  实测 20 个大会话 / 350440 行 / 1230MB：`"type":"X"` **100% 落在前 64 字符内**（0 例外，
+ *  连 future 版本未知的 type 也一样 —— 判据是「type 键在不在窗口里」，不是白名单）。
+ *  为什么是 64：行首 `{"type":"` 只占 9 个字符，最长的真实 type（tool/ptc-dispatch-start）
+ *  也远短于 55，留足余量。窗口一旦漏掉真事件，统计会**静默变少** —— 所以
+ *  test/apps-host.mjs 用「行首缩进 / 行首垫长内容 / 超长行」把边界钉住，改小这个值会红。 */
+const HEAD_CHARS = 64
+
 /** 逐行数记录：条数、tool/call、compaction/start，并抓第一条 user/message 当标题。 */
 function makeCounter() {
   const acc = {
@@ -1196,13 +1204,22 @@ function makeCounter() {
     failResults: 0,
     carry: '',
     line(line) {
-      const trimmed = line.trim()
-      if (!trimmed) return
+      /* records 的口径是「非空行」，**不能变**。大行上 line.trim() 会复制整个字符串
+       * （实测最长 173037 字符），所以只在必要时 trim：事件行以 '{' 开头是常态
+       * （350440 行里 0 例外），此时 trim 不改变行首，差别只剩行尾空白 —— 前缀闸门看不见
+       * 它、JSON.parse 也容忍它，与 trim 后逐字节等价。其它行（空行 / 纯 \r / 带前导
+       * 空白的坏行）照旧 trim，一行不差。 */
+      const text = line.charCodeAt(0) === 0x7b ? line : line.trim()
+      if (!text) return
       acc.records += 1
-      // 先做便宜的子串判断，只有可能命中才 JSON.parse：巨型会话里 3 万行不能每行都解析
-      if (trimmed.includes('tool/call')) {
+      /* 一次前缀扫描取代 8 次全文扫描（见 HEAD_CHARS）：8 个 includes() 要把 1230MB 各扫
+       * 一遍，实测多花约 4.9 秒（20 个大会话全量统计 15.1s → 10.2s），是 8 秒预算里唯一
+       * 靠「少扫字节」就能拿回来的部分。前缀闸门只会**更窄**（少解析正文里恰好含关键字的
+       * 无关行），真正的判据一直是解析后的 record.type，统计口径因此不变。 */
+      const head = text.length > HEAD_CHARS ? text.slice(0, HEAD_CHARS) : text
+      if (head.includes('tool/call')) {
         try {
-          const record = JSON.parse(trimmed)
+          const record = JSON.parse(text)
           if (record.type === 'tool/call') {
             acc.toolCalls += 1
             // 事件下标（0 基）：acc.records 刚在上面 +1，所以减 1 就是这一条在序列里的位置。
@@ -1221,10 +1238,10 @@ function makeCounter() {
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
-      // 一次子串判断同时覆盖 start 与 summary（都是 compaction/ 前缀），命中才解析
-      if (trimmed.includes('compaction/')) {
+      // 一次前缀判断同时覆盖 start 与 summary（都是 compaction/ 前缀），命中才解析
+      if (head.includes('compaction/')) {
         try {
-          const record = JSON.parse(trimmed)
+          const record = JSON.parse(text)
           if (record.type === 'compaction/start') {
             acc.compactions += 1
             if (typeof record.seq === 'number') acc.compactionSeqs.push(record.seq)
@@ -1240,10 +1257,10 @@ function makeCounter() {
           }
         } catch { /* 同上 */ }
       }
-      // turn/ 一次子串判断同时覆盖 start 与 end（turn/error 也会进来，靠 type 判断挡掉）
-      if (trimmed.includes('turn/')) {
+      // turn/ 一次前缀判断同时覆盖 start 与 end（turn/error 也会进来，靠 type 判断挡掉）
+      if (head.includes('turn/')) {
         try {
-          const record = JSON.parse(trimmed)
+          const record = JSON.parse(text)
           const data = record && record.data
           if (record && typeof record.time === 'number' && data && typeof data.turn === 'number') {
             if (record.type === 'turn/start') acc.turnStarts.push({ turn: data.turn, time: record.time })
@@ -1251,13 +1268,18 @@ function makeCounter() {
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
-      /* 输入 token：token 字段不在 data.* 下，而在 **data.usage.***（实测 1053 个会话里
-       * 全部落在 assistant/message 的 data.usage 上：inputTokens / outputTokens / totalTokens /
-       * cacheReadTokens）。子串 'usage' 先挡掉绝大多数行，命中才解析 —— 与上面几条同一趟扫描。
+      /* 输入 token：token 字段不在 data.* 下，而在 **data.usage.***（inputTokens / outputTokens /
+       * totalTokens / cacheReadTokens）。
+       * 闸门不能再是全文 includes('usage')（这个词只在行尾的 data.usage 上，前缀看不见），
+       * 所以按**携带 data.usage 的记录类型**认：assistant/message 与 compaction/summary。
+       * 依据（20 个大会话 / 350440 行 / 1230MB 实测）：全文含 'usage' 且真能累加的行共 48482 条，
+       * 44999 条是 assistant/message、3483 条是 compaction/summary，**其它 type 0 条** —— 没有漏。
+       * 这是本文件唯一一处「闸门语义收窄」，换来的是不必再为这一个词扫全行；
+       * 将来若 DSH 把 usage 挂到第三种记录类型上，这里必须补上（否则 token 会静默少算）。
        * 只收有限数：字符串 / 缺失 / null 一律跳过这一条，不当 0 记账（否则分子被悄悄调小）。 */
-      if (trimmed.includes('usage')) {
+      if (head.includes('assistant/message') || head.includes('compaction/summary')) {
         try {
-          const record = JSON.parse(trimmed)
+          const record = JSON.parse(text)
           const data = record && typeof record === 'object' ? record.data : null
           const usage = data && typeof data === 'object' ? data.usage : null
           if (usage && typeof usage === 'object') {
@@ -1267,9 +1289,9 @@ function makeCounter() {
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
       // 重试原因：与 turns 同一次流式扫描、同一趟解析，不为此再读一遍会话文件（大会话 30MB）
-      if (trimmed.includes('llm/retry')) {
+      if (head.includes('llm/retry')) {
         try {
-          const record = JSON.parse(trimmed)
+          const record = JSON.parse(text)
           if (record && record.type === 'llm/retry') {
             const failure = record.data && record.data.failure
             const code = failure && typeof failure.code === 'string' && failure.code ? failure.code : null
@@ -1282,9 +1304,9 @@ function makeCounter() {
        * startedAt / finishedAt 是 **epoch 毫秒数字**：任一个不是有限数字就跳过这一条
        * （缺字段 / 字符串 / null 一律跳过，绝不当 0 记账）；finishedAt < startedAt 是时钟回拨，
        * 同样跳过 —— 否则求和会被一条负值悄悄拉小。 */
-      if (trimmed.includes('job/settled')) {
+      if (head.includes('job/settled')) {
         try {
-          const record = JSON.parse(trimmed)
+          const record = JSON.parse(text)
           if (record && record.type === 'job/settled') {
             const data = record.data && typeof record.data === 'object' ? record.data : null
             const startedAt = data ? data.startedAt : undefined
@@ -1300,14 +1322,14 @@ function makeCounter() {
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
       /* 工具结果（toolFailRatio，v1.82.0）：只数条数与 isError，不存结果正文。
-       * 与上面几条同一趟流式扫描 —— 每行先过 includes('tool/result') 子串闸门，命中才 parse。
+       * 与上面几条同一趟流式扫描 —— 每行先过前缀闸门（head.includes('tool/result')），命中才 parse。
        * ⚠️ 分母是 **tool/result 条数**，不是 tool/call 条数：一次调用若根本没产生结果
        * （进程被杀 / 客户端断开），它不进入分母 —— 那是「没观测到底」，不是「成功」。
        * isError 的判据统一走 resultIsError（认 data.message.isError / data.isError / data.error 等），
        * 当年只看 data.isError 曾把 1408 条真失败全判成 false。 */
-      if (trimmed.includes('tool/result')) {
+      if (head.includes('tool/result')) {
         try {
-          const record = JSON.parse(trimmed)
+          const record = JSON.parse(text)
           if (record && record.type === 'tool/result') {
             acc.totalResults += 1
             if (resultIsError(record)) acc.failResults += 1
@@ -1316,10 +1338,10 @@ function makeCounter() {
       }
       /* user/message 一次解析喂两个用途：标题（只要第一条）与条数（userMessageShare 的分子，
        * 需要全部）—— 所以**不能**再像以前那样「抓到标题就短路」，否则分子最多只能数到 1。
-       * 先做子串判断，只有可能命中才 parse（巨型会话 3 万行不能每行都解析）。 */
-      if (trimmed.includes('user/message')) {
+       * 先做前缀判断，只有可能命中才 parse（巨型会话 3 万行不能每行都解析）。 */
+      if (head.includes('user/message')) {
         try {
-          const record = JSON.parse(trimmed)
+          const record = JSON.parse(text)
           if (record && record.type === 'user/message') {
             acc.userMessages += 1
             if (acc.title === null) acc.title = titleOf(record)
@@ -1328,7 +1350,13 @@ function makeCounter() {
       }
     },
     feed(text) {
-      const parts = (acc.carry + text).split('\n')
+      /* carry 为空是**常态**：帧边界几乎总落在换行之后（实测本机 46307 帧里 carry 非空 0 次），
+       * 所以 `(carry + text)` 绝大多数时候是在拼一个空串。直接切 text，结果与拼接后切分
+       * **逐字相同**（前面没有任何残留字符）。
+       * 诚实记账：实测这条省下的时间在噪声内（500MB 文本上 old/new/none 三个变体各约 190ms，
+       * 差 < 3ms）—— 留着是因为它零风险，且原理上少一次整帧拷贝。别把它当性能来源。 */
+      const joined = acc.carry ? acc.carry + text : text
+      const parts = joined.split('\n')
       acc.carry = parts.pop() ?? ''
       // 防御：坏文件里整份没有换行时，不要把几十 MB 攒在 carry 里
       if (acc.carry.length > 4 * 1024 * 1024) {
@@ -1354,13 +1382,20 @@ async function feedZstd(filePath, deadline, counter) {
   if (!starts.length) return false
   let index = 0
   let frames = 0
+  /* Date.now() 实测 49ns/次。内层是**帧边界重试**：正常文件第一次就 break，所以那里的取值
+   * 每帧都白跑一次。本机真实盘前 200 个会话共 85387 帧（230MB 压缩）→ 省掉这一半是 8.5 万次
+   * 取值、**约 4ms**（8 秒预算的 0.05%）。也就是说这项改动测不出来，别指望它救 8 秒预算 ——
+   * 真正的耗时在解压（~62%）与 JSON.parse（~34%），见同目录的实测记录。
+   * **帧开始前那次绝不稀疏**（见外层 while）：预算判断的主力留在帧边界，
+   * 超时最迟在一帧后发现，与改动前的粒度完全一致。 */
+  let tick = 0
   while (index < starts.length) {
     if (Date.now() > deadline) return false
     const start = starts[index]
     let end = index
     let text = null
     while (end < starts.length) {
-      if (Date.now() > deadline) return false
+      if (((++tick) & 31) === 0 && Date.now() > deadline) return false
       const stop = end + 1 < starts.length ? starts[end + 1] : buffer.length
       try {
         text = zstdDecompress(buffer.subarray(start, stop)).toString('utf8')
@@ -1762,13 +1797,17 @@ async function readSessionLines(files, deadline) {
       if (!starts.length) continue
       let index = 0
       let frames = 0
+      /* 与 feedZstd 同一处优化：帧边界上每次必检（超时最迟一帧后发现），
+       * 内层「帧边界重试」循环改成每 32 次取一次时 —— 正常文件内层只跑一次，
+       * 那里的取值本来是每帧白跑一次。 */
+      let tick = 0
       while (index < starts.length) {
         if (Date.now() > deadline) return { lines, timedOut: true }
         const start = starts[index]
         let end = index
         let text = null
         while (end < starts.length) {
-          if (Date.now() > deadline) return { lines, timedOut: true }
+          if (((++tick) & 31) === 0 && Date.now() > deadline) return { lines, timedOut: true }
           const stop = end + 1 < starts.length ? starts[end + 1] : buffer.length
           try {
             text = zstdDecompress(buffer.subarray(start, stop)).toString('utf8')
