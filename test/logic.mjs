@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 365;
+const EXTRA_TOTAL = 372;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6651,6 +6651,118 @@ testExtra('365 回归：计数仍是单个 data-gt="sessions-count" 的 span，�
     'sessBurnNullCount 缺失：预算说明会跟着排序键变');
   assert.ok(src.indexOf('sessionBudgetNote(sessInfo, sessBurnNullCount, lang)') >= 0,
     '预算说明的判据不是 burn 口径（会把「这个指标不适用」误说成「Host 没算」）');
+});
+
+/* ===== 366–372 搜索时计数不混用未过滤 total（v1.57.0）=====
+ * Host 协议：total = 扫到的会话目录总数，q 只裁 sessions、不裁 total（index.js:2186 / docs/APPS.md）。
+ * 原缺陷：屏幕把 shown（过滤后行数）与 total 拼成「显示 1 / 共 1077 个」，读起来像「1077 个匹配」。
+ * 计数文案现在只有一个入口 sessionsCountText —— 下面直接打它，不靠渲染冒烟。 */
+
+/* 366 不搜索时一个字都不许变：这句仍是「显示 N / 共 M 个」，200 < 1077 =「只发了前 200 个」。 */
+testExtra('366 不搜索时计数文案保持原样（含 total，中英两版）', () => {
+  assert.strictEqual(X.sessionsCountText(200, 1077, false, 'zh'), '显示 200 / 共 1077 个',
+    '不搜索时的原句被改了（回归）');
+  assert.strictEqual(X.sessionsCountText(200, 1077, false, 'en'), 'showing 200 of 1077');
+  // 第三个参数缺省 / 非 true 时与旧行为逐字一致（老调用点不会因为新参数改口）
+  assert.strictEqual(X.sessionsCountText(200, 1077, undefined, 'zh'), '显示 200 / 共 1077 个');
+  assert.strictEqual(X.sessionsCountText(3, 3, 0, 'zh'), '显示 3 / 共 3 个', '只认布尔 true');
+  assert.strictEqual(X.sessionsCountText(200, 1077, false).indexOf('1077') >= 0, true,
+    '不搜索时 total 必须还在（缺 lang 回落 zh）');
+});
+
+/* 367 搜索态不复用 shown/total 的形状：两个数字各带一个名词，且走的是另一个 key。 */
+testExtra('367 搜索时换 key：两个数字各带名词，不再出现「显示 N / 共 M 个」的形状', () => {
+  const zh = X.sessionsCountText(1, 1077, true, 'zh');
+  assert.strictEqual(zh, '显示 1 个匹配 / 共 1077 个会话');
+  assert.ok(zh.indexOf('匹配') >= 0, '没说清 shown 是匹配数: ' + zh);
+  assert.ok(zh.indexOf('个会话') >= 0, 'total 没带「会话」这个名词，仍会被读成匹配总数: ' + zh);
+  assert.notStrictEqual(zh, X.t('zh', 'sessionsShown', { shown: 1, total: 1077 }),
+    '搜索态仍在用不搜索的那条文案');
+  assert.strictEqual(zh, X.t('zh', 'sessionsShownSearch', { shown: 1, total: 1077 }),
+    '搜索态没有走 sessionsShownSearch（换 key 是这条修复的核心）');
+  // 与探针固化的旧形状正则互斥：/显示 N \/ 共 M 个/ 不该再匹配搜索态
+  assert.strictEqual(/显示\s*\d+\s*\/\s*共\s*\d+\s*个/.test(zh), false,
+    '搜索态仍是旧形状（探针/读者都会读成「共 N 个匹配」）: ' + zh);
+  assert.strictEqual(/showing\s*\d+\s+of\s+\d+/.test(X.sessionsCountText(1, 1077, true, 'en')), false,
+    'en 搜索态仍是旧形状');
+});
+
+/* 368 形状差异不是「数字不同」：搜索（1 行）与不搜索（200 行）抹掉数字后仍不一样。 */
+testExtra('368 搜索态与不搜索态的文本形状不同（shown=1 与 shown=200 对照）', () => {
+  const shape = (s) => String(s).replace(/\d+/g, '#');
+  const search1 = X.sessionsCountText(1, 1077, true, 'zh');
+  const plain200 = X.sessionsCountText(200, 1077, false, 'zh');
+  assert.notStrictEqual(shape(search1), shape(plain200),
+    '两个状态只是数字不同、形状没变 —— 读者仍分不清「匹配」和「会话」');
+  // 搜索态换数字只换数字：同一套名词（1 行与 200 行都是同一句话）
+  assert.strictEqual(shape(X.sessionsCountText(200, 1077, true, 'zh')), shape(search1),
+    '搜索态在不同 shown 下换了措辞');
+  assert.strictEqual(shape(X.sessionsCountText(1, 30, true, 'en')), shape(X.sessionsCountText(9, 30, true, 'en')));
+});
+
+/* 369 中英双语齐备：三个新键两张表都有，插值不露 key 名。 */
+testExtra('369 新文案 zh/en 齐备且插值正确（缺一条语言就会露出 key）', () => {
+  ['zh', 'en'].forEach((lang) => {
+    const table = X.STRINGS[lang];
+    ['sessionsShownSearch', 'sessionsEmptySearch', 'sessionsLoadMoreSearch'].forEach((key) => {
+      assert.ok(Object.prototype.hasOwnProperty.call(table, key), lang + ' 缺少 ' + key);
+      assert.strictEqual(typeof table[key], 'string', lang + ' 的 ' + key + ' 不是字符串');
+      assert.ok(table[key].trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+    });
+    ['{shown}', '{total}'].forEach((ph) => {
+      assert.ok(table.sessionsShownSearch.indexOf(ph) >= 0, lang + ' 的计数文案缺 ' + ph);
+    });
+  });
+  assert.strictEqual(X.sessionsCountText(2, 1075, true, 'en'), 'showing 2 matches of 1075 sessions');
+  assert.strictEqual(X.t('en', 'sessionsEmptySearch'), 'No sessions match');
+  assert.strictEqual(X.sessionsMoreLabel(true, 'zh'), '加载更多匹配的会话');
+  assert.strictEqual(X.sessionsMoreLabel(true, 'en'), 'Load more matching sessions');
+  assert.strictEqual(X.sessionsMoreLabel(true), '加载更多匹配的会话', '缺 lang 应回落 zh');
+});
+
+/* 370 回归：计数元素仍是单个 [data-gt=sessions-count]；两个站点（顶栏 + 会话条）同一句话。 */
+testExtra('370 回归：计数仍是单个 data-gt="sessions-count"，两处站点都走 sessionsCountText', () => {
+  const hits = (src.match(/'data-gt': 'sessions-count'/g) || []).length;
+  assert.strictEqual(hits, 1, '计数元素的 data-gt 被改 / 被拆成多个: ' + hits);
+  const calls = (src.match(/sessionsCountText\(sessVisible\.length, sessTotal, sessSearching, lang\)/g) || []).length;
+  assert.strictEqual(calls, 2, '顶栏与会话条必须用同一个入口（否则两处会说两种话）: ' + calls);
+  assert.strictEqual((src.match(/tt\('sessionsShown'/g) || []).length, 0,
+    '还有站点直接用旧模板拼 total');
+  assert.ok(/const sessSearching = typeof sessQuery === 'string' && sessQuery\.trim\(\) !== '';/.test(src),
+    '搜索态判据不唯一（应为 Host 真正收到的 q = sessQuery）');
+  assert.ok(src.indexOf('sessionsEmptyNotice(sessInfo, lang, sessSearching)') >= 0,
+    '空列表文案没把搜索态传进去（会继续说「没有会话」）');
+});
+
+/* 371 第二个面：搜索态的翻页按钮不能承诺「更早的会话」，但仍由 hasMore 一处决定出现。 */
+testExtra('371 翻页行：搜索态说「更多匹配」，hasMore 判据不变、不搜索仍说「更早」', () => {
+  assert.strictEqual(X.sessionsMoreLabel(false, 'zh'), '加载更早的会话');
+  assert.notStrictEqual(X.sessionsMoreLabel(true, 'zh'), X.sessionsMoreLabel(false, 'zh'),
+    '搜索态还在说「加载更早的会话」——命中 2 条时点它不会有新匹配行');
+  const stub = (type, props, ...kids) => ({ type, props: Object.assign({}, props, { children: kids.length === 1 ? kids[0] : kids }) });
+  // 出现条件仍然只看 Host 的 hasMore：搜索态 + hasMore=false / 缺键依旧整行不存在
+  assert.strictEqual(X.sessionsMoreRow(stub, { hasMore: false, label: X.sessionsMoreLabel(true, 'zh') }), null);
+  assert.strictEqual(X.sessionsMoreRow(stub, { label: X.sessionsMoreLabel(true, 'zh') }), null);
+  const row = X.sessionsMoreRow(stub, { hasMore: true, label: X.sessionsMoreLabel(true, 'zh') });
+  assert.ok(row, 'host 说 hasMore 时这一行仍要出现（真 Host 在 >200 个匹配时翻得动）');
+  const first = (el) => (Array.isArray(el.props.children) ? el.props.children[0] : el.props.children);
+  assert.strictEqual(first(row).props.children, '加载更多匹配的会话');
+});
+
+/* 372 第三种说法：搜索没命中 ≠ 一个会话都没有（否则与同一行的「共 N 个会话」打架）。 */
+testExtra('372 搜索没命中说「没有匹配」，不搜索/缺省仍说「没有会话」，rootAbsent/missing 仍优先', () => {
+  const empty = { total: 0, missing: 0, rootAbsent: false };
+  assert.strictEqual(X.sessionsEmptyNotice(empty, 'zh').text, '没有会话', '旧调用点被改坏了');
+  assert.strictEqual(X.sessionsEmptyNotice(empty, 'zh', false).text, '没有会话');
+  assert.strictEqual(X.sessionsEmptyNotice(empty, 'zh', 1).text, '没有会话', '只认布尔 true');
+  const hit = X.sessionsEmptyNotice(empty, 'zh', true);
+  assert.strictEqual(hit.text, '没有匹配的会话');
+  assert.strictEqual(hit.kind, 'emptyMatch', '搜索态没走独立分支（kind 会与「没有会话」混在一起）');
+  assert.strictEqual(X.sessionsEmptyNotice(empty, 'en', true).text, 'No sessions match');
+  assert.strictEqual(X.sessionsEmptyNotice({ rootAbsent: true }, 'zh', true).kind, 'noRoot',
+    '目录都不存在时「没有匹配」也是假话');
+  assert.strictEqual(X.sessionsEmptyNotice({ missing: 2 }, 'zh', true).kind, 'missing',
+    '读不到的目录不该被说成「没有匹配」');
 });
 
 if (extraFailures.length) {

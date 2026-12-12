@@ -269,6 +269,9 @@
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
       sessionsEmpty: '没有会话',
+      /* 搜索没命中 ≠ 一个会话都没有：这时说「没有会话」与同一行的「共 N 个会话」直接打架
+       * （N > 0）。单独一个键，只在搜索态用。 */
+      sessionsEmptySearch: '没有匹配的会话',
       sessionsEnv: '这个环境不能请求本机会话列表（没有 fetch）',
       sessionsFailed: '读不到会话列表（{error}）',
       sessionsPartial: '部分会话统计未完成',
@@ -279,6 +282,12 @@
        * 「{n} 个会话目录读不到」——让刚装插件的人去找一个不存在的权限问题。
        * 单独一个键、**不复用 sessionsEmpty**：后者是「扫到目录但一个会话都没有」。 */
       sessionsNoRoot: '还没有会话记录。在这里跑一次对话就会出现。',
+      /* 搜索态（v1.57.0）：shown 是页面上列出来的行数，total 是 Host 扫到的会话目录总数
+       * （协议见 index.js:2186 与 docs/APPS.md：total 不随 q 变小，这是有意为之）。
+       * 两个数字必须各带一个名词，否则「显示 1 / 共 1077 个」会被读成「1 / 1077 个匹配」——
+       * 同一句话指着两个不同的集合（真实浏览器实测：搜「持续迭代」命中 1 条，原句仍是这句）。
+       * 不搜索时继续用 sessionsShown：那时 200 < 1077 的含义是「只发了前 200 个」，原句是准的。 */
+      sessionsShownSearch: '显示 {shown} 个匹配 / 共 {total} 个会话',
       sessionsShown: '显示 {shown} / 共 {total} 个',
       sessionsMeta: '记录 {records} · 压缩 {compactions} · 工具 {toolCalls}',
       // 上下文压力（每千条记录的压缩次数）：null / 0 都不上屏，所以格式串只在有压力时被用到
@@ -350,6 +359,11 @@
       /* 翻页（Host 契约：请求参数 offset + 响应字段 hasMore）。老 Host 没有这两个键 →
        * 按钮不出现，行为与改动前完全一致（判据见 sessionsHasMore）。 */
       sessionsLoadMore: '加载更早的会话',
+      /* 搜索态的翻页按钮文案：Host 的 hasMore 带 q 时算的是过滤后的列表
+       * （index.js：offset + page.length < picked.length），它承诺的是「还有更多匹配行」，
+       * 不是「更早的会话」。受控实测：命中 2 条 + hasMore=true 时按钮写着「加载更早的会话」，
+       * 点下去不会有新的匹配行（白点）。按钮本身不藏（>200 个匹配时真能翻出下一批），只把话说准。 */
+      sessionsLoadMoreSearch: '加载更多匹配的会话',
       sessionsLoadMoreFailed: '翻页失败（{error}）',
       /* Host 说还有、下一页却没带来任何新行：按钮要收起来并把话说清楚，
        * 绝不变成一个「点了也不涨行」的死按钮。 */
@@ -610,12 +624,19 @@
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
       sessionsEmpty: 'No sessions',
+      // No match is not "no sessions at all": the count line right above still says there are N.
+      sessionsEmptySearch: 'No sessions match',
       sessionsEnv: 'This environment cannot query the local session list (no fetch)',
       sessionsFailed: 'Could not read the session list ({error})',
       sessionsPartial: 'Some sessions are not fully counted yet',
       sessionsMissing: '{n} session folders could not be read (not zero)',
       // Fresh install (the session folder does not exist yet) is a normal starting point, not an error.
       sessionsNoRoot: 'No sessions yet. Run one conversation here and it will show up.',
+      // Search state (v1.57.0): shown = rows on screen, total = session folders scanned (the Host's
+      // protocol never shrinks total for q, on purpose). Each number needs its own noun, or
+      // "showing 1 of 1077" reads as "1 of 1077 matches" — one sentence pointing at two sets.
+      // Unsearched keeps sessionsShown: there 200 < 1077 means "only the first 200 were sent".
+      sessionsShownSearch: 'showing {shown} matches of {total} sessions',
       sessionsShown: 'showing {shown} of {total}',
       sessionsMeta: '{records} records · {compactions} compactions · {toolCalls} tool calls',
       sessionsPressure: '{value} /1k',
@@ -653,6 +674,8 @@
       sessionsUncountedNote: '{n} not measured',
       sessionsUncountedSort: '{n} not ranked (the metric does not apply to them)',
       sessionsLoadMore: 'Load earlier sessions',
+      // Under a query, hasMore counts filtered rows: it promises more matches, not older sessions.
+      sessionsLoadMoreSearch: 'Load more matching sessions',
       sessionsLoadMoreFailed: 'Could not load earlier sessions ({error})',
       sessionsLoadMoreStuck: 'That page added no new sessions (the host said there were more)',
       sessionsBudgetNote: 'Stats cover only the {n} most recent sessions (decoding budget is limited); older sessions are null, not zero',
@@ -1053,8 +1076,10 @@
    * 老 Host 没有 rootAbsent 键 → 不是布尔 true → 走后面两条，行为与升级前逐字一致。
    * 坏形状（字符串 "true"、数字 1）不当真：只认布尔 true，绝不替 Host 猜。
    * rootAbsent 与 missing 同时为真时以 rootAbsent 为准 —— 目录都不存在，missing 是同一个事实的旧说法，
-   * 再显示「读不到」就等于让人去找一个不存在的权限问题（本次要修的假报错）。 */
-  function sessionsEmptyNotice(info, lang) {
+   * 再显示「读不到」就等于让人去找一个不存在的权限问题（本次要修的假报错）。
+   * 第三个参数 searching（v1.57.0）：搜索没命中是第四种状态 —— 库里有 N 个会话、只是没有一个匹配，
+   * 说「没有会话」既不对又与上一行的「共 N 个会话」打架。只认布尔 true，缺省不改变任何旧行为。 */
+  function sessionsEmptyNotice(info, lang, searching) {
     const lg = isLang(lang) ? lang : 'zh';
     const o = info && typeof info === 'object' ? info : null;
     if (o && o.rootAbsent === true) {
@@ -1064,7 +1089,40 @@
     if (missing > 0) {
       return { kind: 'missing', text: t(lg, 'sessionsMissing', { n: missing }) };
     }
+    if (searching === true) {
+      return { kind: 'emptyMatch', text: t(lg, 'sessionsEmptySearch') };
+    }
     return { kind: 'empty', text: t(lg, 'sessionsEmpty') };
+  }
+
+  /* ===== 会话计数的唯一文案入口（v1.57.0）=====================================
+   * 为什么需要它：Host 协议里 total 是「扫到的会话目录总数」（index.js:2186 / docs/APPS.md），
+   * 搜索参数 q 只裁 sessions、不裁 total —— 这是有意为之，脚本和文档都依赖它。
+   * 错的是客户端把 total 与**过滤后**的 shown 拼进同一句没有名词的话：真实浏览器实测搜
+   * 「持续迭代」命中 1 条，屏幕写「显示 1 / 共 1077 个」，读起来像「一共 1077 个匹配」。
+   * 同一句话，两个数字指着两个不同的集合。
+   *
+   * 修法（只改客户端，不动 API）：搜索时给两个数字各配一个名词 ——
+   *   搜索态： 显示 {shown} 个匹配 / 共 {total} 个会话
+   *   不搜索： 显示 {shown} / 共 {total} 个（保持原样：200 < 1077 =「只发了前 200 个」）
+   * 为什么不干脆把 total 从搜索态里藏掉：库有多大是有用信息（用户真问过），藏掉只会让信息更少。
+   * 为什么不改 Host 的 total：那是协议，改它才是真的破坏别的消费者。
+   *
+   * 受控 A1（Host 忽略 q、原样回 10 行）下仍然写「10 个匹配」：客户端按契约信任 Host 对 q 的处理
+   * （这层信任是有意的 —— sessVisible 只在 loading 期间兜一层本地过滤），不在这里重复实现一套
+   * 过滤：两套口径打架比一个坏 Host 更难查。 */
+  function sessionsCountText(shown, total, searching, lang) {
+    const lg = isLang(lang) ? lang : 'zh';
+    const s = num(shown, 0);
+    const n = num(total, s);
+    return t(lg, searching === true ? 'sessionsShownSearch' : 'sessionsShown', { shown: s, total: n });
+  }
+
+  /** 「加载更早的会话」的文案（搜索态说「更多匹配的会话」，理由见 sessionsLoadMoreSearch 的注释）。
+   * 只决定文案：按钮出不出现仍由 Host 的 hasMore 一处决定（sessionsMoreRow）。 */
+  function sessionsMoreLabel(searching, lang) {
+    const lg = isLang(lang) ? lang : 'zh';
+    return t(lg, searching === true ? 'sessionsLoadMoreSearch' : 'sessionsLoadMore');
   }
 
   /** 「加载更早的会话」这一行的唯一构建入口（纯函数：只吃 h + 已经算好的文案）。
@@ -6827,11 +6885,17 @@
            * openSessionRow 的注释），j/k + Enter 与树视图同一套键位。
            * 排序永远走前端兜底（Host 也已排过，这里不改变结果，只保证换视图不用再请求）；
            * 过滤只在「列表还是本地缓存、Host 还没应答」时兜一层，避免展示不匹配的旧行。 */
+          /* 搜索态的唯一判据：Host 真的收到了 q（sessQuery），不是「输入框里有字」——
+           * 防抖期间 query 变了而 sessQuery 还没变，列表仍是旧的、没过滤，文案不能提前改口；
+           * 反过来，清空搜索时也要跟着 sessQuery 一起回到「不搜索」的说法。 */
+          const sessSearching = typeof sessQuery === 'string' && sessQuery.trim() !== '';
           const sessVisible = sortSessions(
             sessLoading && sessQuery ? filterSessions(sessList, sessQuery) : sessList,
             sessSort,
             'desc'
           );
+          /* total 仍是 Host 的「扫到的会话目录总数」（不随 q 变小），所以它只和 shown 一起交给
+           * sessionsCountText —— 措辞（搜索态两个数字各带名词）只在那一个地方决定。 */
           const sessTotal = sessInfo ? num(sessInfo.total, sessVisible.length) : sessVisible.length;
           /* 两个计数，说两件事（v1.56.0）：
            *  · sessNullCount = **当前排序键**下排不出来的行数（计数后缀的判据）。
@@ -6897,7 +6961,7 @@
           const sessHasMore = sessionsHasMore(sessInfo);
           /* 列表为空该说哪句话：唯一判据在 sessionsEmptyNotice（rootAbsent 优先于 missing）。
            * 空行已经说了同一句时，下面的 missing 说明条不再重复一遍。 */
-          const sessNotice = sessionsEmptyNotice(sessInfo, lang);
+          const sessNotice = sessionsEmptyNotice(sessInfo, lang, sessSearching);
           const sessEmptyRowShown = !sessLoading && !sessError && sessVisible.length === 0;
           /* 「这些没有统计」的解释条：只有真的存在未统计行、且 Host 报了预算数才出现 */
           const sessBudgetText = sessionBudgetNote(sessInfo, sessBurnNullCount, lang);
@@ -6905,7 +6969,7 @@
             hasMore: sessHasMore,
             loading: sessMoreLoading === true,
             disabled: sessLoading === true,
-            label: tt('sessionsLoadMore'),
+            label: sessionsMoreLabel(sessSearching, lang),
             loadingLabel: tt('sessionsLoading'),
             onLoad: onLoadMoreSessions,
           });
@@ -7214,7 +7278,7 @@
                * burn 键缺值仍是「其中 n 个未统计」，其它键缺值说「n 个排不出来（这个指标对它们不适用）」
                * —— 行都在、burn 也有值，只是这一维排不了，说成「没统计」会让人去查错的环节。 */
               h('span', { className: 'gt-sessions-count', 'data-gt': 'sessions-count' },
-                tt('sessionsShown', { shown: sessVisible.length, total: sessTotal })
+                sessionsCountText(sessVisible.length, sessTotal, sessSearching, lang)
                 + sessUncountedSuffix(sessNullCount, sessSort, lang))),
             sessLoading
               ? h('div', {
@@ -7366,7 +7430,7 @@
               h('span', { className: 'gt-name' }, tt('appName')),
               h('span', { className: 'gt-count' }, sessionsOpen
                 // 会话视图下这一格说的是会话数，不是事件数（两套计数不混用）
-                ? tt('sessionsShown', { shown: sessVisible.length, total: sessTotal })
+                ? sessionsCountText(sessVisible.length, sessTotal, sessSearching, lang)
                 : (searchActive
                   ? tt('countSearch', { hits: visibleRows.length, total: totalEvents })
                   : tt('countEvents', { events: totalEvents, lanes: lanes.length }))),
@@ -8266,8 +8330,12 @@
       mergeSessionPages: mergeSessionPages,
       sessionsListUrl: sessionsListUrl,
       sessionBudgetNote: sessionBudgetNote,
-      // 空会话列表该说哪句话（rootAbsent / missing / empty 三种状态）：纯函数给自测直接打
+      // 空会话列表该说哪句话（rootAbsent / missing / empty / emptyMatch 四种状态）：纯函数给自测直接打
       sessionsEmptyNotice: sessionsEmptyNotice,
+      // 计数文案的唯一入口（v1.57.0）：搜索态「N 个匹配 / 共 M 个会话」，不搜索保持原句
+      sessionsCountText: sessionsCountText,
+      // 翻页按钮的文案（搜索态说「更多匹配的会话」）：按钮出不出现仍只看 hasMore
+      sessionsMoreLabel: sessionsMoreLabel,
       sessionsMoreRow: sessionsMoreRow,
       SESSIONS_PAGE_LIMIT: SESSIONS_PAGE_LIMIT,
       // 只读预览另一个会话（GET /git-tree/history）：横幅/说明/入口按钮的纯函数给自测直接打
