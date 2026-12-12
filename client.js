@@ -4517,7 +4517,10 @@
     '.gt-session-time { flex:0 0 auto; min-width:52px; text-align:right; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
     '.gt-session-bar { flex:0 0 46px; height:4px; border-radius:2px; overflow:hidden; background: var(--dsw-alias-bg-layer-2,rgba(127,127,127,.16)); }',
     '.gt-session-bar-fill { display:block; height:100%; border-radius:2px; }',
-    '.gt-session-score { flex:0 0 2.4em; text-align:right; font-size:10.5px; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-secondary,#a8aeb8); }',
+    /* 一位小数（0–100.0）最多 5 个字符（"100.0"），2.4em 只够放 3 个数字 → 会溢出到色条上。
+     * flex-basis 给到 3.1em（10.5px 字号下约 32.6px）：tabular-nums 最宽 0.6em/字符时
+     * "100.0" 约 31.5px，仍有余量；用的是 flex:0 0 定宽，不参与收缩，不会把标题挤变形。 */
+    '.gt-session-score { flex:0 0 3.1em; text-align:right; font-size:10.5px; font-variant-numeric:tabular-nums; white-space:nowrap; color: var(--dsw-alias-label-secondary,#a8aeb8); }',
     /* 上下文压力：默认按次要标签色；heavy（>= 20 次/千条）才用警示色 */
     '.gt-session-pressure { flex:0 0 auto; font-size:10.5px; white-space:nowrap; font-variant-numeric:tabular-nums; color: var(--dsw-alias-label-tertiary,#8b919c); }',
     '.gt-session-pressure[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
@@ -7318,8 +7321,12 @@
                       background: BURN_COLORS[level] || BURN_COLORS.low,
                     },
                   })),
+              /* 分数文本：Host 的 burn 是 0–100.0 一位小数（改前是整数）。
+               * 补零到一位（53 → 53.0、53.44 → 53.4）：不补零的话 100 与 100.0 会长得不一样，
+               * 一列右对齐的数字会跳位。burn=null 仍是「未统计」两个字，不写 0 分。
+               * 色条宽度用的是同一个 burn 值（百分比），一位小数不影响它。 */
               h('span', { className: 'gt-session-score', 'data-level': level },
-                burnNone ? tt('sessionsUncounted') : String(burn)));
+                burnNone ? tt('sessionsUncounted') : burn.toFixed(1)));
           });
 
           /* aria-activedescendant 只在「选中行确实渲染着」时给值；无选中 / 选中行被过滤掉 → 不渲染

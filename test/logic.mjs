@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 388;
+const EXTRA_TOTAL = 390;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -7127,6 +7127,56 @@ testExtra('388 注释「其余 9 个键」= SESSION_SORT_KEYS 减去六个值格
     .replace(/\s*\n\s*\*\s*/g, ' ') // 列举跨了两行，先把注释行首的 '* ' 抹成空格
     .split(' / ').map((s) => s.trim());
   assert.deepStrictEqual(listed, rest, '注释列举的键与实际差集不一致');
+});
+
+/* 389–390：燃烧分改一位小数（0 ~ 100.0）之后的**渲染**契约
+ *
+ * 为什么要这两条：v1.68.0 把 Host 的 burn 从整数（0–100）改成一位小数（0.0–100.0），
+ * 渲染处从 String(burn) 换成 burn.toFixed(1) —— 于是 0 变成 "0.0"、100 变成 "100.0"。
+ * 这一列是右对齐的定宽格，少一位小数或多一个字符都直接影响观感与宽度，
+ * 所以用已有的会话视图渲染快照（sessionsCapture 里正好有 burn=100 与 burn=0 两行）
+ * 断到**真实渲染出的文本**上，而不是断 "String(53.44).toFixed(1)" 这种同义反复。
+ */
+
+/** 从会话视图的渲染快照里取某一行的分数格文本（取不到就 throw，避免断言空转）。 */
+function sessScoreText(cap, id) {
+  assert.ok(cap, 'smoke 未渲染会话视图');
+  const row = cap.nodes.find((n) => n.props && n.props['data-session'] === id);
+  assert.ok(row, '会话行没画出来：' + id + '（快照里只有 '
+    + cap.nodes.filter((n) => n.props && n.props['data-session']).map((n) => n.props['data-session']).join(',') + '）');
+  const kids = Array.isArray(row.props.children) ? row.props.children : [row.props.children];
+  const score = kids.find((c) => c && c.props && c.props.className === 'gt-session-score');
+  assert.ok(score, id + ' 缺少 .gt-session-score 分数格');
+  return score.props.children;
+}
+
+/* 389. burn=0 渲染成 "0.0"（不是 "0"、不是空串、也不是「未统计」） */
+testExtra('389 渲染 smoke burn=0 显示 0.0（补零，不省略小数位）', () => {
+  const txt = sessScoreText(smokeResult && smokeResult.sessionsCapture, 'sess-burn-b');
+  assert.strictEqual(typeof txt, 'string', 'burn=0 的分数格应渲染成字符串，实际 ' + typeof txt);
+  assert.strictEqual(txt, '0.0', 'burn=0 必须显示成 0.0，实际 ' + JSON.stringify(txt));
+  assert.notStrictEqual(txt, '0', 'burn=0 不许省掉小数位（整列会跳位）');
+  assert.notStrictEqual(txt, '', 'burn=0 不许渲染成空串（那是「没量到」的样子）');
+  assert.notStrictEqual(txt, X.STRINGS.zh.sessionsUncounted,
+    'burn=0 是量到的 0，不许说成「未统计」（那是 burn=null 的话）');
+  // 真 0 仍然是 low 档：色条有值，不像 null 那样留虚线占位
+  assert.strictEqual(X.burnLevel(0), 'low', 'burn=0 的档位应是 low');
+});
+
+/* 390. burn=100 渲染成 "100.0"（5 个字符 —— .gt-session-score 的 3.1em 就是按它算的） */
+testExtra('390 渲染 smoke burn=100 显示 100.0（5 个字符：3 位整数 + 小数点 + 1 位）', () => {
+  const txt = sessScoreText(smokeResult && smokeResult.sessionsCapture, 'sess-burn-a');
+  assert.strictEqual(txt, '100.0', 'burn=100 必须显示成 100.0，实际 ' + JSON.stringify(txt));
+  assert.strictEqual(txt.length, 5, '100.0 必须正好 5 个字符，实际 ' + txt.length + ' 个：' + txt);
+  assert.strictEqual(txt.indexOf('.'), 3, '小数点应在第 3 位（3 位整数），实际在第 ' + txt.indexOf('.') + ' 位');
+  assert.strictEqual(X.burnLevel(100), 'high', 'burn=100 的档位应是 high');
+  /* 源码断言（渲染快照量不到宽度，这条补的就是「放不放得下」）：
+   * 分数格必须容得下 5 个字符 —— 定宽 3.1em + 不换行。把 flex-basis 改回 2.4em 或删掉
+   * white-space:nowrap，"100.0" 就会溢出压到色条上，而上面几条渲染断言**不会**变红。 */
+  assert.ok(src.includes('.gt-session-score { flex:0 0 3.1em;'),
+    '.gt-session-score 的定宽不再是 3.1em（"100.0" 会放不下）');
+  assert.ok(/\.gt-session-score \{[^}]*white-space:nowrap/.test(src),
+    '.gt-session-score 丢了 white-space:nowrap（"100.0" 会被折行）');
 });
 
 if (extraFailures.length) {

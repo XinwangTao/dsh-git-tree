@@ -768,10 +768,11 @@ ok('默认 sort=burn：燃烧分从大到小，空目录排末尾',
 
 // 57) burn 的取值范围与手算值（不是只断言范围，而是钉死公式结果）
 const burnOf = Object.fromEntries(((bd.sessions) || []).map(s => [s.id, s.burn]))
-// 统计出数字的会话 burn 必须是 0..100 整数；空目录三项全 null → burn 是 null（见下面 65 条）
-ok('burn 是 0..100 的整数（未统计的会话为 null，不在此列）',
+// 统计出数字的会话 burn 必须是 0..100 的有限数字（一位小数）；整数也落在区间内。
+// 空目录三项全 null → burn 是 null（见下面 65 条）
+ok('burn 是 0..100 的数字（一位小数；未统计的会话为 null，不在此列）',
   (bd.sessions || []).filter(s => s.records !== null)
-    .every(s => Number.isInteger(s.burn) && s.burn >= 0 && s.burn <= 100),
+    .every(s => typeof s.burn === 'number' && Number.isFinite(s.burn) && s.burn >= 0 && s.burn <= 100),
   JSON.stringify(burnOf))
 ok('burn 按冻结公式手算：big=100 / mid=44 / small=10 / tiny=5 / empty=null',
   burnOf['burn-big'] === 100 && burnOf['burn-mid'] === 44 && burnOf['burn-small'] === 10
@@ -971,8 +972,9 @@ ok('空目录会话 records/compactions/toolCalls 全 null → burn=null（不�
 
 // 66) 反向：统计出数字的会话 burn 必须是数字，不能因为改判据被一起打成 null
 const statRows = (bd.sessions || []).filter(s => s.id !== 'burn-empty')
-ok('统计出数字的 4 个会话 burn 都是 0..100 整数（没被误判成 null）',
-  statRows.length === 4 && statRows.every(s => Number.isInteger(s.burn) && s.burn >= 0 && s.burn <= 100),
+ok('统计出数字的 4 个会话 burn 都是 0..100 的数字（没被误判成 null）',
+  statRows.length === 4
+  && statRows.every(s => typeof s.burn === 'number' && Number.isFinite(s.burn) && s.burn >= 0 && s.burn <= 100),
   JSON.stringify(Object.fromEntries(statRows.map(s => [s.id, s.burn]))))
 
 // 67) 排序路径与返回路径必须是同一条判据：burn=null ⟺ 三项统计全 null
@@ -2098,8 +2100,10 @@ ok('200 行里没有「统计全 null 却 burn=0」的行（未统计给 null �
 
 // 73) 有统计的 3 行仍然是真的数字（上限收窄没有把统计一起弄丢）
 const capStat = capRows.filter(s => s.records !== null)
-ok('200 行里有统计的 3 行 burn 都是 0..100 整数（不是 null）',
-  capStat.length === 3 && capStat.every(s => Number.isInteger(s.burn) && s.burn >= 0 && s.burn <= 100),
+ok('200 行里有统计的 3 行 burn 都是 0..100 的数字且互不相同（不是 null）',
+  capStat.length === 3
+  && capStat.every(s => typeof s.burn === 'number' && Number.isFinite(s.burn) && s.burn >= 0 && s.burn <= 100)
+  && new Set(capStat.map(s => s.burn)).size === 3,
   JSON.stringify(capStat.map(s => s.id + ':' + s.burn)))
 
 // ===== /git-tree/history：原始记录 → 面板节点 的映射与分页 =====
@@ -3771,6 +3775,78 @@ ok('两侧指纹都有时只比指纹，版本号不参与（代码相同 + 版�
   mod.staleFromHashes('same', 'same', true) === false
   && mod.staleFromHashes('same', 'other', false) === true,
   'hash wins over version')
+
+// ===== burn 刻度：一位小数（×10 round）不再把 66 倍长尾抹成同一格 =====
+/* 为什么另起一组 fixture：上面 57 条的会话三项比例都是整齐值（1 / 0.5 / 0.2），
+ * 整数刻度与一位小数结果完全相同，测不出「刻度太粗」这个缺陷。
+ * 这里用 maxRecords=500 当分母，让三个小会话的原生分落在 0.6 / 1.1 / 2.1
+ * （真机 200 个有统计的会话里，原始分的主体就挤在 0.2–3 这一带，而 records 是 66 倍长尾）：
+ *   整数 round → 1 / 1 / 2（两个会话同分 = 原始缺陷）
+ *   整数 ceil  → 1 / 2 / 3（不同分了，但最低两格占 81.5% = 更强的集中）
+ *   一位小数   → 0.6 / 1.1 / 2.1（三个互不相同，取值数与读数都对得上）
+ * 另配：三项全取最大（上限 100.0）、0 字节文件（真实的 0，不是 0.1）、空目录（null）。 */
+const PRECISION_ROOT = join(FIXTURE_DIR, 'sessions-burn-precision')
+const PRECISION_PROJECT = join(PRECISION_ROOT, '--burn-precision--')
+mkdirSync(PRECISION_PROJECT, { recursive: true })
+for (const [id, n, compactions, tools, title] of [
+  ['p-top', 500, 50, 50, '三项全满'],
+  ['p-max', 500, 0, 0, null],
+  ['p-a', 6, 0, 0, null],
+  ['p-b', 11, 0, 0, null],
+  ['p-c', 21, 0, 0, null],
+]) {
+  writePlainSession(join(PRECISION_PROJECT, id), burnRecords(n, compactions, tools, title), new Date(NOW - 5000))
+}
+// 0 字节会话文件：有文件 → 真的去点了（records=0 是量到的 0，不是 null）
+writePlainSession(join(PRECISION_PROJECT, 'p-zero'), [], new Date(NOW - 6000))
+// 空目录（没有可读文件）：三项统计 null
+const PRECISION_NULL = join(PRECISION_PROJECT, 'p-null')
+mkdirSync(PRECISION_NULL, { recursive: true })
+utimesSync(PRECISION_NULL, new Date(NOW - 1000), new Date(NOW - 1000))
+
+process.env.GITTREE_SESSIONS_ROOT = PRECISION_ROOT
+mod.resetSessionsCache()
+const precisionRes = await call('/git-tree/sessions?limit=20')
+const precisionRows = (precisionRes.body && precisionRes.body.sessions) || []
+const pBurn = Object.fromEntries(precisionRows.map(s => [s.id, s.burn]))
+const pIds = precisionRows.map(s => s.id)
+
+// 150) 刻度规则本身（钉住「一位小数 + round」的四个关键点）
+ok('burnScore(0) === 0：三项都量到 0 就是 0，不抬成 0.1（防伪造）',
+  mod.burnScore(0) === 0 && mod.burnScore(-1) === 0, 'raw=0 → ' + mod.burnScore(0))
+ok('burnScore(0.586) === 0.6：一位小数四舍五入（整数刻度只会给 1）',
+  mod.burnScore(0.586) === 0.6, 'raw=0.586 → ' + mod.burnScore(0.586))
+ok('burnScore(1.152) === 1.2：取到一位小数，整数刻度只能给 1',
+  mod.burnScore(1.152) === 1.2, 'raw=1.152 → ' + mod.burnScore(1.152))
+ok('burnScore(100) === 100 且浮点溢出（100.00000000000001）也收口到 100（不是 1000）',
+  mod.burnScore(100) === 100 && mod.burnScore(100.00000000000001) === 100,
+  JSON.stringify({ exact: mod.burnScore(100), over: mod.burnScore(100.00000000000001) }))
+
+// 151) 端到端：同一份清单里三个不同 records 的会话必须拿到三个不同的 burn
+const closeTo = (a, b) => typeof a === 'number' && Math.abs(a - b) < 1e-9
+ok('records 6/11/21（同一分母 500）→ burn 0.6/1.1/2.1，三个互不相同',
+  closeTo(pBurn['p-a'], 0.6) && closeTo(pBurn['p-b'], 1.1) && closeTo(pBurn['p-c'], 2.1)
+  && new Set([pBurn['p-a'], pBurn['p-b'], pBurn['p-c']]).size === 3,
+  JSON.stringify({ a: pBurn['p-a'], b: pBurn['p-b'], c: pBurn['p-c'] }))
+ok('一位小数生效：p-a/p-b/p-c 的 burn 都不是整数（Number.isInteger 全为 false）',
+  [pBurn['p-a'], pBurn['p-b'], pBurn['p-c']].every(v => typeof v === 'number' && !Number.isInteger(v)),
+  JSON.stringify([pBurn['p-a'], pBurn['p-b'], pBurn['p-c']]))
+ok('三档 records 10/100/1000（同一分母 1000）→ burn 0.5/5/50，三个互不相同',
+  new Set([mod.burnScore(0.5), mod.burnScore(5), mod.burnScore(50)]).size === 3,
+  JSON.stringify([mod.burnScore(0.5), mod.burnScore(5), mod.burnScore(50)]))
+ok('三项全取最大值的会话 burn === 100（一位小数不把上限顶成 100.1）',
+  pBurn['p-top'] === 100, 'p-top=' + pBurn['p-top'])
+ok('0 字节会话（records=0 是量到的 0）burn === 0，不是 0.1',
+  pBurn['p-zero'] === 0, 'p-zero=' + pBurn['p-zero'])
+
+// 152) 回归：burn 是一位小数（不是整数），null 语义不变（空目录仍是 null，排末尾）
+ok('所有有统计的会话 burn 都是 0..100 的有限数字（不会被一位小数判成 null）',
+  precisionRows.filter(s => s.records !== null)
+    .every(s => typeof s.burn === 'number' && Number.isFinite(s.burn) && s.burn >= 0 && s.burn <= 100),
+  JSON.stringify(pBurn))
+ok('空目录（三项全 null）burn 仍是 null 且排末尾（没有被一位小数变成 0 或 0.1）',
+  pBurn['p-null'] === null && pIds[pIds.length - 1] === 'p-null',
+  JSON.stringify({ burn: pBurn['p-null'], last: pIds[pIds.length - 1] }))
 
 // 收尾：还原真配置（幂等）
 restoreConfig()

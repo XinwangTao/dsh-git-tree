@@ -836,7 +836,10 @@ function publicSession(session, burn) {
     compactions: session.compactions,
     toolCalls: session.toolCalls,
     // 与 sortValue 用同一条判据（hasStats）：没统计出数字就是 null，不是 0。
-    burn: hasStats(session) && Number.isInteger(burn) ? burn : null,
+    /* 一位小数（0–100.0）也是有效值：`Number.isInteger` 会把 53.4 判成 null，那等于
+     * 「算出来了却说没算出来」。这里只认「有限数字」，null 语义仍然由 hasStats 决定 ——
+     * 没统计出来的会话照旧是 null（排末尾），量到 0 的会话照旧是 0（不是 null）。 */
+    burn: hasStats(session) && typeof burn === 'number' && Number.isFinite(burn) ? burn : null,
     // 每千条记录的压缩次数：没统计出来 / 0 条记录时是 null，不是 0。
     pressure,
     pressureHeavy: pressure !== null && pressure >= PRESSURE_HEAVY,
@@ -1976,7 +1979,39 @@ function sessionsCacheSummary() {
 }
 
 /**
- * 燃烧分：0–100 整数 = 100 × (0.5·records/最大值 + 0.3·compactions/最大值 + 0.2·toolCalls/最大值)。
+ * 燃烧分的取整规则：**0–100.0 一位小数，四舍五入（round）**。
+ *
+ * 历史：最初是 Math.round（整数），整数刻度把 66 倍的长尾压成一格 —— 实测本机
+ * 真实会话（records p50 382 / max 25367，66 倍）上，整数 round 的最低两格占 65.5%、
+ * 只有 12 个不同取值；改成 ceil 反而更糟（最低两格 81.5%），因为它把小数部分大的
+ * 会话全推进同一格。
+ *
+ * 真正的修法是把刻度改细十倍：`round(raw * 10) / 10`。同一批真实会话（n=200）
+ * 四方案同分母对比：
+ *   整数 round     → 12 个取值，最低格 3.5%，最低两格 65.5%
+ *   整数 ceil      → 12 个取值，最低格 40.0%，最低两格 81.5%
+ *   一位小数 round  → 37 个取值，最低格 **0.5%**，最低两格 **1.0%**
+ *   一位小数 ceil  → 37 个取值，最低格 1.0%，最低两格 1.5%
+ * 所以这里选 round：最低格与最低两格都更小，且取值数更多（37 > 36），
+ * 同时它就是「读出来的数」——ceil 会把 83.5076 显示成 83.6（报高 0.09），
+ * round 显示 83.5，与三项统计的字面读数一致。
+ *
+ * 为什么原生分 0 必须还是 0：三项都量到、但都是 0 是**真实的 0**（空会话），
+ * 抬到 0.1 就是把「什么都没发生」伪造成「有一点点燃烧」。同理「没统计出来」在出口
+ * 仍是 null（见 publicSession / hasStats），不靠这里兜底 —— 0 只留给真的量到 0。
+ *
+ * 上限 100.0 用 min 收口：三项都取最大值时数学上正好 100，但浮点求和可能给出
+ * 100.00000000000001，×10 后 round 会得到 1001 —— 所以先收口到 1000 再除以 10，
+ * 不让取整规则突破契约上界（1000 / 10 = 100）。
+ */
+export function burnScore(raw) {
+  if (!Number.isFinite(raw) || raw <= 0) return 0
+  return Math.min(1000, Math.round(raw * 10)) / 10
+}
+
+/**
+ * 燃烧分 = 100 × (0.5·records/最大值 + 0.3·compactions/最大值 + 0.2·toolCalls/最大值)。
+ * 取整规则不在这里：见上面的 burnScore（round，0–100.0 一位小数，上限收口）。
  * 分母取这份清单里三项各自的最大值（至少 1），**按整份清单算**，
  * 所以同一个会话的 burn 不会因为 limit / q / 排序而变形。
  * 三项为 null（没算出来：超预算、解不动、空目录）**在这个内部函数里**按 0 计入 ——
@@ -1997,7 +2032,8 @@ function burnMap(list) {
     const records = typeof session.records === 'number' ? session.records : 0
     const compactions = typeof session.compactions === 'number' ? session.compactions : 0
     const toolCalls = typeof session.toolCalls === 'number' ? session.toolCalls : 0
-    scores.set(session, Math.round(100 * (0.5 * records / maxRecords
+    // 原生分只算到小数，取整规则只在 burnScore 里写一遍（×10 round + 上限收口）
+    scores.set(session, burnScore(100 * (0.5 * records / maxRecords
       + 0.3 * compactions / maxCompactions
       + 0.2 * toolCalls / maxToolCalls)))
   }

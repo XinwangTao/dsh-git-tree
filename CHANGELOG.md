@@ -2,6 +2,37 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.68.0] - 2026-12-12
+
+**`burn` 是会话列表的默认排序键，却有 60.3% 的会话取同一个值 `1` —— 这个分数几乎不区分会话。** 根因不是权重（一个权重都没动），是**整数刻度配 66 倍长尾**：`maxRecords = 25335`、`records` 中位 382，`0.5 × records/maxRecords` 在中位处只有 **0.0075**，多数会话的原始分挤在 **0.6 ~ 2.6**，整数只剩 `0` / `1` / `2` / `3` 四档可用。本版把刻度改成 **1 位小数**（`Math.round(raw*10)/10`，上限仍收口在 100.0）。
+
+### Added
+
+- **`index.js` 新增 `burnScore(raw)`**：`Math.min(1000, Math.round(raw*10)) / 10`，对外值域 **0 ~ 100.0（1 位小数）**。先 `min` 收口再除 10，是因为三项都取最大值时浮点求和可能是 `100.00000000000001`，×10 后 `round` 会得到 `1001` —— 取整规则不能突破契约上界。
+- **`docs/APPS.md` 的 `burn` 小节**：原始分与取整规则拆成两步写（`raw` / `burn`），补上「`0` 是真实观测、`null` 才是没统计」，并补一段「为什么从整数改成 1 位小数」，含四方案同分母对比表。
+- **`docs/ARCHITECTURE.md` 新增第 71 节**「六十六倍的长尾，用整数是量不了的」：三条论点（相对分在长尾上必然塌缩 / 取整方向救不了分辨率 / 为什么选 `round` 不选 `ceil`）与一条可复用判断。
+
+### Changed
+
+- **`publicSession` 的有效性判据**：`Number.isInteger(burn)` → `typeof burn === 'number' && Number.isFinite(burn)`。旧判据会把 `53.4` 判成 `null`，等于「算出来了却说没算出来」；`null` 语义仍由 `hasStats` 决定，没统计出来的照旧 `null`。
+- **`burnScore` 对 `raw <= 0` 返回 `0`**：三项都量到、但原始分极低是**真实的 0**，抬成 `0.1` 就是把「什么都没发生」伪造成「有一点点燃烧」。
+- **会话行的分数文本改成 `burn.toFixed(1)`**：`53.44 → 53.4`、`0 → 0.0`、`100 → 100.0`；不补零的话 `100` 与 `100.0` 长得不一样，一列右对齐的数字会跳位。
+- **`.gt-session-score` 的 `flex-basis` 从 `2.4em` 改到 `3.1em` 并加 `white-space:nowrap`**：`100.0` 是 5 个字符，`2.4em` 装不下，会溢出压到色条上。
+- **`burn` 的同值堆叠被打散**：取值数 12 → 37、最低两格占比 81.5% → 1.0%、`burn = 1` 的占比 40.5% → 9.5%。第 70 节的排序键普查把 `burn` 算在「退化」里，那是整数刻度的判定；本版没有重跑普查，所以不宣布新档位 —— 但「8 个键没有独立信息」的总数不变（它仍与 `records` 共线）。
+
+### Verified
+
+- `node scripts/pii-scan.mjs` → `PII clean`，exit 0（新增文字里没有盘符路径、用户目录、token）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，六类全 PASS、0 警告（版本号那一类只看 `README.md` 与 `docs/*.md`，本段在 CHANGELOG 里，不参与）。
+- `node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空引用 0，exit 0。
+- `node -e` 四条自检：本段 `### Added` / `### Changed` / `### Verified` 三节齐；`docs/ARCHITECTURE.md` 含新节标题；`docs/APPS.md` 与 `docs/ARCHITECTURE.md` 里都不再把 `burn` 描述成整数刻度；两文件里都出现 `Math.round(raw*10)/10`。
+
+### 已知限制
+
+1. **`burn` 的对外类型变了**（整数 → 1 位小数）。任何按整数解析、比对或展示它的下游代码都要改 —— 这是破坏性变更，本版只保证 Host 与自带 `client.js` 一致。
+2. **`Math.ceil` 方案被实测否决**：整数 `ceil` 把最低两格集中度从 65% 推到 **81.5%**（比 `round` 更差），因为它把小数部分大的会话推进同一格。本版用 `round`，不要把它当成「更保守」的替代再提一次。
+3. **权重 0.5 / 0.3 / 0.2 一个字没动** —— 本版只改刻度分辨率，不改公式语义；分数量级、排序方向、`null` 语义都不变。
+
 ## [1.67.0] - 2026-12-12
 
 **上一版加的 `scripts/audit-sort-keys.mjs` 当时没接进 `npm test`，所以它不在回归里 —— 一个没人跑的检查等于没有检查。** 本版把它接进去，但**只接自检那一半**：进 CI 的是 `--self-test` 的 5 条内联断言，需要真实会话数据的完整普查仍然只能单独跑。
