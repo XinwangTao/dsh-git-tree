@@ -2,6 +2,47 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.76.0] - 2026-12-12
+
+**`dup` 把两种病因相反的重复混成了一个标签。** v1.75.0 只回答「切换排序键后看到的是不是同一份列表」，没回答**为什么**。实测两种成因的处方正好相反：`compactions` 与 `pressure` 前 20 名 20/20 相同，但两边前 20 行里相邻两行都有 **11/19（0.5789）** 取同一个值 —— 96% 的会话是 0，列表其实是被**同一条次级排序（相等值下按 `mtime` 降序）**排出来的，它们量的是不同的事，**删任何一个都不对**；`burn` 与 `toolCalls` 重叠 18/20，但 `burn` 的相邻同值只有 **0.3684**、`toolCalls` 只有 **0.0526** —— 这两个键的**值本身同序**，该合并或删一个。同一个 `dup` 给出相反的下一步动作，所以本版按 `tieRate` 拆成 `dupTie`（靠同一条次级排序）与 `dupValue`（值本身同序）。
+
+### Added
+
+- **每个键新增两个字段**：`tieRate`（该键**自己**前 20 行里相邻两行取同一值的比例，分母 19）与 `dupKind`（`'dupTie'` / `'dupValue'` / `null`）。`dupKind` 描述的是「它与 `topOverlapWith` 那个键的关系」：两边 `tieRate` 都 `>= TIE_HIGH_SHARE`（0.5）→ `dupTie`，否则 `dupValue`；**不是 `dup` 时为 `null`**（「没有重复」与「重复的原因是值同序」是两件事）。
+- **`overlapMatrix(tops, keys, n, seriesOf)` 新增可选第四参数** `seriesOf`（`Map<key, (number|null)[]>`，与 `tops` **同序**的前 20 个值）。不传时 `tieRate` / `dupKind` 一律 `null`，返回结构与 v1.75.0 逐字段兼容（自测 ⑬⑭⑮ 与旧调用方不受影响）。
+- **`--self-test` 从 15 条扩到 18 条**：⑯ 两边相邻同值 13/19 = 0.684 + 重叠 20/20 → `dupTie`；⑰ **重叠 20/20 但值两两不同 → `dupValue`**（最关键的一条：它证明「重叠相同 ≠ 机制相同」，若把 `dupKind` 写成恒 `dupTie` 必红）；⑱ 不传 `seriesOf` → `verdict` 仍是 `dup`，`tieRate` / `dupKind` 为 `null`。
+- **汇总新增一行机制明细**（表格与 `--json` 都有）：`前 20 名重叠（dup）：5 个 —— 值同序 3 个（burn、records、toolCalls）、靠次级排序 2 个（compactions、pressure）`；JSON 里对应 `summary.dupTie` / `summary.dupValue` / `summary.dupKindLine`（没有机制信息时 `dupKindLine` 为 `null`，不硬编一个「0 个」）。
+- **表格新增两列** `相邻同值` / `重复机制`，紧跟在 `重叠判定` 之后；dup 汇总行下面再加一行说明两种机制的处方差异。
+- **`--help` 补一节「机制细分」**：dupTie / dupValue 的判据、为什么处方相反、`tieRate` 只看前 20 行、`--skip-overlap` 时新字段为 `null`。
+
+### Changed
+
+- **新增阈值 `TIE_HIGH_SHARE = 0.5`**，注释写明来由：高的一侧 `compactions` / `pressure` 都是 0.5789，低的一侧 `burn` 0.3684、`records` / `toolCalls` 0.0526，0.5 落在 0.3684 ~ 0.5789 的空档里（两侧各留 0.13 / 0.08 余量）。**两边都要满足**：只看自己一侧会把 `burn ~ toolCalls`（自己 0.37、对方 0.05）错判成 `dupTie`。
+- **`analyze()` 的行对象补 `tieRate: null` / `dupKind: null` 占位**：这两个字段只有真跑 overlap 才回填，占位让 `--skip-overlap` 与 `--json` 的**字段集合保持稳定**（解析方不用判字段在不在）。
+- **`main()` 的 overlap 阶段除 `tops` 外还收集 `seriesOf`**：值序列与 id 序列都取该键降序的前 20 行，`tieRate` 量的才是「用户在这个排序键下看到的这 20 行」。
+- **`--json` 的 `criteria` 补 `overlapRows` / `overlapDupRatio` / `tieHighShare` / `tieRule`**：v1.75.0 只把重叠判据写进了人读的表格输出，机器读的 JSON 里看不到阈值。
+- **订正文件头「只对本机 Host 发一条 GET」的旧话**：跑 overlap 判据时另有 15 条，`--skip-overlap` 可省。
+
+### Verified
+
+- `node --check scripts/audit-sort-keys.mjs` → 通过，exit 0。
+- `node scripts/audit-sort-keys.mjs --self-test` → **18/18 通过**，exit 0。
+- `node scripts/audit-sort-keys.mjs`（20:03 的校准快照）→ 表格里 `compactions` / `pressure` 的 `相邻同值` 是 **0.5789** 且 `重复机制` = `dupTie`；`burn` **0.3684**、`records` **0.0526**、`toolCalls` **0.0526** 且都是 `dupValue`；汇总 `前 20 名重叠（dup）：5 个 —— 值同序 3 个（burn、records、toolCalls）、靠次级排序 2 个（compactions、pressure）`，exit 0。**二十分钟后同样的命令再跑，因 `mtime` 漂移变成 6 个（`mtime` 18/20 也进了 dup）、`compactions` 0.6842 —— 见已知限制 3，机制标签不变。**
+- `node scripts/audit-sort-keys.mjs --skip-overlap` → exit 0，`相邻同值` / `重复机制` 全列为 `n/a`，且不出现机制明细行（`summary.dupKindLine` 为 `null`）。
+- `node scripts/audit-sort-keys.mjs --json` → 合法 JSON（`JSON.parse` 通过），15 个键都带 `tieRate` / `dupKind`；`summary.dupTie = ["compactions","pressure"]`、`summary.dupValue` 含 `burn` / `records` / `toolCalls`；`criteria.tieHighShare = 0.5`，exit 0。
+- `node scripts/audit-sort-keys.mjs --help` → exit 0，输出里同时出现 `dupTie` 与 `dupValue`，并写明两者「处方相反」。
+- **回退验证 ①**：把 `dupKindOf` 改成恒返回 `'dupTie'` → 自测 **⑰ 变红**（17/18）。
+- **回退验证 ②**：把 `TIE_HIGH_SHARE` 从 0.5 改成 **0.3** → 真实数据里 `burn` **仍是 `dupValue`**（它自己 0.4211 够 0.3，但伙伴 `records` 只有 0.0526，「两边都」不成立）；改成 **0.05** 时 `burn` / `records` / `toolCalls` 才一起翻成 `dupTie`，而 `mtime`（0.0000）仍是 `dupValue` —— 证明这条比较是承重的。两条都还原，`sha256` 与备份一致、18/18 复绿。
+- `node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- `node scripts/check-changelog-completeness.mjs --pre-tag` → `PRE-TAG=PASS`，exit 0。
+- **本版只改 `scripts/audit-sort-keys.mjs` 与本文件**，`index.js` / `client.js` / `test/*` / `package.json` 一个字未动 —— 所以 `verdict` 与 `topVerdict` 的既有结论不变。
+
+### 已知限制
+
+1. **阈值 0.5 是从当前数据定的**（0.3684 ~ 0.5789 的空档），不是理论推导；出现 0.45~0.55 的骑墙样本时说明这个键的同值程度正好在中间，那是需要重定阈值的信号。另外判据是**合取**：伙伴那一侧低时，自己再高也不会判 `dupTie`（`burn` 0.4211 对 `records` 0.0526 就是 `dupValue`）—— 这是有意的，机制描述的是**一对键**的关系。
+2. **`tieRate` 只看前 20 行**：第 21 行之后是否同值不影响它；样本不足 20 个有值行、或值序列短于 20 个位置时 `tieRate` 为 `null`（不猜）。**整列都是 `null`（覆盖率 0）时也是 `null` 而不是 1.0** —— 那种情况下 `dupKind` 按「不满足两者都 >= 0.5」记 `dupValue`，等于「不知道机制」，不是「确认值同序」。
+3. **名单和数字会漂移**：`dup` 是当时 `mtime` 序的快照。实测同一小时内 `compactions` 的 `tieRate` 从 0.5789 走到 0.6842，`mtime` 与 `compactions` 的重叠从 15/20 涨到 18/20（`ok` → `dup`），dup 名单从 5 个变 6 个。**稳定的只有机制标签**（`compactions` / `pressure` 始终 `dupTie`，`burn` / `records` / `toolCalls` 始终 `dupValue`），具体数字不要当基准。
+
 ## [1.75.0] - 2026-12-12
 
 **加一条用 ρ 量不到的判据：切换排序键后，用户看到的是不是同一份列表。** 15 个键两两比前 20 名 id 集合，实测 **5 个键判 `dup`**：`compactions` 与 `pressure` **前 20 名完全相同（20/20）** —— 用户在这两个选项之间切换，看到的是**一字不差的同一份列表**；`burn` 与 `toolCalls`（18/20）、`records` 与 `burn`（17/20）同理。而 `collinear` 只按 |ρ| 标出前一对，**ρ 量的是值的单调相关，用户看的是列表 —— 这两件事不是一回事**：`mtime` 与 `compactions` 的 ρ 只有 0.15，前 20 名却重叠 **15/20**（因为 `compactions` 96% 是 0，相等值下按 `mtime` 降序做次级排序，前段其实由时间决定）。
@@ -17,7 +58,7 @@
 
 - **`fetchSessions(limit)` 增加第二个参数 `sortKey`**：传了就拼 `&sort=<key>&order=desc`，不传与原来逐字节一致（现有调用方无需改动）。
 - **`summarize(rows)` 增加可选第二参数 `overlaps`**：不传（或传 `null`）时 `summary` 里**不出现** `overlapCounts` / `dup` / `overlapLine`，原有 12 条自测行为不变。
-- **`dup` 进 `summary.redundant` 并集**：理由与 `collinear` 不同但处方相同 —— 用户切过去看到同一份列表，**这个选项没有带来新视角**。
+  ~~- **`dup` 进 `summary.redundant` 并集**~~ —— **这条当时写错了，代码里并没有这么做**：`REDUNDANT_VERDICTS` 只有 `scale-collapse / degenerate / collinear / low-coverage` 四项，`dup` 从未进入。实测汇总里 `compactions` / `pressure` 至今不在「没有独立信息的键」名单中（它们被判 `sparse`）。**本条由 v1.76.0 订正；行为未改，只订正这句谎报。**
 - **修掉 4 处硬编码的「12 条断言」**（文件头、节标题、函数注释、运行输出），运行输出改成不写死条数。
 
 ### Verified

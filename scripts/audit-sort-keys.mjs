@@ -79,17 +79,41 @@
  * 也**不进** redundant（没有独立信息）的并集：它说的是「前 N 名有重复取值」这个观察，
  * 既不是「这一维没信息」，也不是「要改刻度 / 要提精度」。
  *
+ * ## 第三条判据的机制细分：dupTie / dupValue（同一顶帽子下的两种病，处方相反）
+ *
+ * 「前 20 名重叠 >= 16/20」只说明**用户切过去看到同一份列表**，没说**为什么**。
+ * 实测有两个成因，而且处方正好相反：
+ *
+ *   tieRate = 该键自己前 20 行里，相邻两行取同一个值的比例（分母 19）
+ *             compactions 11/19 = 0.5789、pressure 11/19 = 0.5789、
+ *             burn 7/19 = 0.3684、records 1/19 = 0.0526、toolCalls 1/19 = 0.0526
+ *
+ *   dupTie   两边 tieRate 都 >= 0.5 —— 两个键在多数会话上取同一个值（96% 是 0），
+ *            前 20 名其实是被**同一条次级排序**（相等值下按 mtime 降序）排出来的。
+ *            它们量的是不同的事，**删任何一个都不对**；真正的问题是「这个键在多数
+ *            会话上没有信息」，处方是提覆盖率 / 换判据。
+ *   dupValue 否则 —— 值本身就同序（burn ~ toolCalls / records），两个键确实在量
+ *            同一件事，处方是合并或删一个。
+ *
+ * 同一条 dup 判据给出相反的两个下一步动作，所以必须分开标；阈值 0.5 的来由见
+ * TIE_HIGH_SHARE 的注释（实测空档 0.3684 ~ 0.5789）。
+ *
+ * tieRate 只在真跑 overlap 时算得出（要按每个键各排一次，才有「该键自己的前 20 行」）；
+ * overlapMatrix(tops, keys, n) 不传 seriesOf 时 tieRate / dupKind 一律 null，
+ * 旧调用方与 ⑬⑭⑮ 的行为不变。
+ *
  * ## 用法
  *   node scripts/audit-sort-keys.mjs              终端表格（默认 200 个样本）
  *   node scripts/audit-sort-keys.mjs --limit 50   只看前 50 个
  *   node scripts/audit-sort-keys.mjs --json       机器可读（合法 JSON，不含表格）
- *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 15 条断言（不读磁盘、不连 Host）
+ *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
  *   node scripts/audit-sort-keys.mjs --help
  *
  * 退出码：0 = 正常（self-test 全过 / 普查跑完）；1 = self-test 有断言失败；
  *         2 = 参数错误，或者没有可分析的样本（测不了，不是「全部通过」）。
  *
- * 全程只读：只对本机 Host 发一条 GET，不写会话目录、不联网。
+ * 全程只读：对本机 Host 发 1 条 GET（跑 overlap 判据时另有 15 条，--skip-overlap 可省），
+ * 不写会话目录、不联网。
  */
 
 import { dirname, join } from 'node:path'
@@ -132,6 +156,19 @@ const MIN_PAIRED = 3               // 算相关系数至少要 3 对（与 check
  * 因为脚本拿不到未取整的原始值，无法区分「取整压平」与「样本太小本来就相等」。 */
 const TOP_ROWS = 10
 const TOP_DENSE_RATIO = 0.9
+
+/* dup 的机制细分阈值：两边 tieRate 都 >= 0.5 才叫 dupTie（靠同一条次级排序）。
+ *
+ * 0.5 是从实测定的，两侧都留了余量（200 个会话的前 20 行，相邻同值比例）：
+ *   靠次级排序  compactions 11/19 = 0.5789、pressure 11/19 = 0.5789
+ *              （96% 的会话是 0；相等值下按 mtime 降序排，前 20 名其实由时间决定）
+ *   值本身同序  burn 7/19 = 0.3684、records 1/19 = 0.0526、toolCalls 1/19 = 0.0526
+ * 0.3684 与 0.5789 之间有空档，0.5 落在中间：离值同序那一侧还有 0.13 的余量，
+ * 离次级排序那一侧还有 0.08。**两边都要满足**：只看自己会把 burn ~ toolCalls
+ * 这种「自己 0.37、对方 0.05」错判成 dupTie（真正的机制是值本身同序）。
+ * 出现 0.45~0.55 的骑墙样本时，说明这个键的同值程度正好在中间 —— 那是要重定阈值的信号，
+ * 不是让它在两个标签之间摇摆的理由。 */
+const TIE_HIGH_SHARE = 0.5
 
 /** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 15 个键。 */
 const SORT_KEYS = [
@@ -415,6 +452,10 @@ function analyze(samples, keys) {
       maxAbsRho: maxRho === null ? null : Math.abs(maxRho),
       maxRhoWith,
       present: d.present,
+      /* 这两个字段只有真跑 overlap（main() 里回填）才算得出来；
+       * 先占位 null，让 --skip-overlap 与 --json 的字段集合保持稳定（解析方不用判字段存在）。 */
+      tieRate: null,
+      dupKind: null,
       verdict: 'ok',
       why: '',
     }
@@ -438,6 +479,37 @@ function analyze(samples, keys) {
 const OVERLAP_ROWS = 20
 const OVERLAP_DUP_RATIO = 0.8
 
+/**
+ * 「这个键自己的前 20 行里，相邻两行有多少对取同一个值」。
+ *
+ * values 必须是**按该键降序**取的前 n 个值（与 tops 同序），否则量到的不是
+ * 「用户在这个排序键下看到的这 20 行」，而是别的次序 —— 那就答错了问题。
+ *
+ * null 也算相等（null === null 为 true）：两个都量不到的会话在列表里是并列的，
+ * 先后确实由次级排序决定。但**整列都是 null** 时必须返回 null —— 那说明这个键
+ * 压根没量到，不是「大量同值」；报成 1.0 会把「没测」说成「同值」。
+ */
+function tieRateOf(values) {
+  if (!Array.isArray(values) || values.length < 2) return null
+  if (values.every((v) => v === null)) return null
+  let tied = 0
+  for (let i = 0; i + 1 < values.length; i += 1) if (values[i] === values[i + 1]) tied += 1
+  return tied / (values.length - 1)
+}
+
+/**
+ * dup 的机制子标签：描述「这个键与它的 topOverlapWith 那一个」的关系。
+ * 两边 tieRate 都 >= TIE_HIGH_SHARE → dupTie（靠同一条次级排序）；
+ * 否则 dupValue（值本身同序）。任一侧为 null（这个键没量到）按「不满足两者都高」处理，
+ * 记 dupValue —— 拿不到证据时不**声称**是次级排序导致的。
+ * 只有判了 dup 才调用本函数：**不是 dup 时 dupKind 是 null，不是 dupValue**
+ * （「没有重复」与「重复的原因是值同序」是两件事）。
+ */
+function dupKindOf(a, b) {
+  if (a === null || b === null) return 'dupValue'
+  return a >= TIE_HIGH_SHARE && b >= TIE_HIGH_SHARE ? 'dupTie' : 'dupValue'
+}
+
 /** 两个 id 列表的交集大小。 */
 function overlapOf(a, b) {
   const setB = new Set(b)
@@ -447,17 +519,31 @@ function overlapOf(a, b) {
 }
 
 /**
- * 对每个键算出「与其它键的前 N 名 id 列表的最高重叠」。
- * tops: Map<key, string[]>（已按该键降序排好的前 N 个 id）
- * 返回 Map<key, { count, with, verdict, ratio }>
- * 样本不足（任一键的前 N 名不足 N 个）时 verdict = 'n/a'。
+ * 对每个键算出「与其它键的前 N 名 id 列表的最高重叠」，并在给了值序列时细分机制。
+ *
+ * tops:     Map<key, string[]>（已按该键降序排好的前 N 个 id）
+ * seriesOf: 可选，Map<key, (number|null)[]> —— 与 tops **同序**的前 N 个值，
+ *           用来算 tieRate（相邻同值比例）与 dupKind（dupTie / dupValue）。
+ *           不传时 tieRate / dupKind 一律 null，返回结构向后兼容（v1.75.0 的调用方
+ *           与自测 ⑬⑭⑮ 不受影响）。
+ *
+ * 返回 Map<key, { count, with, ratio, verdict, tieRate, dupKind }>
+ * 样本不足（任一键的前 N 名不足 N 个）时 verdict = 'n/a'，dupKind 为 null。
  */
-function overlapMatrix(tops, keys, n) {
+function overlapMatrix(tops, keys, n, seriesOf) {
+  const hasSeries = seriesOf instanceof Map
+  const tieOf = (key) => {
+    if (!hasSeries) return null
+    const values = seriesOf.get(key)
+    /* 值序列短于 n 个位置时不下结论（与 tops 不足 n 个同一条纪律：不拿 3 个样本硬比 20 个位置）。 */
+    if (!Array.isArray(values) || values.length < n) return null
+    return tieRateOf(values.slice(0, n))
+  }
   const out = new Map()
   for (const key of keys) {
     const mine = tops.get(key) || []
     if (mine.length < n) {
-      out.set(key, { count: null, with: null, ratio: null, verdict: 'n/a' })
+      out.set(key, { count: null, with: null, ratio: null, verdict: 'n/a', tieRate: tieOf(key), dupKind: null })
       continue
     }
     let best = -1
@@ -470,16 +556,15 @@ function overlapMatrix(tops, keys, n) {
       if (count > best) { best = count; bestWith = other }
     }
     if (best < 0) {
-      out.set(key, { count: null, with: null, ratio: null, verdict: 'n/a' })
+      out.set(key, { count: null, with: null, ratio: null, verdict: 'n/a', tieRate: tieOf(key), dupKind: null })
       continue
     }
     const ratio = best / n
-    out.set(key, {
-      count: best,
-      with: bestWith,
-      ratio,
-      verdict: ratio >= OVERLAP_DUP_RATIO ? 'dup' : 'ok',
-    })
+    const verdict = ratio >= OVERLAP_DUP_RATIO ? 'dup' : 'ok'
+    const tieRate = tieOf(key)
+    /* 没有值序列（没跑 overlap 的旧调用方）时不猜机制：dupKind 为 null 而不是 dupValue。 */
+    const dupKind = hasSeries && verdict === 'dup' ? dupKindOf(tieRate, tieOf(bestWith)) : null
+    out.set(key, { count: best, with: bestWith, ratio, verdict, tieRate, dupKind })
   }
   return out
 }
@@ -503,6 +588,19 @@ function summarize(rows, overlaps) {
     for (const item of overlaps) if (item.verdict === 'dup') dup.push(item.key)
   }
   const hasOverlap = Array.isArray(overlaps) && overlaps.length > 0
+  /* dup 的机制细分：把「值本身同序」与「靠同一条次级排序」分开数 —— 处方相反。
+   * 只有真跑过 overlap 且带了值序列（tieRate 非 null 或 dupKind 非 null）时才出这两个集合；
+   * 否则 dupKindLine 为 null，不硬编一个「值同序 0 个」去冒充结论。 */
+  const dupTie = []
+  const dupValue = []
+  if (hasOverlap) {
+    for (const item of overlaps) {
+      if (item.verdict !== 'dup') continue
+      if (item.dupKind === 'dupTie') dupTie.push(item.key)
+      else if (item.dupKind === 'dupValue') dupValue.push(item.key)
+    }
+  }
+  const kindsKnown = hasOverlap && dupTie.length + dupValue.length > 0
   return {
     counts,
     topCounts,
@@ -511,6 +609,13 @@ function summarize(rows, overlaps) {
     sparse,
     dense,
     dup,
+    dupTie,
+    dupValue,
+    dupKindLine: kindsKnown
+      ? '前 ' + OVERLAP_ROWS + ' 名重叠（dup）：' + dup.length + ' 个 —— 值同序 ' + dupValue.length +
+        ' 个（' + (dupValue.join('、') || '无') + '）、靠次级排序 ' + dupTie.length +
+        ' 个（' + (dupTie.join('、') || '无') + '）'
+      : null,
     line: rows.length + ' 个键：ok ' + counts.ok + ' / collinear ' + counts.collinear +
       ' / sparse ' + counts.sparse + ' / scale-collapse ' + counts['scale-collapse'] +
       ' / degenerate ' + counts.degenerate + ' / low-coverage ' + counts['low-coverage'],
@@ -549,7 +654,7 @@ function printTable(rows, meta) {
   const head = [
     '键', '覆盖', '取值', '众数', '众数值', 'M+1', 'M+1/M',
     '前10不同', '上限', '前10/上限', '前10判定', 'max|ρ|', '与之最相关',
-    '前20重叠', '与谁重叠', '重叠判定', '判定',
+    '前20重叠', '与谁重叠', '重叠判定', '相邻同值', '重复机制', '判定',
   ]
   const body = rows.map((row) => [
     row.key,
@@ -568,6 +673,8 @@ function printTable(rows, meta) {
     row.topOverlap === undefined || row.topOverlap === null ? 'n/a' : String(row.topOverlap),
     row.topOverlapWith === undefined || row.topOverlapWith === null ? 'n/a' : row.topOverlapWith,
     row.overlapVerdict === undefined || row.overlapVerdict === null ? 'n/a' : row.overlapVerdict,
+    row.tieRate === undefined || row.tieRate === null ? 'n/a' : row.tieRate.toFixed(4),
+    row.dupKind === undefined || row.dupKind === null ? 'n/a' : row.dupKind,
     row.verdict,
   ])
   const widths = head.map((h, i) => Math.max(h.length, ...body.map((r) => r[i].length)))
@@ -623,6 +730,12 @@ function printTable(rows, meta) {
       ' 个 → ' + detail.join('、'))
   } else if (meta.summary.overlapLine) {
     console.log('  前 ' + OVERLAP_ROWS + ' 名重叠（dup）：0 个（各键的头部列表都不同）')
+  }
+  if (meta.summary.dupKindLine) {
+    console.log('  ' + meta.summary.dupKindLine)
+    console.log('    机制：相邻同值 = 该键前 ' + OVERLAP_ROWS + ' 行相邻两行值相同的比例（分母 ' +
+      (OVERLAP_ROWS - 1) + '）；dup 时两边都 >= ' + TIE_HIGH_SHARE + ' 记 dupTie' +
+      '（靠同一条次级排序 → 提覆盖率 / 换判据）、否则 dupValue（值本身同序 → 合并或删一个），两者处方相反')
   }
   if (meta.summary.redundant.length > 0) {
     console.log('  没有独立信息的键（' + meta.summary.redundant.length + ' 个，' +
@@ -716,7 +829,7 @@ function rowOf(result, key) {
   return result.rows.find((row) => row.key === key)
 }
 
-/** 15 条断言，只看 analyze() / summarize() / overlapMatrix() 的输出 —— 不读磁盘、不连 Host。 */
+/** 18 条断言，只看 analyze() / summarize() / overlapMatrix() 的输出 —— 不读磁盘、不连 Host。 */
 function runSelfTest() {
   let pass = 0
   let fail = 0
@@ -953,6 +1066,51 @@ function runSelfTest() {
       'a=' + JSON.stringify(m.get('a')))
   }
 
+  /* ⑯ 重叠 20/20 且两边前 20 行大量同值 → dupTie（靠同一条次级排序）。
+   *    值的相邻同值比例 13/19 = 0.6842 >= TIE_HIGH_SHARE，两边都高 —— 这正是
+   *    compactions ~ pressure（都是 0.5789）的机制：值本身没什么信息，列表由 mtime 决定。 */
+  {
+    const ids = Array.from({ length: 20 }, (_, i) => 's' + i)
+    const tied = [5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 1, 1, 1, 0, 0, 0, -1, -1]
+    const m = overlapMatrix(
+      new Map([['tieA', ids], ['tieB', ids.slice()]]),
+      ['tieA', 'tieB'], 20,
+      new Map([['tieA', tied], ['tieB', tied.slice()]]),
+    )
+    check('⑯ 重叠 20/20、两边相邻同值 13/19 = 0.684 → dupTie（靠同一条次级排序）',
+      m.get('tieA').verdict === 'dup' && m.get('tieA').dupKind === 'dupTie' &&
+      m.get('tieB').dupKind === 'dupTie' &&
+      Math.abs(m.get('tieA').tieRate - 13 / 19) < 1e-12,
+      'A=' + JSON.stringify(m.get('tieA')))
+  }
+
+  /* ⑰ **最关键的一条**：重叠 20/20 但值两两不同 → dupValue，不是 dupTie。
+   *    它钉死「重叠相同 ≠ 机制相同」：若把 dupKind 写成恒 dupTie，这条必红。
+   *    对应真实数据里的 burn ~ toolCalls（18/20，tieRate 0.3684 / 0.0526）。 */
+  {
+    const ids = Array.from({ length: 20 }, (_, i) => 's' + i)
+    const uniq = Array.from({ length: 20 }, (_, i) => 20 - i)
+    const m = overlapMatrix(
+      new Map([['valA', ids], ['valB', ids.slice()]]),
+      ['valA', 'valB'], 20,
+      new Map([['valA', uniq], ['valB', uniq.slice()]]),
+    )
+    check('⑰ 重叠 20/20 但值两两不同（tieRate 0）→ dupValue（不能一律叫 dupTie）',
+      m.get('valA').verdict === 'dup' && m.get('valA').dupKind === 'dupValue' &&
+      m.get('valB').dupKind === 'dupValue' && m.get('valA').tieRate === 0,
+      'A=' + JSON.stringify(m.get('valA')))
+  }
+
+  /* ⑱ 不传 seriesOf（v1.75.0 的调用方式）→ tieRate / dupKind 都是 null，verdict 不变。
+   *    这条守的是向后兼容：旧调用方不传值序列时不能凭空编一个机制标签出来。 */
+  {
+    const ids = Array.from({ length: 20 }, (_, i) => 's' + i)
+    const m = overlapMatrix(new Map([['oldA', ids], ['oldB', ids.slice()]]), ['oldA', 'oldB'], 20)
+    check('⑱ 不传 seriesOf → verdict 仍是 dup，tieRate / dupKind 为 null（旧行为不变）',
+      m.get('oldA').verdict === 'dup' && m.get('oldA').tieRate === null && m.get('oldA').dupKind === null,
+      'A=' + JSON.stringify(m.get('oldA')))
+  }
+
   console.log('')
   console.log('  self-test：' + pass + '/' + (pass + fail) + ' 通过' + (fail === 0 ? '' : '（' + fail + ' 条失败）'))
   return fail === 0
@@ -970,7 +1128,7 @@ function usage() {
 选项：
   --limit <n>    样本数上限（默认 ${DEFAULT_LIMIT}，与 Host 的 SESSIONS_LIMIT 一致；上限 ${DEFAULT_LIMIT}）
   --json         输出 JSON（合法 JSON，不含表格）
-  --self-test    用内联 fixture 跑 15 条断言（不读磁盘、不连 Host）
+  --self-test    用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
   --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 15 个键各排一次，约 40 秒）
   --help         显示本说明
 
@@ -997,6 +1155,22 @@ function usage() {
   ok（topVerdict） topRatio >= ${TOP_DENSE_RATIO}：前 ${TOP_ROWS} 行至少 ${Math.ceil(TOP_ROWS * TOP_DENSE_RATIO)} 个不同取值
   n/a（topVerdict）有值样本 < ${TOP_ROWS} 个，判不了（topRatio 为 null）
                   为什么要除 cap 而不是固定 ${TOP_ROWS}：pressure 全库只有 9 个取值，9/9 = 100% 是满分。
+
+  —— 前 20 名重叠（dup）的**机制细分**（仍不替换 verdict）：
+
+  相邻同值        tieRate = 该键按自身排序的前 ${OVERLAP_ROWS} 行里，相邻两行值相同的次数 / ${OVERLAP_ROWS - 1}
+                  （整列都是 null → null，不是 1.0）
+
+  dupTie          判 dup 且**两边** tieRate 都 >= ${TIE_HIGH_SHARE}：两个键在多数会话上取同一个值，
+                  前 ${OVERLAP_ROWS} 名是被**同一条次级排序**排出来的（相等值下按 mtime 降序）。
+                  它们量的是不同的事，「删任何一个都不对」；真正的问题是「这个键在多数会话上没有信息」，
+                  处方是**提覆盖率 / 换判据**。
+  dupValue        判 dup 但不是 dupTie：值本身同序，两个键确实在量同一件事，处方是**合并或删一个**。
+
+  为什么必须分开：两条路径都判 dup，但给人的下一步动作相反。实测 compactions / pressure 的
+  tieRate 都是 0.5789（96% 的会话是 0），而 burn 0.3684、records / toolCalls 0.0526 ——
+  阈值 ${TIE_HIGH_SHARE} 落在 0.3684 ~ 0.5789 这个空档里（详见 TIE_HIGH_SHARE 注释）。
+  tieRate 只看前 ${OVERLAP_ROWS} 行；--skip-overlap 时不发那 15 次请求，tieRate / dupKind 一律为 null。
 
 被普查的 ${SORT_KEYS.length} 个键：
   ${SORT_KEYS.join(' ')}
@@ -1062,12 +1236,17 @@ async function main() {
   let overlaps = null
   if (!options.skipOverlap) {
     const tops = new Map()
+    /* 值序列与 tops **同序**（都按该键降序取前 OVERLAP_ROWS 行）：
+     * tieRate 量的正是「用户在这个排序键下看到的前 20 行里相邻两行同不同值」。 */
+    const seriesOf = new Map()
     const want = Math.max(OVERLAP_ROWS, options.limit)
     for (const key of SORT_KEYS) {
       const one = await fetchSessions(want, key)
-      tops.set(key, one.samples.slice(0, OVERLAP_ROWS).map((s) => String(s.id)))
+      const head = one.samples.slice(0, OVERLAP_ROWS)
+      tops.set(key, head.map((s) => String(s.id)))
+      seriesOf.set(key, head.map((s) => numeric(s[key])))
     }
-    const matrix = overlapMatrix(tops, SORT_KEYS, OVERLAP_ROWS)
+    const matrix = overlapMatrix(tops, SORT_KEYS, OVERLAP_ROWS, seriesOf)
     overlaps = SORT_KEYS.map((key) => ({ key, ...matrix.get(key) }))
     for (const row of ordered) {
       const o = matrix.get(row.key)
@@ -1075,6 +1254,8 @@ async function main() {
       row.topOverlapWith = o.with
       row.topOverlapRatio = o.ratio
       row.overlapVerdict = o.verdict
+      row.tieRate = o.tieRate
+      row.dupKind = o.dupKind
     }
   }
 
@@ -1115,6 +1296,13 @@ async function main() {
           ', 全部不同取值数)；topRatio = topDistinct/topCap；topRatio < ' + TOP_DENSE_RATIO +
           ' = dense（中性观察，不是缺陷；独立维度，不替换 verdict，不进 redundant 并集）；有值样本 < ' +
           TOP_ROWS + ' 个时 topVerdict = n/a。每个键另带 topWhy（一句话说明这个判定怎么来的）',
+        overlapRows: OVERLAP_ROWS,
+        overlapDupRatio: OVERLAP_DUP_RATIO,
+        tieHighShare: TIE_HIGH_SHARE,
+        tieRule: 'tieRate = 按该键降序前 ' + OVERLAP_ROWS + ' 行里相邻两行值相同的次数 / ' +
+          (OVERLAP_ROWS - 1) + '（整列都是 null → null，不是 1.0）。dupKind 只在 verdict = dup 时有值：' +
+          '两边 tieRate 都 >= ' + TIE_HIGH_SHARE + ' → dupTie（靠同一条次级排序），否则 dupValue（值本身同序）；' +
+          '未跑 overlap（--skip-overlap）或没传值序列时 tieRate / dupKind 均为 null',
       },
       keys: ordered,
       summary,
