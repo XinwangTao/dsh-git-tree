@@ -525,6 +525,128 @@ try {
 }
 
 
+/* ── launch 的 4 条正常启动分支（改动前一条断言都没有）────────────────────────────
+ * 这几处不是防御代码，而是每天真的会走到的正常路径：
+ *   ① exe + 项目级 —— SolidWorks / 立创EDA 打开一个 part：《exe 项目文件 [项目 args + 条目 args]》；
+ *   ② url 项目级   —— 项目菜单里的链接（project.kind === 'url'）；
+ *   ③ url 条目     —— 工具条上的书签（app.kind === 'url'，没有项目）；
+ *   ④ shell 条目   —— 跑一条命令（win32 走 cmd /c，POSIX 走 /bin/sh -c）。
+ * 全部在 GITTREE_NO_OPEN=1 下跑（本文件第 238 行就设了）：launchDetached 在**真正拉起进程之前**
+ * return，返回值判定完全不受影响 —— 所以这里能断言「200 + launched 结构」，既不真的启进程
+ * 也不打开浏览器。
+ * 为什么钉 launched 结构而不只钉 200：客户端那句「已启动」是拿 launched.app/project 拼出来的，
+ * 只断 200 的话，把 launched 字段删掉测试照样绿 —— 而那正是用户遇到的
+ * 「弹了一句话成功、什么也没发生」。
+ * 命令名刻意不断言：win32 是 cmd、POSIX 是 /bin/sh，断 launched.path === target 两边都成立。 */
+const PROJ_FILE = join(FIXTURE_DIR, 'proj-exe-target.sldprt')
+writeFileSync(PROJ_FILE, 'proj\n', 'utf8')
+/* shell 条目的物证：target 若真的被执行，就会落下这个 marker 文件。
+ * 用 'echo hi > 路径' 是因为 cmd 与 sh 都认得这条语法 —— 两个平台断言同一个意思。
+ * 反过来说：这条断言是「GITTREE_NO_OPEN=1 确实拦住了拉起」，不是空转的。 */
+const SHELL_MARKER = join(FIXTURE_DIR, 'shell-probe-marker.txt')
+const SHELL_TARGET = 'echo hi > "' + SHELL_MARKER + '"'
+
+const LAUNCH_BRANCH_FIXTURE = {
+  apps: [
+    // ① exe + 项目级：exe 用 node（一定在 PATH 上，裸名探测约 160ms；不用不存在的名字）
+    fixtureApp('exe-proj', 'SW 项目版', 'exe', 'node', {
+      args: ['--from-app'],
+      projects: [{ id: 'part1', label: 'Part 1', path: PROJ_FILE, args: ['--from-project'] }],
+    }),
+    // ① 的反面：项目真实存在但 exe 找不到 → 必须 missing-exe（这条分支与无项目的 exe 不同）
+    fixtureApp('exe-proj-noexe', 'SW 缺 exe', 'exe', 'definitely-not-a-real-exe-xyz', {
+      projects: [{ id: 'p', label: 'P', path: PROJ_FILE }],
+    }),
+    // ① 的顺序：项目文件不存在 + exe 也不存在 → 必须报 missing-project（存在性检查在 exe 解析之前）
+    fixtureApp('exe-proj-nofile', 'SW 缺项目文件', 'exe', 'definitely-not-a-real-exe-xyz', {
+      projects: [{ id: 'ghost', label: 'Ghost', path: join(FIXTURE_DIR, 'no-such-part.sldprt') }],
+    }),
+    // ② url 项目级：project.kind='url'。http://（不只是 https）也要放行，javascript: 仍拦。
+    fixtureApp('url-proj', 'URL 项目版', 'url', 'https://example.com/', {
+      projects: [
+        { id: 'http', label: 'HTTP 项目', kind: 'url', path: 'http://example.com/plain' },
+        { id: 'js', label: '脚本项目', kind: 'url', path: 'javascript:alert(1)' },
+      ],
+    }),
+    // ③ url 条目无项目
+    fixtureApp('url-plain', 'URL 条目', 'url', 'https://example.com/plain'),
+    fixtureApp('url-bad', 'URL 坏 scheme', 'url', 'javascript:alert(1)'),
+    // ④ shell 条目
+    fixtureApp('shell-probe', 'Shell 探针', 'shell', SHELL_TARGET),
+  ],
+}
+writeFileSync(CONFIG, JSON.stringify(LAUNCH_BRANCH_FIXTURE, null, 2) + '\n', 'utf8')
+try {
+  /* ① exe + 项目级：项目路径作为 argv[1] 传进去（SolidWorks 就是这么开 part 的） */
+  const exeProj = await call('/git-tree/launch', { method: 'POST', body: { id: 'exe-proj', projectId: 'part1' } })
+  const exeProjLaunched = exeProj.body.launched || {}
+  ok('launch①：exe + 项目级 → 200 且 ok=true',
+    exeProj.status === 200 && exeProj.body.ok === true,
+    'status=' + exeProj.status + ' ' + JSON.stringify(exeProj.body))
+  ok('launch①：launched.app 是软件 label（客户端拿它上屏）',
+    exeProjLaunched.app === 'SW 项目版', JSON.stringify(exeProjLaunched))
+  ok('launch①：launched.project 是项目 label（不是 id、也不是路径）',
+    exeProjLaunched.project === 'Part 1', JSON.stringify(exeProjLaunched))
+  ok('launch①：launched.path 是真实项目文件路径',
+    exeProjLaunched.path === PROJ_FILE, String(exeProjLaunched.path))
+  const exeProjNoExe = await call('/git-tree/launch', { method: 'POST', body: { id: 'exe-proj-noexe', projectId: 'p' } })
+  ok('launch①：exe + 项目级但 exe 找不到 → 400 missing-exe（不许静默 200）',
+    exeProjNoExe.status === 400 && exeProjNoExe.body.code === 'missing-exe',
+    'status=' + exeProjNoExe.status + ' ' + JSON.stringify(exeProjNoExe.body))
+  const exeProjNoFile = await call('/git-tree/launch', { method: 'POST', body: { id: 'exe-proj-nofile', projectId: 'ghost' } })
+  ok('launch①：项目文件不存在优先于 exe 解析 → 400 missing-project（顺序不能反）',
+    exeProjNoFile.status === 400 && exeProjNoFile.body.code === 'missing-project',
+    'status=' + exeProjNoFile.status + ' ' + JSON.stringify(exeProjNoFile.body))
+
+  /* ② url 项目级 */
+  const urlProj = await call('/git-tree/launch', { method: 'POST', body: { id: 'url-proj', projectId: 'http' } })
+  const urlProjLaunched = urlProj.body.launched || {}
+  ok('launch②：url 项目级（http://）→ 200 且 ok=true',
+    urlProj.status === 200 && urlProj.body.ok === true,
+    'status=' + urlProj.status + ' ' + JSON.stringify(urlProj.body))
+  ok('launch②：launched.app 与 launched.project 都带（项目菜单上屏用）',
+    urlProjLaunched.app === 'URL 项目版' && urlProjLaunched.project === 'HTTP 项目',
+    JSON.stringify(urlProjLaunched))
+  ok('launch②：launched.path 是项目 url 本身',
+    urlProjLaunched.path === 'http://example.com/plain', String(urlProjLaunched.path))
+  const urlProjJs = await call('/git-tree/launch', { method: 'POST', body: { id: 'url-proj', projectId: 'js' } })
+  ok('launch②：项目里的 javascript: → 400 bad-target（项目级同样过 scheme 白名单）',
+    urlProjJs.status === 400 && urlProjJs.body.code === 'bad-target',
+    'status=' + urlProjJs.status + ' ' + JSON.stringify(urlProjJs.body))
+
+  /* ③ url 条目无项目 */
+  const urlPlain = await call('/git-tree/launch', { method: 'POST', body: { id: 'url-plain' } })
+  const urlPlainLaunched = urlPlain.body.launched || {}
+  ok('launch③：url 条目无项目 → 200 且 ok=true',
+    urlPlain.status === 200 && urlPlain.body.ok === true,
+    'status=' + urlPlain.status + ' ' + JSON.stringify(urlPlain.body))
+  ok('launch③：launched.app 是条目 label、launched.path 是 target 原样',
+    urlPlainLaunched.app === 'URL 条目' && urlPlainLaunched.path === 'https://example.com/plain',
+    JSON.stringify(urlPlainLaunched))
+  const urlBadScheme = await call('/git-tree/launch', { method: 'POST', body: { id: 'url-bad' } })
+  ok('launch③：url 条目的 javascript: → 400 bad-target（不许送进系统打开器）',
+    urlBadScheme.status === 400 && urlBadScheme.body.code === 'bad-target',
+    'status=' + urlBadScheme.status + ' ' + JSON.stringify(urlBadScheme.body))
+
+  /* ④ shell 条目：命令串原样回传，且真的没被执行 */
+  const shellProbe = await call('/git-tree/launch', { method: 'POST', body: { id: 'shell-probe' } })
+  const shellLaunched = shellProbe.body.launched || {}
+  ok('launch④：shell 条目 → 200 且 ok=true',
+    shellProbe.status === 200 && shellProbe.body.ok === true,
+    'status=' + shellProbe.status + ' ' + JSON.stringify(shellProbe.body))
+  ok('launch④：launched.app 是条目 label、launched.path 是命令串原样（不断言 cmd/sh 名字）',
+    shellLaunched.app === 'Shell 探针' && shellLaunched.path === SHELL_TARGET,
+    JSON.stringify(shellLaunched))
+  ok('launch④：GITTREE_NO_OPEN=1 确实拦住了拉起（marker 没被创建）',
+    !existsSync(SHELL_MARKER), SHELL_MARKER)
+  ok('launch③④：无项目分支不带 project 字段（不编造一个空项目名给客户端）',
+    !('project' in urlPlainLaunched) && !('project' in shellLaunched),
+    Object.keys(urlPlainLaunched).join(',') + ' | ' + Object.keys(shellLaunched).join(','))
+} finally {
+  writeFileSync(CONFIG, JSON.stringify(FIXTURE, null, 2) + '\n', 'utf8')
+}
+
+
 // ── 新增：apps.example.json 存在 + /health + 回退 + 缓存按路径失效 ──
 
 // 1) 有 apps.json 时仍走用户配置

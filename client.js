@@ -4448,11 +4448,22 @@
     return out;
   }
 
+  /* 「这一页历史还属于当前会话吗」：发起时捕获的 sid 与此刻活着的 sid 一模一样才算。
+   * 用户在 A 会话点了「从磁盘加载完整历史」，请求飞在路上时切到 B：A 的响应回来时若照旧落进
+   * setDiskNodes / setDiskNext / setDiskDead，A 的记录就被并进 B 的树、A 的失败还会把 B 的按钮
+   * 永久禁用。换会话复位只清得掉「静止状态」，清不掉已经发出去、还没回来的那个回调 —— 上一版
+   * 补了复位、漏了这条在飞路径。这里单点判定，调用方在任何 setter 之前拿它守门，自测也直接打它。 */
+  function historyPageOwned(liveSid, requestSid) {
+    return liveSid === requestSid;
+  }
+
   /* 「从磁盘补回的历史」那一组状态的复位值 = 各 useState 的初值。
    * 换会话必须回到这里：diskNext 是当前会话的分页游标，留着上一个会话的 before 就会把 Host
    * 问成空页 + hasMore=false，按钮永久变「磁盘历史已全部加载」—— 新会话于是静默看不到自己的
    * 磁盘历史。单点定义：useState 初值与换会话复位对着同一份，避免两处漂移（自测钉住两边相等）。
-   * more=true 是「还有下一页」，dead/reason/incomplete 是「读不了 / 为什么 / 数据全不全」的初始结论。 */
+   * more=true 是「还有下一页」，dead/reason/incomplete 是「读不了 / 为什么 / 数据全不全」的初始结论。
+   * loading/olderLoading 是「有请求在飞」的两个瞬时灯：换会话也必须一起收掉 —— 旧会话的响应
+   * 回来时会被归属检查整页丢弃（见 historyPageOwned），它不会再替新会话把灯关掉。 */
   const DISK_RESET = {
     nodes: EMPTY,
     next: null,
@@ -4460,6 +4471,8 @@
     dead: false,
     reason: '',
     incomplete: null,
+    loading: false,
+    olderLoading: false,
     olderDead: false,
   };
 
@@ -5258,6 +5271,15 @@
           const setOlderDead = olderDeadState[1];
           const nodeCountRef = React.useRef(0);
           const olderTimerRef = React.useRef(0);
+          /* 「此刻是哪个会话」的活引用：请求发出时捕获 sessionId，响应/定时器回来时与它比对，
+           * 不一致就整条丢弃（换会话复位只能清静止状态，清不掉在飞的闭包）。
+           * 为什么必须用 ref：回调抓着的是**点击那一刻那次渲染**的闭包，里面的 props.sessionId
+           * 永远停在 A；只有 ref 跟着最新一次渲染走。
+           * 为什么在渲染期直接赋值而不是放进 useEffect：effect 是提交之后才跑的，
+           * 「界面已经切到 B、effect 还没跑」那一小段里 A 的响应正好回来就会漏过去（ref 还是 A）。
+           * 渲染期写 ref 在这里是幂等的（同一个 sessionId 反复写同一个值），不产生外部副作用。 */
+          const liveSidRef = React.useRef(props.sessionId);
+          liveSidRef.current = props.sessionId;
           /* 从磁盘补回的历史（GET /git-tree/history）：diskNodes 单独存，渲染时与实时节点合流。
            * diskNext = 下一页的 before；diskMore=false 是「磁盘历史已全部加载」的终态；
            * diskDead = 路由不可用 / 返回坏了 / 本机 Node 没有 zstd —— 一次结论，按钮隐藏并说明。 */
@@ -5481,6 +5503,18 @@
             setDiskDead(DISK_RESET.dead);
             setDiskReason(DISK_RESET.reason);
             setDiskIncomplete(DISK_RESET.incomplete);
+            /* 在飞的灯也一起收：A 的响应回来时会被归属检查整页丢弃，它不会再替 B 把
+             * 这两个灯关掉 —— 不在这里收，B 的按钮就永远停在「加载中…」。
+             * 反向的误判（B 自己的请求在飞、却被 A 的响应提前解禁）同样不会发生：
+             * A 的响应在第一个 setter 之前就 return 了，一个灯都不碰。 */
+            setDiskLoading(DISK_RESET.loading);
+            setOlderLoading(DISK_RESET.olderLoading);
+            /* loadEarlierOnce 那个 3s 探测属于发起它的会话（它比对的是那个会话的行数），
+             * 换会话必须连定时器一起作废，否则到点会给新会话判一个「翻不动」（olderDead=true），
+             * 新会话的「加载更早」按钮就永久禁用。 */
+            try {
+              if (olderTimerRef.current) { clearTimeout(olderTimerRef.current); olderTimerRef.current = 0; }
+            } catch (err) { /* ignore */ }
             setOlderDead(DISK_RESET.olderDead);
           }, [props.sessionId]);
 
@@ -6752,6 +6786,8 @@
            * 1.2s 内 disabled + 文案换「加载中…」，避免连点打出一串翻页请求。 */
           const loadEarlierOnce = function () {
             if (olderLoading || olderDead) return;
+            /* 这一轮探测属于哪个会话：3s 后定时器到点时拿它认领，切走了就只算过期信号。 */
+            const sid = props.sessionId;
             setOlderLoading(true);
             /* 一次点击只翻一页，然后**只探测一次**（3s）：行数涨了就算成功，
              * 没涨就说明这个会话已经没有更早的页（缺失是被压缩修剪掉的），
@@ -6762,7 +6798,15 @@
               if (olderTimerRef.current) clearTimeout(olderTimerRef.current);
               olderTimerRef.current = setTimeout(function () {
                 olderTimerRef.current = 0;
+                /* 定时器和 http 回调一样会在换会话后到点，处理却不一样，理由各一条：
+                 * ①「加载中…」是防连点的墙钟守卫，不是请求灯，必须**无条件**收掉 ——
+                 *   漏收就是按钮永远停在「加载中…」且点不动（比误判更糟）；
+                 * ② 结论（翻不动）只属于发起它的会话：A 探测的是 A 的行数，若照旧写进
+                 *   setOlderDead，B 的「加载更早」按钮就永久禁用且写着「没有更多」—— 纯污染，
+                 *   所以这一条要认领，切走就丢弃。正常路径上换会话复位 effect 已经把定时器
+                 *   清掉了（见 DISK_RESET 旁那条），这里是兜住复位被跳过（demo）的边角。 */
                 setOlderLoading(false);
+                if (!historyPageOwned(liveSidRef.current, sid)) return;
                 const grew = (nodeCountRef.current || 0) > before;
                 if (!grew) setOlderDead(true);
               }, 3000);
@@ -6806,6 +6850,13 @@
               if (!res || res.status !== 200) throw new Error('history route failed');
               return res.json();
             }).then(function (data) {
+              /* 归属检查必须在**第一个 setter 之前**：切到 B 之后 A 的响应才回来时，
+               * 这一页既不能进 B 的 diskNodes / 游标 / 终态，也不能把 B 的「加载中」提前解掉
+               * —— B 自己的请求可能正在飞，提前解掉会让按钮提前解禁、连点出两条并发请求。
+               * A 那个灯谁收？换会话复位 effect 里已经置 false 了（DISK_RESET.loading），
+               * 所以这里直接 return 不会让 B 永远停在「加载中」。
+               * 同一会话内 liveSidRef.current === sid 恒成立，下面的写入与升级前逐字相同。 */
+              if (!historyPageOwned(liveSidRef.current, sid)) return;
               setDiskLoading(false);
               // degraded：数据本身在磁盘上，只是本机 Node 解不动 zstd —— 如实说明，别假装没这回事
               if (data && data.degraded === true) {
@@ -6828,6 +6879,9 @@
               // nextBefore 拿不到就没有下一页可翻，别让同一页被反复拉（hasMore 说了有也不算）
               setDiskMore(data.hasMore === true && typeof nb === 'number' && isFinite(nb));
             }).catch(function () {
+              /* 失败同样要认归属：A 的请求失败却把 B 的 diskDead 置成 true，
+               * B 的按钮就此永久隐藏 + 显示「读不了」—— 比数据混更隐蔽。 */
+              if (!historyPageOwned(liveSidRef.current, sid)) return;
               setDiskLoading(false);
               setDiskDead(true);
               setDiskReason('failed');
@@ -8688,6 +8742,8 @@
       historyBudget: historyBudget,
       // 换会话时「从磁盘补回的历史」复位到的那一组值（= 各 useState 初值），自测直接打
       DISK_RESET: DISK_RESET,
+      // 在飞响应 / 定时器的归属判定（切会话后整条丢弃），纯函数给自测直接打
+      historyPageOwned: historyPageOwned,
       nodeTailSig: nodeTailSig,
       outlineSignature: outlineSignature,
       callsSignature: callsSignature,

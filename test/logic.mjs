@@ -1164,7 +1164,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 411; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变） */
+const EXTRA_TOTAL = 416; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -7986,6 +7986,286 @@ testExtra('411 同会话两页：合并结果逐字不变（seq 升序 + 同 seq
   // 游标 / 终态仍按「最后一页」推进：数字才记，拿不到就置 null（与升级前逐字相同）
   assert.ok(/if \(typeof nb === 'number' && isFinite\(nb\)\) setDiskNext\(nb\);\s*\n\s*else setDiskNext\(null\);/.test(src), 'nextBefore 的推进语义被改了');
   assert.ok(/setDiskMore\(data\.hasMore === true && typeof nb === 'number' && isFinite\(nb\)\);/.test(src), 'hasMore 的判定被改了');
+});
+
+/* ===== 412 起：切会话时「在飞」的 /history 回调 =====
+ * 这几条不靠正则「看代码长得像」，而是把 loadDiskOnce / loadEarlierOnce 的回调
+ * **从 client.js 里原样切出来**，用假 setter 真跑一遍。理由：整组件要真 React + 几十个
+ * props/ctx 才跑得起来，而这里要证明的恰恰是「回调的第一个动作是不是归属检查」。
+ * 只切回调 = 测的是改动过的那段真代码；测试里另写一份复刻永远绿，测不出回归。 */
+const BT = String.fromCharCode(96);
+
+/* 从 openIdx 指向的 '{' 起做花括号配对，跳过字符串与注释。返回 { body, end }。 */
+function sliceBlock(text, openIdx) {
+  assert.strictEqual(text[openIdx], '{', 'sliceBlock 起点不是 {');
+  let depth = 0;
+  let i = openIdx;
+  let quote = null;
+  while (i < text.length) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      const nl = text.indexOf('\n', i);
+      i = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      i = close < 0 ? text.length : close + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === BT) { quote = ch; i += 1; continue; }
+    if (ch === '{') { depth += 1; i += 1; continue; }
+    if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return { body: text.slice(openIdx + 1, i), end: i + 1 };
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  throw new Error('花括号没闭合（源码结构变了，切片器要跟着改）');
+}
+
+function sliceNamedFunction(text, marker) {
+  const at = text.indexOf(marker);
+  assert.ok(at >= 0, '找不到 ' + marker);
+  const open = text.indexOf('{', at);
+  assert.ok(open > at, '找不到 ' + marker + ' 的函数体');
+  return sliceBlock(text, open).body;
+}
+
+/* loadDiskOnce 的两个 promise 回调：.then(function (data) {...}) / .catch(function () {...}) */
+function diskHandlers() {
+  const body = sliceNamedFunction(src, 'const loadDiskOnce = function () {');
+  const thenAt = body.indexOf('.then(function (data) ');
+  assert.ok(thenAt >= 0, 'loadDiskOnce 里找不到 .then(function (data)');
+  const thenBody = sliceBlock(body, body.indexOf('{', thenAt)).body;
+  const catchAt = body.indexOf('.catch(function () ');
+  assert.ok(catchAt >= 0, 'loadDiskOnce 里找不到 .catch(function ()');
+  const catchBody = sliceBlock(body, body.indexOf('{', catchAt)).body;
+  return { thenBody: thenBody, catchBody: catchBody };
+}
+
+/* 组件里 diskNodes 那一组状态的假替身：功能更新（function updater）也照 useState 的语义走 */
+function fakeDiskState() {
+  return { loading: false, dead: false, reason: '', incomplete: null, nodes: [], next: null, more: true };
+}
+
+function runDiskThen(handlers, st, liveSid, reqSid, data) {
+  const fn = new Function(
+    'setDiskLoading', 'setDiskDead', 'setDiskReason', 'setDiskIncomplete',
+    'setDiskNodes', 'setDiskNext', 'setDiskMore', 'mergeHistoryNodes',
+    'historyPageOwned', 'liveSidRef', 'sid', 'data',
+    handlers.thenBody
+  );
+  fn(
+    function (v) { st.loading = v; },
+    function (v) { st.dead = v; },
+    function (v) { st.reason = v; },
+    function (v) { st.incomplete = v; },
+    function (v) { st.nodes = typeof v === 'function' ? v(st.nodes) : v; },
+    function (v) { st.next = v; },
+    function (v) { st.more = v; },
+    X.mergeHistoryNodes,
+    X.historyPageOwned,
+    { current: liveSid },
+    reqSid,
+    data
+  );
+}
+
+function runDiskCatch(handlers, st, liveSid, reqSid) {
+  const fn = new Function(
+    'setDiskLoading', 'setDiskDead', 'setDiskReason', 'setDiskIncomplete',
+    'setDiskNodes', 'setDiskNext', 'setDiskMore', 'mergeHistoryNodes',
+    'historyPageOwned', 'liveSidRef', 'sid', 'data',
+    handlers.catchBody
+  );
+  fn(
+    function (v) { st.loading = v; },
+    function (v) { st.dead = v; },
+    function (v) { st.reason = v; },
+    function (v) { st.incomplete = v; },
+    function (v) { st.nodes = typeof v === 'function' ? v(st.nodes) : v; },
+    function (v) { st.next = v; },
+    function (v) { st.more = v; },
+    X.mergeHistoryNodes,
+    X.historyPageOwned,
+    { current: liveSid },
+    reqSid,
+    null
+  );
+}
+
+/* 412 归属判定本身 + 真跑回调：A 发起、切到 B、A 的页才到 —— B 一个字段都不许被写 */
+testExtra('412 切会话后在飞的响应整页丢弃：A 发起 → 切到 B → A 的页到达，B 的 diskNodes 里没有 A 的记录、游标/终态/加载灯一个不动', () => {
+  assert.strictEqual(typeof X.historyPageOwned, 'function', '没导出归属判定 historyPageOwned');
+  assert.strictEqual(X.historyPageOwned('A', 'A'), true, '同会话必须算自己人');
+  assert.strictEqual(X.historyPageOwned('B', 'A'), false, '切走后旧会话的响应必须算他人');
+  assert.strictEqual(X.historyPageOwned(undefined, 'A'), false, '拿不到当前会话时必须保守丢弃');
+  const handlers = diskHandlers();
+  const page = {
+    ok: true,
+    nodes: [{ kind: 'tool-result', seq: 3, name: 'A-early' }, { kind: 'tool-result', seq: 4, name: 'A-late' }],
+    nextBefore: 3,
+    hasMore: true,
+    incomplete: true,
+  };
+  // B：自己正好有一个请求在飞（loading=true），A 的响应此刻回来
+  const b = fakeDiskState();
+  b.loading = true;
+  runDiskThen(handlers, b, 'B', 'A', page);
+  assert.strictEqual(b.nodes.length, 0, 'B 的 diskNodes 里混进了 A 的记录（跨会话污染）');
+  assert.strictEqual(b.next, null, 'B 的游标被 A 的 nextBefore 改写了（下一次会发 A 的 before）');
+  assert.strictEqual(b.more, true, 'B 的「还能翻页」被 A 的 hasMore 改掉了');
+  assert.strictEqual(b.incomplete, null, 'B 的「数据全不全」结论被 A 覆盖了');
+  assert.strictEqual(b.loading, true, 'B 自己的请求还在飞，却被 A 的响应解掉了「加载中」（按钮会提前解禁、连点）');
+  // 对照：同一页在「还是 A」时照常落地 —— 丢弃的是「切走了」，不是「所有响应」
+  const a = fakeDiskState();
+  a.loading = true;
+  runDiskThen(handlers, a, 'A', 'A', page);
+  assert.strictEqual(a.nodes.length, 2, '同会话的响应也拿不到数据了（防过度丢弃）');
+  assert.strictEqual(a.next, 3, '同会话的游标没推进');
+  assert.strictEqual(a.incomplete, true, '同会话的三态没存进来');
+  assert.strictEqual(a.loading, false, '同会话的「加载中」没被收掉');
+});
+
+/* 413 .catch 也不能跨会话：A 的失败不许把 B 的按钮永久禁用 */
+testExtra('413 切会话后在飞的失败不污染 B：A 请求失败 → 已切到 B，B 的 diskDead 仍 false、理由为空、按钮可用', () => {
+  const handlers = diskHandlers();
+  const b = fakeDiskState();
+  b.loading = true;
+  runDiskCatch(handlers, b, 'B', 'A');
+  assert.strictEqual(b.dead, false, 'B 被 A 的失败判成「读不了」，按钮会永久隐藏');
+  assert.strictEqual(b.reason, '', 'B 被写上 A 的失败理由（说明条会凭空冒出「读不了」）');
+  assert.strictEqual(b.loading, true, 'B 自己的请求还在飞，却被 A 的失败解掉了「加载中」');
+  // 对照：同一会话内失败仍照旧静默降级（按钮隐藏 + 说明理由，绝不白屏/抛错）
+  const a = fakeDiskState();
+  a.loading = true;
+  runDiskCatch(handlers, a, 'A', 'A');
+  assert.strictEqual(a.dead, true, '同会话失败不再降级了');
+  assert.strictEqual(a.reason, 'failed', '同会话失败的 reason 变了');
+  assert.strictEqual(a.loading, false, '同会话失败的「加载中」没被收掉');
+});
+
+/* 414 同会话内逐字不变（最重要的防回归）：真跑源码回调，连翻两页 + 四种降级/边界 */
+testExtra('414 同会话内加载/翻页逐字不变：连翻两页合并去重、空页不清空、游标只按最后一页推进、degraded/failed 照旧降级', () => {
+  const handlers = diskHandlers();
+  const s = fakeDiskState();
+  runDiskThen(handlers, s, 'A', 'A', {
+    ok: true, nodes: [{ kind: 'tool-result', seq: 9, name: 'a' }, { kind: 'tool-result', seq: 11, name: 'b' }],
+    nextBefore: 9, hasMore: true, incomplete: null,
+  });
+  assert.strictEqual(s.loading, false, '第一页回来没收掉「加载中」');
+  assert.strictEqual(s.nodes.map((n) => n.seq).join(','), '9,11', '第一页没按 seq 顺序落进树里');
+  assert.strictEqual(s.next, 9, '游标没按 nextBefore 推进');
+  assert.strictEqual(s.more, true, 'hasMore=true 时「还能翻页」没了');
+  assert.strictEqual(s.incomplete, null, 'incomplete 缺失（老 Host）被压成了别的值');
+  runDiskThen(handlers, s, 'A', 'A', {
+    ok: true, nodes: [{ kind: 'tool-result', seq: 9, name: 'later-copy' }, { kind: 'tool-result', seq: 5, name: 'c' }],
+    nextBefore: 5, hasMore: false, incomplete: true,
+  });
+  assert.strictEqual(s.nodes.length, 3, '第二页合并后条数不对（同 seq 必须去重）');
+  assert.strictEqual(s.nodes.map((n) => n.seq).join(','), '5,9,11', '合并后的顺序变了');
+  assert.strictEqual(s.nodes[1].name, 'a', '同 seq 应保留先来的那份（翻页不许把已显示的节点换掉）');
+  assert.strictEqual(s.next, 5, '游标没跟着最后一页走');
+  assert.strictEqual(s.more, false, 'hasMore=false 时没置终态');
+  assert.strictEqual(s.incomplete, true, '三态 true 没存进来');
+  runDiskThen(handlers, s, 'A', 'A', { ok: true, nodes: [], nextBefore: 2, hasMore: false, incomplete: false });
+  assert.strictEqual(s.nodes.length, 3, '空页把已加载的节点清掉了');
+  assert.strictEqual(s.more, false, '空页没保持终态');
+  runDiskThen(handlers, s, 'A', 'A', { ok: true, nodes: [{ kind: 'tool-result', seq: 1 }], nextBefore: null, hasMore: true });
+  assert.strictEqual(s.nodes.length, 4, '没有 nextBefore 的那一页没被并进树');
+  assert.strictEqual(s.next, null, 'nextBefore 不是数字时应置 null');
+  assert.strictEqual(s.more, false, 'nextBefore 拿不到时不许留着「还能翻页」（同一页会被反复拉）');
+  const d = fakeDiskState();
+  runDiskThen(handlers, d, 'A', 'A', { ok: true, degraded: true });
+  assert.strictEqual(d.dead, true, 'degraded 不再降级');
+  assert.strictEqual(d.reason, 'degraded', 'degraded 的理由变了');
+  assert.strictEqual(d.nodes.length, 0, 'degraded 时节点不该进树');
+  const f = fakeDiskState();
+  runDiskThen(handlers, f, 'A', 'A', { ok: false });
+  assert.strictEqual(f.dead, true, 'ok!==true 不再降级');
+  assert.strictEqual(f.reason, 'failed', 'ok!==true 的理由变了');
+  assert.strictEqual(f.nodes.length, 0, 'ok!==true 时节点不该进树');
+});
+
+/* 415 「加载更早」的 3s 探测定时器：切走后到点不许把「翻不动」判给新会话 */
+testExtra('415 切会话后 3s 探测定时器不误判新会话：A 的定时器到点只收「加载中」，不把 olderDead 写给 B', () => {
+  const body = sliceNamedFunction(src, 'const loadEarlierOnce = function () {');
+  const timers = [];
+  const fn = new Function(
+    'props', 'setOlderLoading', 'setOlderDead', 'olderLoading', 'olderDead',
+    'nodeCountRef', 'olderTimerRef', 'loadOlder', 'clearTimeout', 'setTimeout',
+    'liveSidRef', 'historyPageOwned', body
+  );
+  function arm(sessionId, liveSid, state) {
+    timers.length = 0;
+    const st = { olderLoading: state.olderLoading, olderDead: state.olderDead, loads: 0 };
+    fn(
+      { sessionId: sessionId },
+      function (v) { st.olderLoading = v; },
+      function (v) { st.olderDead = v; },
+      state.olderLoading, state.olderDead,
+      state.nodeCountRef, state.timerRef,
+      function () { st.loads += 1; },
+      function () { /* 本用例不测 clearTimeout 的调用次数 */ },
+      function (cb, ms) { timers.push({ cb: cb, ms: ms }); return timers.length; },
+      { current: liveSid },
+      X.historyPageOwned
+    );
+    return st;
+  }
+  // A：点一下，定时器挂上；行数没涨（nodeCountRef 仍是 100）
+  const stateA = { olderLoading: false, olderDead: false, nodeCountRef: { current: 100 }, timerRef: { current: 0 } };
+  const stA = arm('A', 'A', stateA);
+  assert.strictEqual(stA.olderLoading, true, '点了之后没进「加载中…」');
+  assert.strictEqual(stA.loads, 1, '没真的去翻一页');
+  assert.strictEqual(timers.length, 1, '3s 探测定时器没挂上');
+  assert.strictEqual(timers[0].ms, 3000, '探测窗口不是 3s');
+  // 切到 B 之后这个定时器才到点（复位 effect 正常会清掉它；这里故意让它跑，验兜底认领）
+  const stateB = { olderLoading: false, olderDead: false, nodeCountRef: { current: 100 }, timerRef: { current: 0 } };
+  const stB = arm('A', 'B', stateB);
+  assert.strictEqual(stB.olderLoading, true, '前置：点了应进加载中');
+  timers[0].cb();
+  assert.strictEqual(stB.olderLoading, false, '切走后定时器没把「加载中」收掉（按钮会永远点不动）');
+  assert.strictEqual(stB.olderDead, false, 'A 的探测给 B 判了「翻不动」，B 的「加载更早」按钮永久禁用');
+  // 同会话对照：行数真的没涨 → 照样如实判「翻不动」（旧行为一个字节都不变）
+  const stateC = { olderLoading: false, olderDead: false, nodeCountRef: { current: 100 }, timerRef: { current: 0 } };
+  const stC = arm('A', 'A', stateC);
+  timers[0].cb();
+  assert.strictEqual(stC.olderLoading, false, '同会话到点没把「加载中」收掉');
+  assert.strictEqual(stC.olderDead, true, '同会话行数没涨时不再判「翻不动」（如实降级被改坏了）');
+  // 同会话 + 行数涨了 → 不许判死
+  const stateD = { olderLoading: false, olderDead: false, nodeCountRef: { current: 100 }, timerRef: { current: 0 } };
+  const stD = arm('A', 'A', stateD);
+  stateD.nodeCountRef.current = 140;
+  timers[0].cb();
+  assert.strictEqual(stD.olderDead, false, '行数涨了却判成「翻不动」');
+});
+
+/* 416 换会话复位必须把两个「在飞灯」收掉、把 3s 定时器清掉（否则响应被丢弃后灯没人收，按钮永远转圈） */
+testExtra('416 换会话复位收掉两个在飞灯并清掉 3s 定时器：DISK_RESET 里 loading/olderLoading 是 false，effect 里真的调了', () => {
+  assert.strictEqual(X.DISK_RESET.loading, false, 'DISK_RESET.loading 必须是 false');
+  assert.strictEqual(X.DISK_RESET.olderLoading, false, 'DISK_RESET.olderLoading 必须是 false');
+  const start = src.indexOf('setDiskNodes(DISK_RESET.nodes);');
+  assert.ok(start > 0, '复位 effect 不见了');
+  const depsStart = src.indexOf('}, [', start);
+  const span = src.slice(start, depsStart);
+  assert.ok(span.indexOf('setDiskLoading(DISK_RESET.loading);') >= 0,
+    '复位没把「磁盘加载中」收掉：A 的响应被丢弃后这个灯没人关，B 的按钮永远停在「加载中…」');
+  assert.ok(span.indexOf('setOlderLoading(DISK_RESET.olderLoading);') >= 0,
+    '复位没把「加载更早」的加载中收掉');
+  assert.ok(span.indexOf('clearTimeout(olderTimerRef.current)') >= 0,
+    '复位没清 3s 探测定时器：它到点会给新会话判「翻不动」（A 的行数不是 B 的行数）');
+  assert.strictEqual(src.slice(depsStart, src.indexOf(']);', depsStart) + 3), '}, [props.sessionId]);',
+    '复位 effect 的依赖被动过（必须仍只有 props.sessionId）');
 });
 
 if (extraFailures.length) {
