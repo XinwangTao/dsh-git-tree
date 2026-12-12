@@ -2,6 +2,43 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.95.0] - 2026-12-13
+
+**这一版查的不是代码里的缺陷，而是测试本身的缺陷 —— 一条永远不会红的断言，和有它的差别只是「看起来更有保障」。** 手法是变异测试：把整个仓库 `fs.cpSync` 到系统临时目录（排除 `.git`），在副本上把 `index.js` 改坏，看断言会不会变红；仓库里的 `index.js` 全程一个字节没动（`git hash-object` 前后同一个哈希，`git status` 里也确实没有它）。结果在 `test/apps-host.mjs` 找到三处「关键维度上永远红不了」的断言，最值得修的是 `/apps` 与 `projects[]` 的展示字段整体零值断言 —— 九个 app 的 `label` / `color` / `glyph` / `note` / `hasIcon` / `kind` 全部换成假值，仍然 0 失败。修的时候原有断言一条没删，运行断言 `519 → 534`（+15）。
+
+动手前先排掉两个最像的方向，结论都是不用改：`ok(..., true, ...)` 恒真全仓只有 2 条，且都在 `[SKIP]` 分支里（Node < 22.15 没有 zstd API 时如实跳过解压热路径，不是伪造通过）；`assert.ok(true)` 全仓 0 条。
+
+### Added
+
+- **`projects[]` 三层断言：长度守卫 → 键名 → 逐值。** 原断言只有一条键名比较 `(sw.projects || []).every(p => Object.keys(p).sort().join(',') === 'hasPath,id,label')`，四种变异全部 0 失败：`projects: []`（空数组让 `.every()` 真空真）、`hasPath: false`、`id: "zzz-"`、`label: ""` —— 只有「删掉一个键」才会红，也就是说它实际只验证了键名对不对，一个值都没验证。补的三层是：`projects.length === 3` 守卫、键名断言原地保留但外面套上同一个守卫、以及按 fixture 真实值逐项断言 `p1` / `part 1`、`p2` / `part 2`、`p3` / `part 3` 与 `hasPath: true`。
+- **`/apps` 九个 app 的逐值断言（一条循环断言，9 次执行）。** 之前这九条的 `label` / `kind` / `color` / `glyph` / `hasIcon` / `note` / `projectCount` 一个值都没比，改成 bogus 值也是 0 失败 —— 整体是「数形状不测值」。现在按 fixture 逐条钉死：`color` 恒为 `#3B82F6`、`glyph` 是 id 前两位大写、没写 `icon` 的必须 `hasIcon === false`、没写 `note` 的必须 `note === ""`，`projectCount` 也逐条对上（solidworks 3 / forma 1 / lancer 1 / badurl 3 / 其余 0）。
+- **两条结构断言：`source === "user"` 与 id 顺序。** fixture 是把配置写进用户 `apps.json` 造出来的，`source` 判错会把「读到了用户配置」误判成「读了 example」；id 顺序断言让「删一条 / 调换顺序」也变红，不再只比条数。另补 `forma` 与 `badurl` 的 `projects[]` 逐值断言 —— `badurl` 那三条同时钉住「url 类项目不吃『必须是绝对路径』过滤」这条容易回退的语义。
+- **`test/logic.mjs` 一条统计口径注释（不是断言）。** 记下这一轮真的踩到的陷阱：按块 grep 会把 312 / 313 / 316 / 317 这四条误判成「零断言」，实际它们的断言委托给 `planEq()` 助手（25 次调用 = 75 条真断言）。注释里写明「grep 会低估断言数，不要因为看起来没断言就把它们当摆设删掉」。
+
+### Changed
+
+- **两处 `filter(...).every(...)` 改成 `measured.length > 0 && measured.every(...)`。** 变异 `records → null` 时，`list.filter(s => s.records !== null).every(...)` 会把所有人过滤掉，空数组上的 `.every()` 恒真 —— 这两条当时仍绿（另有一些兄弟断言同时会红，所以不是零覆盖，但它们自己零保护力）。加非空守卫后，「全员被过滤掉」这件事本身就会变红；不会假红的依据写进了注释：`burn` 那组 fixture 5 个会话有 4 个能量到，precision 那组 7 行有 6 行。
+- **11 个变异逐一落到新断言上，全部变红。** 先是最要命的四个：`projects: []` → FAIL 5、`hasPath: false` → FAIL 3、`app label="bogus"` → FAIL 9、`records: null`（全部）→ FAIL 27（其中 `measured: 0` 正是原来那个真空真点）。附加 7 个：`id` → 17、`color` → 9、`glyph` → 9、`hasIcon` → 9、`kind` → 9、`note` → 9、`project.label` → 3。连同其它可疑项，这一轮一共做了 18 个变异体，全是先按模式筛出可疑项再动手 —— 没有对全部断言逐一变异（见已知限制）。
+- **`test/apps-host.mjs` 运行断言 519 → 534，首参写字面量的 `ok(...)` 调用点 507 → 514（同一口径统计）。** 差额对得上：新增 7 个调用点，其中 `app <id>` 那一条在 9 条 fixture 上循环执行，比原来多 8 次运行。原有断言一条没删；两处加强后改了名（新名字里带上「且必须至少量到一个」这类说明），`projects` 的键名比较逐字保留，只加了长度守卫。
+- **`test/logic.mjs` 只加注释，断言数与行为不变。** 静态审计（2284 条断言 / 425 个测试）：`doesNotThrow` 29 处，逐处检查全部位于同时带值断言的块内、无一处孤立；纯 truthiness 断言 0 条 —— 结论是健康、0 处需要加强，所以一条断言都没动。这个结论也复查过：用 ±15 行窗口、把 `assert.equal` / `strictEqual` / `deepEqual` 都算作「带值断言」重新扫，29 处仍是 0 例外。
+- **历史段落一字未改。** v1.94.0 及更早段里的「519 ok」是当时的事实 —— 改它才是伪造。
+
+### Verified
+
+- **`node test/apps-host.mjs` → 534 ok / 0 FAIL / exit 0**（519 → 534）。
+- **`node test/logic.mjs`：写入本段之前 `PASS extras 425/425`、exit 0（本版只加注释，数字没变）；写入之后 424/425，唯一红的那条与下面 F3 是同一件事** —— 它在真仓库上调用完整性检查并期望 exit 0，而 F3 现在因为「顶部版本 1.95.0 先于 tag v1.94.0 前进」而红。不是断言被改坏，也不是本版削弱了它。
+- **`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok  (0 条警告)`；`node scripts/docs-check.mjs` → `RESULT=passed`、失败 0 条 / 警告 0 条** —— 都没有回退。
+- **`node test/fresh.mjs` 31 ok、`node test/examples.mjs` 34 ok、`node scripts/audit-sort-keys.mjs --self-test` 18/18、`node scripts/check-doc-refs.mjs` 三类全绿（悬空引用 0）、`node scripts/pii-scan.mjs` 41 个文件 0 条命中 → `PII clean`**，逐条 exit 0。
+- **隔离副本的证据留在仓库状态里**：`git status --short` 只有 `test/apps-host.mjs` 与 `test/logic.mjs` 两个修改；`git hash-object index.js` 与 `git rev-parse HEAD:index.js` 是同一个哈希 —— 变异全部发生在临时副本里，仓库代码没被改过。
+- **如实补一句**：`package.json` 仍是 1.94.0，本版没有改它，所以 `npm run changelog:pre-tag` 检查的对象还是 1.94.0 段（P1–P3 全过、`PRE-TAG=PASS`）。本版把 1.95.0 写在它上面，于是两件事：pre-tag 的 P4 会提示「该段不是 CHANGELOG 里最新的一段」（只提示、不挡）；非 `--pre-tag` 模式下 F3（顶部版本 == package.json == 最新 tag）会因为顶部是 1.95.0 而红。这是发布流程的预期中间态 —— 本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段藏到别处。
+
+### 已知限制
+
+1. **只逐条审计了 `test/apps-host.mjs`（534 条运行断言），`test/logic.mjs` 的 2284 条断言没有逐条变异。** 后者只做了静态分布分析（断言形态、`doesNotThrow` 是否孤立、纯 truthiness 计数）—— 那只能发现「形态可疑」，发现不了「逻辑恒真」。
+2. **没有对全部断言逐一变异。** 18 个变异体打的是先按模式筛出来的可疑项；没被筛中的断言可能仍然是弱断言 —— 筛法是启发式，漏筛就是没查到。
+3. **fixture 里 `note` / `icon` 本就没有非空值，所以只能钉默认值**（`""` / `false`）。这两个字段的**非空取值路径仍然没有断言覆盖** —— 本版修的是「把值改坏也会红」，修不了「fixture 里压根没有这个值」。
+4. **变异测试证明的是「断言对这类改动敏感」，不等于覆盖率完整。** 能挡住一种改法，不保证挡住另一种；「11 个变异全红」是一组具体改动的结论，不是「这些字段已经测透了」。
+
 ## [1.94.0] - 2026-12-13
 
 **这一版处理的是仓库里剩下的最后三处警告 —— 但其中两处真正的结论是「警告本身是误报」，于是修的是判据，不是样式。** 上一版把 `docs-check` 修到 0 警告，剩下的三处是 `lint-css-geometry` 的 2 条与 `check-changelog-completeness` 的 83 笔。前两条我原本打算各加一个 `min-width:0` 把警告消掉：用 headless Edge 装进真实 CSS 实测四档宿主宽（755 / 400 / 300 / 200），加与不加盒宽**逐像素相同**、可见溢出 0 —— 那不是修复，是把「未验证的风险」换成「虚假的安心」。第三处的 83 笔逐笔核对完 **0 笔真漏记**，却在核对过程里露出两个结构性缺陷：49 笔「未匹配」自己就改过 CHANGELOG（它们本身就是 proof），以及 `--pre-tag` 整段跳过警告、导致每版发布时都不看、于是越积越多。

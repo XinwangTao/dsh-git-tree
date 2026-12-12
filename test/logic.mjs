@@ -5866,7 +5866,12 @@ testExtra('311 体积文案中英齐备、不判好坏，该格 nowrap 且不参
 /* ===== v1.43.0：会话列表 Enter = 只读预览树（当前会话给解释，不再静默无反应） ===== */
 
 /* 计划对象是在 vm 里造的，和本文件不是同一个 realm：assert.deepStrictEqual 会因原型不同而报
- * 「same structure but not reference-equal」。所以按字段断言（kind / id 都是字符串或 null，跨 realm 安全）。 */
+ * 「same structure but not reference-equal」。所以按字段断言（kind / id 都是字符串或 null，跨 realm 安全）。
+ *
+ * ⚠️ 统计口径提醒（2026-12-13 审计）：按 testExtra/test 块做 grep、数块内 assert* 调用，会把下面
+ * 312 / 313 / 316 / 317 这四条误判成「零断言」。**它们不是零断言**：断言委托给了本助手 planEq()，
+ * 每个 planEq 调用都是一次 assert.ok + 两次 assert.strictEqual（kind / id 各一次，跨 realm 只能这样比）。
+ * 所以 grep 会低估断言数，改测试时不要因为「看起来没断言」就把它们当摆设删掉。 */
 function planEq(actual, kind, id) {
   assert.ok(actual && typeof actual === 'object', '计划不是对象: ' + String(actual));
   assert.strictEqual(actual.kind, kind, 'kind 应为 ' + kind + '，实际 ' + String(actual.kind));

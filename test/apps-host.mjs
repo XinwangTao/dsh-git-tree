@@ -333,8 +333,30 @@ const apps = (appsRes.body && appsRes.body.apps) || []
 ok('apps 有 9 条', apps.length === 9, '实际 ' + apps.length)
 const sw = apps.find(a => a.id === 'solidworks') || {}
 ok('solidworks projectCount=3', sw.projectCount === 3, 'projectCount=' + sw.projectCount)
-ok('项目只发 id/label/hasPath', (sw.projects || []).every(p => Object.keys(p).sort().join(',') === 'hasPath,id,label'),
+/* 缺陷修复（2026-12-13）：原断言只有 (sw.projects || []).every(键名 === 'hasPath,id,label')。
+ * 变异实验证明它对四类改坏都是绿的：projects 变 []（空数组让 .every() 真空真）、hasPath 变 false、
+ * id 变 'zzz-'、label 变 '' —— 因为只比了键名，一个值都没比。这里补三层：
+ *   ① 长度守卫（= fixture 里 solidworks 真实项目数 3），空数组直接红；
+ *   ② 原有键名断言，但也加上长度守卫，否则它同样是空数组恒真；
+ *   ③ 逐项值断言（id / label / hasPath），键名对的错值也能红。 */
+const SW_PROJECTS_EXPECTED = [
+  { id: 'p1', label: 'part 1', hasPath: true },
+  { id: 'p2', label: 'part 2', hasPath: true },
+  { id: 'p3', label: 'part 3', hasPath: true },
+]
+ok('solidworks 有 3 个项目（长度守卫：空数组不能让 .every() 真空真）',
+  Array.isArray(sw.projects) && sw.projects.length === SW_PROJECTS_EXPECTED.length,
+  'projects=' + JSON.stringify(sw.projects))
+ok('项目只发 id/label/hasPath', Array.isArray(sw.projects)
+  && sw.projects.length === SW_PROJECTS_EXPECTED.length
+  && sw.projects.every(p => Object.keys(p).sort().join(',') === 'hasPath,id,label'),
   JSON.stringify((sw.projects || [])[0]))
+ok('solidworks 项目 id/label/hasPath 逐项等于 fixture 里的值（不是只查键名）',
+  Array.isArray(sw.projects) && sw.projects.length === SW_PROJECTS_EXPECTED.length
+  && sw.projects.every((p, i) => p.id === SW_PROJECTS_EXPECTED[i].id
+    && p.label === SW_PROJECTS_EXPECTED[i].label
+    && p.hasPath === SW_PROJECTS_EXPECTED[i].hasPath),
+  JSON.stringify(sw.projects))
 ok('响应体里没有绝对路径（path 不泄漏）', !JSON.stringify(appsRes.body).includes('sldprt'),
   'contains .sldprt: ' + JSON.stringify(appsRes.body).includes('sldprt'))
 ok('响应体里没有 exe 目标路径', !JSON.stringify(appsRes.body).includes('node.exe')
@@ -342,6 +364,49 @@ ok('响应体里没有 exe 目标路径', !JSON.stringify(appsRes.body).includes
 ok('响应体里没有 target/args/cwd 字段（只有展示信息）',
   apps.every(a => !('target' in a) && !('args' in a) && !('cwd' in a)),
   Object.keys(apps[0] || {}).join(','))
+/* 缺陷修复（2026-12-13）：/apps 的展示字段原先只有「条数 + 没有 target/args/cwd」这一类断言，
+ * label / color / glyph / note / hasIcon / kind 全部零值级断言 —— 把任何一个改成 bogus 值都是 0 失败
+ * （审计的 18 个变异体里，这部分整体是「数形状不测值」）。这里按 fixture 逐条钉死具体值：
+ * FIXTURE 里 9 条都用 fixtureApp() 造，color 恒为 '#3B82F6'、glyph 恒为 id 前两位大写；
+ * 一条都没写 icon（→ hasIcon 必须是 false，不是「是布尔就行」）、没写 note（→ note 必须是 ''）。
+ * 值全部抄自本文件顶部的 FIXTURE，不是凭空编的。 */
+const FIXTURE_COLOR = '#3B82F6'
+const EXPECTED_APP_VIEW = [
+  { id: 'github', label: 'GitHub', kind: 'url', glyph: 'GI', projectCount: 0 },
+  { id: 'solidworks', label: 'SOLIDWORKS', kind: 'exe', glyph: 'SO', projectCount: 3 },
+  { id: 'forma', label: 'forma', kind: 'dir', glyph: 'FO', projectCount: 1 },
+  { id: 'lancer', label: 'Lancer', kind: 'dir', glyph: 'LA', projectCount: 1 },
+  { id: 'workspace', label: 'Workspace', kind: 'dir', glyph: 'WO', projectCount: 0 },
+  { id: 'terminal', label: 'Terminal', kind: 'exe', glyph: 'TE', projectCount: 0 },
+  { id: 'lceda', label: 'LCEDA Pro', kind: 'dir', glyph: 'LC', projectCount: 0 },
+  { id: 'jlc', label: 'JLC', kind: 'url', glyph: 'JL', projectCount: 0 },
+  { id: 'badurl', label: 'BadURL', kind: 'url', glyph: 'BA', projectCount: 3 },
+]
+ok('/apps 的 source 是 user（fixture 写进了用户配置 apps.json，不是 example/none）',
+  appsRes.body.source === 'user', 'source=' + JSON.stringify(appsRes.body.source))
+ok('/apps 的 id 与顺序与 fixture 一致（删一条 / 改 id 都会红，不只是比条数）',
+  apps.map(a => a.id).join(',') === EXPECTED_APP_VIEW.map(e => e.id).join(','),
+  apps.map(a => a.id).join(','))
+for (const want of EXPECTED_APP_VIEW) {
+  const got = apps.find(a => a.id === want.id) || {}
+  ok('app ' + want.id + ' 的 label/kind/color/glyph/hasIcon/note/projectCount 逐值正确',
+    got.label === want.label && got.kind === want.kind && got.color === FIXTURE_COLOR
+    && got.glyph === want.glyph && got.hasIcon === false && got.note === ''
+    && got.projectCount === want.projectCount,
+    JSON.stringify(got))
+}
+const projectView = (id) => ((apps.find(a => a.id === id) || {}).projects) || []
+const sameProject = (p, want) => p.id === want.id && p.label === want.label && p.hasPath === want.hasPath
+ok('forma 的 1 个项目 id/label/hasPath 逐值正确',
+  projectView('forma').length === 1
+  && sameProject(projectView('forma')[0] || {}, { id: 'work', label: 'forma 工作目录', hasPath: true }),
+  JSON.stringify(projectView('forma')))
+ok('badurl 的 3 个项目 id/label 逐值正确（url 类项目不吃「必须是绝对路径」那条过滤）',
+  projectView('badurl').length === 3
+  && sameProject(projectView('badurl')[0] || {}, { id: 'file', label: '本地文件', hasPath: true })
+  && sameProject(projectView('badurl')[1] || {}, { id: 'js', label: '脚本', hasPath: true })
+  && sameProject(projectView('badurl')[2] || {}, { id: 'ok', label: '正常', hasPath: true }),
+  JSON.stringify(projectView('badurl')))
 
 // ── POST launch：未知项目必须被拒（不能靠猜路径） ──
 const bad = await call('/git-tree/launch', { method: 'POST', body: { id: 'solidworks', projectId: 'nope' } })
@@ -1098,10 +1163,16 @@ ok('默认 sort=burn：燃烧分从大到小，空目录排末尾',
 const burnOf = Object.fromEntries(((bd.sessions) || []).map(s => [s.id, s.burn]))
 // 统计出数字的会话 burn 必须是 0..100 的有限数字（一位小数）；整数也落在区间内。
 // 空目录三项全 null → burn 是 null（见下面 65 条）
-ok('burn 是 0..100 的数字（一位小数；未统计的会话为 null，不在此列）',
-  (bd.sessions || []).filter(s => s.records !== null)
-    .every(s => typeof s.burn === 'number' && Number.isFinite(s.burn) && s.burn >= 0 && s.burn <= 100),
-  JSON.stringify(burnOf))
+/* 缺陷修复（2026-12-13）：原断言先 filter 再 .every()。变异「records 全变 null」时所有人被过滤掉，
+ * 空数组上的 .every() 恒真，这条照样绿（当时靠另外 25 条兄弟断言兜住，它自己零保护力）。
+ * 加「过滤后非空」前置守卫：全员被过滤掉 = 这条必须红，而不是静默通过。
+ * 不会假红的依据：fixture 里 5 个会话有 4 个能统计出数字（burn-empty 是空目录，records=null），
+ * 且本组已另有断言把 scanned 钉在 4。 */
+const measuredBurn = (bd.sessions || []).filter(s => s.records !== null)
+ok('burn 是 0..100 的数字（一位小数；未统计的会话为 null 不在此列；且必须至少量到一个）',
+  measuredBurn.length > 0
+  && measuredBurn.every(s => typeof s.burn === 'number' && Number.isFinite(s.burn) && s.burn >= 0 && s.burn <= 100),
+  JSON.stringify({ measured: measuredBurn.length, burn: burnOf }))
 ok('burn 按冻结公式手算：big=100 / mid=44 / small=10 / tiny=5 / empty=null',
   burnOf['burn-big'] === 100 && burnOf['burn-mid'] === 44 && burnOf['burn-small'] === 10
   && burnOf['burn-tiny'] === 5 && burnOf['burn-empty'] === null,
@@ -4693,10 +4764,13 @@ ok('0 字节会话（records=0 是量到的 0）burn === 0，不是 0.1',
   pBurn['p-zero'] === 0, 'p-zero=' + pBurn['p-zero'])
 
 // 152) 回归：burn 是一位小数（不是整数），null 语义不变（空目录仍是 null，排末尾）
-ok('所有有统计的会话 burn 都是 0..100 的有限数字（不会被一位小数判成 null）',
-  precisionRows.filter(s => s.records !== null)
-    .every(s => typeof s.burn === 'number' && Number.isFinite(s.burn) && s.burn >= 0 && s.burn <= 100),
-  JSON.stringify(pBurn))
+/* 缺陷修复（2026-12-13）：同 L1101 —— 先 filter 再 .every() 在「全员被过滤」时恒真。
+ * 本组 fixture 有 7 行、6 行能统计出数字（p-null 是空目录），所以 > 0 的守卫不会假红。 */
+const measuredPrecision = precisionRows.filter(s => s.records !== null)
+ok('所有有统计的会话 burn 都是 0..100 的有限数字（不会被一位小数判成 null；且本组必须量到）',
+  measuredPrecision.length > 0
+  && measuredPrecision.every(s => typeof s.burn === 'number' && Number.isFinite(s.burn) && s.burn >= 0 && s.burn <= 100),
+  JSON.stringify({ measured: measuredPrecision.length, burn: pBurn }))
 ok('空目录（三项全 null）burn 仍是 null 且排末尾（没有被一位小数变成 0 或 0.1）',
   pBurn['p-null'] === null && pIds[pIds.length - 1] === 'p-null',
   JSON.stringify({ burn: pBurn['p-null'], last: pIds[pIds.length - 1] }))
