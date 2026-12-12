@@ -2,6 +2,40 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.58.0] - 2026-12-12
+
+这一版修一个**唯一「选了就丢」的偏好**：会话列表的排序状态 `sessSortState` 初始值硬编码成 `'burn'`，不读 storage。真实浏览器实测选了第 10 个排序键 `callGapCv`，刷新后回到 `burn` —— 而**同一轮里的语言（`en`）刷新前后都还是 `en`**、切视图也保得住。**语言能持久化、排序不能，说明机制本身是好的，只是排序没接进去。** 14 个排序键，用户选了哪个都可能一刷新就丢。
+
+### Added
+
+- **新 localStorage 键 `dsh-git-tree:sort.v1`**（与 `view.v1` 同风格）：值是 JSON 信封 `{key, at}`，不是裸字符串 —— 裸字符串分不清「没存过」与「存了个坏值」，而读到未知键或老版本残留键名必须回落 `burn` 且不报错。
+- **`readSortKey(storage)`**：坏 JSON / 非对象 / 数组 / `key` 不是字符串 / **不在 `SESSION_SORT_KEYS` 里** → 一律回落 `DEFAULT_SESS_SORT`（`'burn'`）；`getItem` 抛错也回落，**绝不抛**。
+- **`writeSortKey(storage, key)`**：只落盘 `SESSION_SORT_KEYS` 里的键（坏值不许被写进去固化），写失败由函数自己吞掉，不影响界面。
+- **写回走依赖 `[sessSort]` 的 effect 且首帧跳过**：只在排序值真的变化时写一次，不是每次渲染都写；首次挂载那一刻的值本来就是从 storage 读回来的，再写一遍是空转。
+- **初始 state 改为读 storage**：`React.useState(function () { return readSortKey(prefsStorage()); })`。
+
+### Changed
+
+- **排序的初始值**：硬编码 `'burn'` → 读 `dsh-git-tree:sort.v1`（缺失 / 非法一律回落 `burn`）。
+- **没有复用已有的 `prefs`**：`normalizePrefs` 是**字段白名单**（只认 `dense` / `focusLane` / `follow` / `lang` / `recentOnly`），且 `readPrefs` 的五个字段被断言 deepEqual 到字段级 —— 塞 `sort` 进去会同时撞上白名单与那条回归。理由写在 `docs/ARCHITECTURE.md` 第 64 节。
+- **`prefs` 顶层字段仍是五个**：`readPrefs` / `readViewKey` 的行为一行未变，`sort` 不会污染偏好对象。
+- **只改客户端**：`index.js` / `scripts/*` / `package.json` / `README.md` / `docs/APPS.md` 一行未动，**API 无变化**。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → `RESULT=passed`，六类判据全 PASS，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 64 节后重跑仍全绿）。
+- 结构自检：`[1.58.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含「最省事的方案」（两条 `node -e`，各 exit 0）。
+- **只读核对实现，不改代码**：`SORT_STORAGE_KEY` / `DEFAULT_SESS_SORT` / `readSortKey` / `writeSortKey` / 初始 state 读 storage / effect 首帧跳过，都写在 `client.js`；本版只按它们改文档。
+- **不在本节验证范围内**：client 379（+7，断言编号 373–379）、四场景真浏览器实测、以及「初始值改回硬编码 `'burn'` 后 378/379 变红」都是**实现方声明的数字**，本节不代为背书；**按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`**。
+
+### 已知限制
+
+- **新增一个 localStorage 键** `dsh-git-tree:sort.v1`：老版本没有它，读到就回落 `burn`，不会报错；本版不清理任何旧键。
+- **只持久化排序键，不持久化排序方向**：当前 UI 只有降序，没有方向切换入口。
+- **写入是「排序值变化时」触发**，不是每次渲染；首次挂载会跳过一帧，避免把默认值写回去覆盖。
+
 ## [1.57.0] - 2026-12-12
 
 这一版修一个**只在搜索时现形**的表述缺陷：会话列表的计数写成 `显示 {shown} / 共 {total} 个`，把**过滤后的行数**和**过滤前的目录总数**拼进了同一句话。真实浏览器实测搜「持续迭代」命中 1 行，屏幕写 `显示 1 / 共 1077 个` —— 读起来像「一共 1077 个匹配」。Host 的 `total` 口径本身是对的（协议写明是「扫到的会话目录总数」，搜索不缩小它是有意为之），**错的是客户端把两个不同口径的数字塞进一个没有名词的句式**。
