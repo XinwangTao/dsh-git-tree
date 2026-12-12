@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 394; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案） */
+const EXTRA_TOTAL = 395; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -4149,13 +4149,15 @@ testExtra('227 pressure 标签必须写明与压缩数相关（zh 含「压缩�
   assert.ok(String(en).toLowerCase().indexOf('compaction') >= 0, 'en pressure 标签没提 compactions: ' + en);
 });
 
-/* 228 标签还得放得下：.gt-sessions-sort 的 max-width 是 144px，塞不下的说明等于没写。
+/* 228 标签还得放得下：.gt-sessions-sort 是 max-width:100% + 按内容取自然宽（v1.55.1 起，已没有像素上限），
+ * 过长只会让下拉框按内容变宽、把 .gt-sessions-bar 挤到 flex-wrap 的第二行。换行不是错误，
+ * 但没人会主动想让工具栏变两行，所以仍守一条经验上限（zh <= 12 字 / en <= 32 字符）。
  * 同时要求带「≈ / 同序」提示——只写「压缩」不够，用户仍不知道这两个排序结果一样。 */
 testExtra('228 pressure 标签要短（能进下拉框）且带「≈/同序」提示', () => {
   const zh = X.STRINGS.zh.sessionsSortPressure;
   const en = X.STRINGS.en.sessionsSortPressure;
-  assert.ok(zh.length <= 12, 'zh pressure 文案过长（下拉框 144px 放不下）: ' + zh);
-  assert.ok(en.length <= 32, 'en pressure 文案过长（下拉框 144px 放不下）: ' + en);
+  assert.ok(zh.length <= 12, 'zh pressure 文案过长（下拉框按内容自适应，过长会把工具栏挤到换行）: ' + zh);
+  assert.ok(en.length <= 32, 'en pressure 文案过长（下拉框按内容自适应，过长会把工具栏挤到换行）: ' + en);
   assert.ok(zh.indexOf('≈') >= 0 || zh.indexOf('同序') >= 0 || zh.indexOf('同') >= 0,
     'zh pressure 文案没提示与压缩次数同序: ' + zh);
   assert.ok(en.indexOf('≈') >= 0 || /same/i.test(en),
@@ -5277,13 +5279,14 @@ testExtra('282 工具均匀度升序时 null 仍排末尾', () => {
     ['low', 'high', 'nil', 'missing', 'stringy']);
 });
 
-/* 283 文案口径：只描述分布、不判好坏；且要短到能进 144px 的下拉框
- *     （与 228 同一条尺子：zh <= 12 字 / en <= 32 字符，.gt-sessions-sort 是 max-width 144px）。 */
-testExtra('283 工具均匀度文案不判好坏且能放进 144px 下拉框', () => {
+/* 283 文案口径：只描述分布、不判好坏；且要短到不会把工具栏挤成两行
+ *     （与 228 同一条尺子：zh <= 12 字 / en <= 32 字符。.gt-sessions-sort 是 max-width:100% +
+ *     按内容取自然宽，过长的选项撑不破工具栏，只会让它 flex-wrap 换行 —— 换行是降级，不是想要的结果）。 */
+testExtra('283 工具均匀度文案不判好坏且不会把工具栏挤成两行', () => {
   const zh = X.STRINGS.zh.sessionsSortToolEvenness;
   const en = X.STRINGS.en.sessionsSortToolEvenness;
-  assert.ok(zh.length <= 12, 'zh 文案过长（下拉框 144px 放不下）: ' + zh);
-  assert.ok(en.length <= 32, 'en 文案过长（下拉框 144px 放不下）: ' + en);
+  assert.ok(zh.length <= 12, 'zh 文案过长（下拉框按内容自适应，过长会把工具栏挤到换行）: ' + zh);
+  assert.ok(en.length <= 32, 'en 文案过长（下拉框按内容自适应，过长会把工具栏挤到换行）: ' + en);
   assert.ok(zh.indexOf('均匀') >= 0, 'zh 文案应写明指标名（均匀度）: ' + zh);
   assert.ok(/evenness/i.test(en), 'en 文案应写明指标名（evenness）: ' + en);
   assert.strictEqual(/[好差优劣]/.test(zh), false, 'zh 文案出现了价值判断（只描述分布）: ' + zh);
@@ -5395,8 +5398,9 @@ testExtra('290 密度趋势文案：中英键齐备、{pct} 插值生效、说�
 });
 
 /* 291 只描述、不评价：加速不是好消息，减速也不是坏消息（会话收尾时调用变疏是正常的）。
- *     顺带守下拉框宽度：.gt-sessions-sort 是 max-width:144px（同 283 的尺子）。 */
-testExtra('291 密度趋势文案不判好坏，且能放进 144px 下拉框', () => {
+ *     顺带守文案长度：.gt-sessions-sort 是 max-width:100% + 按内容取自然宽（同 283 的尺子），
+ *     过长撑不破工具栏，只会让它 flex-wrap 换行 —— 工具栏变成两行。 */
+testExtra('291 密度趋势文案不判好坏，且不会把工具栏挤成两行', () => {
   const zhText = [
     X.STRINGS.zh.sessionsTrendUp, X.STRINGS.zh.sessionsTrendDown, X.STRINGS.zh.sessionsTrendEven,
     X.STRINGS.zh.sessionsTrendNote, X.callDensityTrendText(2, 'zh'),
@@ -5411,9 +5415,9 @@ testExtra('291 密度趋势文案不判好坏，且能放进 144px 下拉框', (
   assert.strictEqual(/\b(good|bad|better|worse|best|worst|poor|great|excellent|higher)\b/i.test(enText), false,
     'en 文案出现了价值判断: ' + enText);
   assert.ok(X.STRINGS.zh.sessionsSortCallDensityTrend.length <= 12,
-    'zh 排序文案过长（144px 放不下）: ' + X.STRINGS.zh.sessionsSortCallDensityTrend);
+    'zh 排序文案过长（下拉框按内容自适应，过长会把工具栏挤到换行）: ' + X.STRINGS.zh.sessionsSortCallDensityTrend);
   assert.ok(X.STRINGS.en.sessionsSortCallDensityTrend.length <= 32,
-    'en 排序文案过长（144px 放不下）: ' + X.STRINGS.en.sessionsSortCallDensityTrend);
+    'en 排序文案过长（下拉框按内容自适应，过长会把工具栏挤到换行）: ' + X.STRINGS.en.sessionsSortCallDensityTrend);
   assert.ok(X.STRINGS.zh.sessionsSortCallDensityTrend.indexOf('趋势') >= 0, 'zh 排序文案要写明是趋势');
   assert.ok(/trend/i.test(X.STRINGS.en.sessionsSortCallDensityTrend), 'en 排序文案要写明是 trend');
 });
@@ -6444,7 +6448,8 @@ testExtra('351 callGapCv：排序键/文案/值格/悬停说明四处齐备且�
 
 /* ===== 352~358 会话排序下拉：英文选项不被截断 + 方向键不失焦（v1.55.1）=========
  * 两个都是真实浏览器（headless Chromium / 1680 视口 / 受控 14 行数据）量出来的缺陷：
- *  1) CSS max-width:144px 是照中文量的。英文最长选项「Pressure ≈ Compactions」自然宽 158px，
+ *  1) 旧上限（max-width:144px）是照中文量的，v1.55.1 起已改成 max-width:100% + 按内容取自然宽。
+ *     英文最长选项「Pressure ≈ Compactions」自然宽 158px，
  *     680 / 560 / 470 / 400 四档侧栏宽下**都**恒定截掉 14px —— 与侧栏宽无关 = 上限设小了。
  *  2) <select> 用 disabled 防连点是拿错工具：disabled 会把元素移出 tab 序列并强制失焦，
  *     按一次 ArrowDown 换键 → 请求发出 → 焦点消失 → 想按第二下必须重新点一次。
@@ -7303,10 +7308,13 @@ testExtra('393 六个无独立信息的键：下拉文案与审计结论一致�
   assert.strictEqual(X.SESSION_SORT_LABELS.toolEvenness, 'sessionsSortToolEvenness');
 });
 
-/* 394 通用尺子：**所有 15 个键**的文案都要放进 144px 下拉框（zh <= 12 / en <= 32）。
+/* 394 通用尺子：**所有 15 个键**的文案都要短到不会把工具栏挤成两行（zh <= 12 / en <= 32）。
+ * .gt-sessions-sort 是 max-width:100% + 按内容取自然宽（v1.55.1 起没有像素上限），
+ * 过长的选项撑不破工具栏，只会被 .gt-sessions-bar 的 flex-wrap 兜成第二行 —— 换行是降级，不是想要的结果。
  * 228 / 283 / 291 只各盯一个键；v1.77.0 一次改了 6 个键的文案，如果只有个别键有尺子，
- * 剩下 9 个键谁超长也没人管。这条把 228 的尺子套到全表上 —— 只会更严，不会放松任何一条。 */
-testExtra('394 全部 15 个排序键的文案都能放进 144px 下拉框（zh<=12 / en<=32）', () => {
+ * 剩下 9 个键谁超长也没人管。这条把 228 的尺子套到全表上 —— 只会更严，不会放松任何一条。
+ * 这两条阈值仍是经验值（没有真实浏览器实测宽度）；真正数过字符的是 395。 */
+testExtra('394 全部 15 个排序键的文案都要短到不会把工具栏挤成两行（zh<=12 / en<=32）', () => {
   assert.strictEqual(X.SESSION_SORT_KEYS.length, 15, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
   X.SESSION_SORT_KEYS.forEach((k) => {
     const labelKey = X.SESSION_SORT_LABELS[k];
@@ -7317,9 +7325,41 @@ testExtra('394 全部 15 个排序键的文案都能放进 144px 下拉框（zh<
     assert.strictEqual(typeof en, 'string', 'en 的 ' + labelKey + ' 不是字符串');
     assert.ok(zh.trim().length > 0, 'zh 的 ' + labelKey + ' 是空串');
     assert.ok(en.trim().length > 0, 'en 的 ' + labelKey + ' 是空串');
-    assert.ok(zh.length <= 12, k + ' 的 zh 文案超过 12 字（144px 放不下）: ' + zh.length + ' 字 ' + zh);
-    assert.ok(en.length <= 32, k + ' 的 en 文案超过 32 字符（144px 放不下）: ' + en.length + ' 字符 ' + en);
+    assert.ok(zh.length <= 12, k + ' 的 zh 文案超过 12 字（下拉框会变宽、把工具栏挤到换行）: ' + zh.length + ' 字 ' + zh);
+    assert.ok(en.length <= 32, k + ' 的 en 文案超过 32 字符（下拉框会变宽、把工具栏挤到换行）: ' + en.length + ' 字符 ' + en);
   });
+});
+
+/* 395 真正数过字符的尺子（v1.78.0 补）：228 / 283 / 291 / 394 用的 zh<=12 / en<=32 都是经验值，
+ * 而它们原来的理由写的是「旧像素上限放不下」—— 那个上限 v1.55.1 就删掉了，理由先于数字失效（历史见 355）。
+ * 这条不再谈像素，只钉住「自己数出来的现状」：
+ *   en 最长 25 字符 = `Density trend (direction)`（callDensityTrend）
+ *   zh 最长 11 字符 = `每事件输入 token`（tokenInputPerEvent）
+ * 两个数都是 2026-12-12 直接跑 client.js 数出来的，不是估算出来的 px。
+ * 不编造「每个字符折多少 px」：每多一个字符，下拉框（width 取自然宽、max-width:100%）就更宽一点，
+ * 最终由 .gt-sessions-bar 的 flex-wrap 兜成第二行 —— 换行不是错误，只是没人会主动想要。
+ * 想把文案写长的人得先真的量一次、再改这两个数字，而不是让上限悄悄滑过去。 */
+
+/** 395 的尺子：2026-12-12 在本仓库 client.js 上真数出来的当前最长（en 25 / zh 11）。
+ *  改大 = 放松这条断言，得说清为什么；只为了让红变绿去改数字，等于把哨兵撤了。 */
+const SORT_LABEL_MAX = { en: 25, zh: 11 };
+
+testExtra('395 排序键文案的实测最长不许被顶破（en <= ' + SORT_LABEL_MAX.en + ' / zh <= ' + SORT_LABEL_MAX.zh + ' 字符）', () => {
+  let zhMax = { len: 0, key: '' };
+  let enMax = { len: 0, key: '' };
+  X.SESSION_SORT_KEYS.forEach((k) => {
+    const labelKey = X.SESSION_SORT_LABELS[k];
+    const zh = X.STRINGS.zh[labelKey];
+    const en = X.STRINGS.en[labelKey];
+    assert.strictEqual(typeof zh, 'string', 'zh 的 ' + labelKey + ' 不是字符串');
+    assert.strictEqual(typeof en, 'string', 'en 的 ' + labelKey + ' 不是字符串');
+    if (zh.length > zhMax.len) zhMax = { len: zh.length, key: k };
+    if (en.length > enMax.len) enMax = { len: en.length, key: k };
+  });
+  assert.ok(enMax.len <= SORT_LABEL_MAX.en,
+    'en 最长排序文案变长了（' + enMax.key + ' ' + enMax.len + ' 字符 > 上限 ' + SORT_LABEL_MAX.en + '）—— 下拉框会更宽、把工具栏挤到换行');
+  assert.ok(zhMax.len <= SORT_LABEL_MAX.zh,
+    'zh 最长排序文案变长了（' + zhMax.key + ' ' + zhMax.len + ' 字 > 上限 ' + SORT_LABEL_MAX.zh + '）—— 下拉框会更宽、把工具栏挤到换行');
 });
 
 if (extraFailures.length) {

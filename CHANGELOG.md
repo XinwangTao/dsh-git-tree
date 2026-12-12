@@ -2,6 +2,43 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.78.0] - 2026-12-12
+
+**同一个测试文件里，四条断言说「下拉框 144px 放不下」，第五条断言（355）说「宽度上限不再是 144px」。** `client.js` 的真实 CSS 从 v1.55.1 起就是 `max-width:100%` + 按内容取自然宽（`client.js:4527`），块注释里也写清了「别再写死像素」的原因；但 228 / 283 / 291 / 394 的注释、标题与失败信息仍把 144px 当**当前**事实。**断言本身没坏，坏的是理由**：`zh <= 12` / `en <= 32` 这把尺子还在用，解释它的那句话却在描述一个已经删掉的像素上限。更糟的是这把尺子从来没被验证过 —— `en <= 32` 从哪来，没人说得清。本版只改措辞、补一条**真正数过字符**的断言，**运行时行为一字未动**。
+
+### Added
+
+- **`test/logic.mjs` 新增 395 号断言**（`EXTRA_TOTAL` 394 → 395）：直接数 `SESSION_SORT_KEYS` 全部 15 个键的中英文案长度，钉住**实测最长** —— `en <= 25` 字符（`Density trend (direction)`，键 `callDensityTrend`）、`zh <= 11` 字（`每事件输入 token`，键 `tokenInputPerEvent`），**只许变短、不许变长**。阈值放在 `SORT_LABEL_MAX = { en: 25, zh: 11 }` 一处，标题与失败信息都从它取，改数字时不会只改一半。失败信息带上是哪个键、现在多长、上限多少。
+- **两个数是量出来的，不是估的**：2026-12-12 用 `node:vm` 加载本仓库 `client.js`，按 `SESSION_SORT_KEYS` → `SESSION_SORT_LABELS` → `STRINGS.zh/en` 逐条数 `String#length`，输出 `MAX zh 11 tokenInputPerEvent` / `MAX en 25 callDensityTrend`。
+- **不编造「每字符 = N px」的换算**：没人量过浏览器里一个字符值多少像素，所以 395 只钉字符数，不钉 px。每多一个字符，下拉框（`width:auto`、`max-width:100%`）就再宽一点，最终由 `.gt-sessions-bar` 的 `flex-wrap` 兜成第二行 —— 换行不是错误，只是没人会主动想要。
+
+### Changed
+
+- **4 条断言里的 16 行过时表述改对，一条断言都没删**（228 三行 / 283 五行 / 291 四行 / 394 四行）：注释、标题与失败信息里的「144px 放不下」统一改成「`.gt-sessions-sort` 是 `max-width:100%` + 按内容取自然宽，过长撑不破工具栏，只会被 `.gt-sessions-bar` 的 `flex-wrap` 挤到第二行」。
+- **355 号断言块的注释改成过去时**：「CSS max-width:144px 是照中文量的」→「旧上限（max-width:144px）是照中文量的，v1.55.1 起已改成 max-width:100% + 按内容取自然宽」，同一个块里不再前后矛盾；355 本体**保留** `144px` 字面量，它断的就是「不该再有这个值」。
+- **`zh <= 12` / `en <= 32` 两个阈值一个没动**：它们仍是有效的经验上限，395 只会更严，不放松任何一条。
+- **`docs/APPS.md`「哪些排序键真的有信息」一节重写长度那段**：写明按内容自适应 + 100% 封顶、旧 144px 为什么删、换行只是降级，以及最长选项的实际字符数（en 25 / zh 11）与 395 的位置。
+
+### Verified
+
+- `node --check test/logic.mjs` → exit 0。
+- `node test/logic.mjs` → **`PASS 7/7`** + **`PASS extras 395/395`**，0 FAIL，exit 0。
+- `node test/apps-host.mjs` → 392 ok / 0 FAIL（本版没碰 `index.js`）。
+- `node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（2 条既有静态警告，本版没碰 `client.js` 的 CSS）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`（失败 0 条 / 警告 0 条）。
+- `node scripts/pii-scan.mjs` → `PII clean`（扫描 41 个文件，0 条命中）。
+- `npm run changelog:pre-tag` → `PRE-TAG=PASS`，exit 0。它按 `package.json` 的 1.77.0 检查（本版不改 `package.json`），因此带一条**预期 WARN**「1.77.0 不是顶部段落（顶部是 1.78.0）」—— 把版本号升到 1.78.0 后该 WARN 自然消失，现在留着是因为升版号不属于本版改动范围。
+- **`grep -c 144px test/logic.mjs` → 5**，全部落在 355 号断言及其块注释里（355 必须包含 `144px` 字面量，它断的就是「不该再有这个值」）。
+- **回退验证 ①**：把 `SORT_LABEL_MAX` 改成 `{ en: 99, zh: 99 }` → 仍然 **`PASS extras 395/395`**（证明 395 不是恒红）。
+- **回退验证 ②**：把 `en` 上限改成 20（小于当前 25）→ **395 变红**：`FAIL extras 394/395`，报「en 最长排序文案变长了（callDensityTrend 25 字符 > 上限 20）」，`node test/logic.mjs` exit 1。
+- **回退验证 ③**：改回 `{ en: 25, zh: 11 }` 后 `sha256sum` 与备份 `/tmp/lxB.mjs` 一致（`cb8e0f2…4703`），395/395 复绿。
+
+### 已知限制
+
+1. **阈值仍是经验值，没有真实浏览器实测宽度**：12 / 32 与新的 25 / 11 都是字符数，不是 px；换字体、换缩放、换语言排版，真实宽度都会变。本版只把「数过的那部分」钉住，**没有量像素**，所以别把它当成「一定放得下」的证明。
+2. **换行是可接受的降级，不保证一定保持单行**：`.gt-sessions-bar` 有 `flex-wrap`，文案再长也只是把工具栏挤成两行 —— 撑不破、不溢出，但「工具栏永远一行」这个承诺不存在。
+3. **这条改的是测试的理由与措辞，不改变任何运行时行为**：`client.js` / `index.js` / 选项列表 / 排序逻辑 / CSS / `STRINGS` 文案全部未动，测试断言数只增不减。
+
 ## [1.77.0] - 2026-12-12
 
 **下拉框里 15 个排序选项长得一样重要，其中 6 个其实没有独立信息 —— 用户切来切去是在看同一份列表。** v1.75.0 的「前 20 名重叠」审计已经量出 `burn` / `records` / `toolCalls` / `bytes` / `callsPerTurn`（共线）与 `toolEvenness`（覆盖率 37.5%）这 6 个键给不出新的排序，但那条结论只落在文档与 `scripts/audit-sort-keys.mjs` 的输出里，**界面一个字都没说**。本版把实测结论写进下拉文案，照 `pressure`（「压力（≈压缩次数）」，v1.25.0）立下的先例：**只说「和谁排出同一份列表」，不删选项、不改顺序、不动渲染。**
