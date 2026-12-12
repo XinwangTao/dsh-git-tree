@@ -44,7 +44,24 @@
  * 所以 `--pre-tag` 只看两样东西（都不需要 tag 存在）：
  *   package.json 的版本号 —— 即将发布的版本
  *   CHANGELOG 里有没有它的 `## [x.y.z]` 段、小节齐不齐、正文够不够长、是不是最新一段
- * tag 相关的 F1 / F3 与逐提交 WARN 层在这一模式下**全部跳过**（并逐条说明原因）。
+ * tag 相关的 F1 / F3 在这一模式下**跳过**（并逐条说明原因）。
+ * 逐提交 WARN 层**不再整段跳过** —— 原因见下一节。
+ *
+ * ## 自指豁免：自己就改过 CHANGELOG.md 的提交
+ *
+ * 2026-12-13 实测：83 笔「新增未匹配」里有 **49 笔自己就改了 CHANGELOG.md**。
+ * 那些提交**自己就是 proof** —— 它写的就是记载，不可能漏记。而匹配器只看
+ * 「标题里的关键词在不在正文」，对它看不见这件事，于是把它们逐笔列成噪音。
+ *
+ * 判据用**实际改动的文件**（`git log --numstat -- CHANGELOG.md`），不用标题：
+ * `docs:` 开头的提交不一定动 CHANGELOG，动 CHANGELOG 的提交也不一定以 `docs:` 开头
+ * （那 49 笔里就有 feat: / fix:/test:）。而且要求**新增行数 > 0** ——
+ * 纯删除不算「写了记载」，照旧报警。为什么只兜这一种，见 `selfChangelog` 那段注释。
+ *
+ * ## --pre-tag 也要看见自己新增了几笔（否则每版都在累积）
+ *
+ * 原来 `--pre-tag` 整段跳过 WARN 层：结果既看不见当版新增了几笔，历史累积又大到
+ * （83 笔）没人看。现在它只算 `prevTag..HEAD` 这一版区间的提交 —— 小、当版、可行动。
  *
  * ## 退出码（与本仓库其他闸门一致）
  *   0 = FAIL 层全过
@@ -89,6 +106,7 @@ const USAGE = `CHANGELOG 完整性闸门
   F3 CHANGELOG 顶部版本 == package.json 版本 == 最新 tag
   F4 版本条目降序排列
   WARN 层 逐提交关键词匹配（只提示，不判失败；--strict 才拦）
+          自身即 CHANGELOG 提交（这一笔真往 CHANGELOG.md 里新增了行）自动视为已记载
 
 --pre-tag 模式检查（都不需要 tag 存在）：
   P1 CHANGELOG 里有 \`## [<package.json 版本>]\` 段
@@ -96,7 +114,8 @@ const USAGE = `CHANGELOG 完整性闸门
   P3 该段正文 >= 200 字（复用 F2 的规则）
   P4 该段是 CHANGELOG 里最新的一段（不是则只 WARN，不拦）
   F4 版本降序（与 tag 无关，仍然检查）
-  跳过 F1 / F3 / WARN 层 —— 它们都按 git tag 切分，tag 还没打时必然假红。
+  WARN 层 只报当版新增：prevTag..HEAD 区间有几笔未匹配（不报历史累积）
+  跳过 F1 / F3 —— 它们按 git tag 切分，tag 还没打时必然假红。
 
 退出码：0 = 通过，1 = 有失败，2 = 环境问题（缺 git / 无 tag / 读不到文件）
 `
@@ -322,36 +341,115 @@ function howMentioned(commit, body) {
   return null
 }
 
+/* ---------- 自指豁免：自己就改过 CHANGELOG.md 的提交，天然不可能漏记 ----------
+ * 一笔提交若自己就往 CHANGELOG.md 里**新增**了内容，那它「没被 CHANGELOG 提到」在
+ * 逻辑上不成立 —— 它就是在写记载。2026-12-13 实测：83 笔「新增未匹配」里 49 笔如此。
+ *
+ * 判据是**实际改动的文件**，不是提交标题（docs: 不一定动 CHANGELOG；动 CHANGELOG 的
+ * 也不一定以 docs: 开头，那 49 笔里就有 feat: / fix: / test:）。
+ *
+ * ## 「改了 CHANGELOG」与「只是删了/格式化」要不要区分 —— 区分了，但只兜能机械判定的那种
+ * 用 --numstat 的**新增行数**：added === 0（纯删除）不算写了记载，照旧报警。
+ * 为什么不把「+N -M 但只是换行重排」也识别出来：那需要逐行比对 diff，成本高、误判多；
+ * 而且它**不会造成假绿** —— 自指豁免只替「这一笔自己」说话，不会替别的提交免掉检查
+ * （别的提交各自独立走 howMentioned，一个字都不会被放过）。所以这里做一个廉价的
+ * 严格化闸门（added > 0），把残余风险写在注释里，而不是假装它不存在。
+ *
+ * 性能：一次 git log --numstat 扫全历史，不逐笔 git show —— 后者是几百次进程启动
+ * （实测 800 笔 ≈ 15 秒），闸门不该为一条提示付这个钱。
+ */
+const selfChangelog = new Map()
+try {
+  const raw = execFileSync('git', ['log', '--format=%x00%h', '--numstat', '--', CL], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  for (const chunk of raw.split('\x00')) {
+    const lines = chunk.split(/\r?\n/).filter(Boolean)
+    if (!lines.length) continue
+    const hash = lines[0].trim()
+    if (!/^[0-9a-f]{4,40}$/.test(hash)) continue
+    let added = 0
+    let deleted = 0
+    for (const line of lines.slice(1)) {
+      const cols = line.split('\t')
+      if (cols.length < 3) continue
+      // 重命名时 cols[2..] 是 old/new 两个路径；只有真正指向 CHANGELOG.md 的才算
+      if (!cols.slice(2).includes(CL)) continue
+      added += Number(cols[0]) || 0
+      deleted += Number(cols[1]) || 0
+    }
+    selfChangelog.set(hash, { added, deleted })
+  }
+} catch { /* 拿不到就按旧行为全量报警，不静默放过任何一笔 */ }
+
+/** 逐笔分类（正常模式与 --pre-tag 共用，避免两处规则漂移） */
+function classifyCommits(prevRef, curRef, body) {
+  const commits = gitLines(['log', '--format=%h%x00%s', `${prevRef}..${curRef}`]).map((l) => {
+    const [hash, subject] = l.split('\x00')
+    return { hash, subject }
+  })
+  return commits.map((c) => {
+    if (EXEMPT_PREFIXES.some((p) => c.subject.toLowerCase().startsWith(p))) {
+      return { ...c, status: 'exempt' }
+    }
+    const how = howMentioned(c, body)
+    if (how) {
+      // 曾被人工核过、现在能被匹配器命中了 ⇒ 基线该缩小
+      const b = baselined.get(c.hash)
+      return { ...c, status: 'matched', how, staleBaseline: b ? b.verdict : null }
+    }
+    // 基线先于自指豁免：基线条目仍走「已人工核过」，它的「可以移除」提示才不会被吞掉
+    const b = baselined.get(c.hash)
+    if (b) return { ...c, status: 'audited', verdict: b.verdict, note: b.note }
+    const s = selfChangelog.get(c.hash)
+    if (s && s.added > 0) return { ...c, status: 'selfref', changelogAdded: s.added }
+    return { ...c, status: 'unmatched' }
+  })
+}
+
+/** 五种状态的计数，正常模式与 pre-tag 共用 */
+function countRows(rows) {
+  const c = { matched: 0, exempt: 0, audited: 0, selfref: 0, unmatched: 0 }
+  for (const r of rows) c[r.status] = (c[r.status] || 0) + 1
+  return c
+}
+
 const perVersion = []
 const staleBaseline = []
+const selfRecorded = []
+let preTagWarn = null
+
 if (preTag) {
-  skipped.push('WARN 层（逐提交关键词）：按 tag 区间 `prev..cur` 切分，新版本还没有自己的区间')
+  /* 只算 prevTag..HEAD：当版新增几笔，不报历史累积（见文件头那节） */
+  if (!pkgVersion || !versions.has(pkgVersion)) {
+    preTagWarn = { available: false, reason: '没有可判定的当版 CHANGELOG 段（P1 未过），先补段再看新增' }
+  } else {
+    const allTags = gitLines(['tag', '-l', '--sort=creatordate'])
+    if (!allTags.length) {
+      preTagWarn = { available: false, reason: '仓库里没有任何 tag，算不出「本版区间」' }
+    } else {
+      const prevTag = allTags[allTags.length - 1]
+      const rows = classifyCommits(prevTag, 'HEAD', versions.get(pkgVersion).body)
+      for (const r of rows) {
+        if (r.status === 'selfref') selfRecorded.push({ version: pkgVersion, hash: r.hash })
+        if (r.status === 'unmatched') {
+          warns.push({ id: 'WARN', detail: `本版新增未匹配：${r.hash}  ${r.subject}`, hash: r.hash, subject: r.subject, version: pkgVersion })
+        }
+      }
+      preTagWarn = { available: true, prevTag, cur: 'HEAD', total: rows.length, counts: countRows(rows), rows }
+    }
+  }
 } else {
   for (let i = 1; i < tags.length; i++) {
     const prev = tags[i - 1]
     const cur = tags[i]
     const ver = cur.replace(/^v/, '')
-    const commits = gitLines(['log', '--format=%h%x00%s', `${prev}..${cur}`]).map((l) => {
-      const [hash, subject] = l.split('\x00')
-      return { hash, subject }
-    })
-    const body = versions.get(ver)?.body ?? ''
-    const rows = commits.map((c) => {
-      if (EXEMPT_PREFIXES.some((p) => c.subject.toLowerCase().startsWith(p))) {
-        return { ...c, status: 'exempt' }
-      }
-      const how = howMentioned(c, body)
-      if (how) {
-        // 曾被人工核过、现在能被匹配器命中了 ⇒ 基线该缩小
-        const b = baselined.get(c.hash)
-        return { ...c, status: 'matched', how, staleBaseline: b ? b.verdict : null }
-      }
-      const b = baselined.get(c.hash)
-      if (b) return { ...c, status: 'audited', verdict: b.verdict, note: b.note }
-      return { ...c, status: 'unmatched' }
-    })
+    const rows = classifyCommits(prev, cur, versions.get(ver)?.body ?? '')
     for (const r of rows) {
       if (r.status === 'unmatched') warns.push({ version: ver, hash: r.hash, subject: r.subject })
+      if (r.status === 'selfref') selfRecorded.push({ version: ver, hash: r.hash })
       if (r.staleBaseline) staleBaseline.push({ version: ver, hash: r.hash, verdict: r.staleBaseline })
     }
     perVersion.push({ version: ver, prev, cur, rows })
@@ -363,8 +461,8 @@ const failed = fails.length > 0 || (strict && warns.length > 0)
 
 if (asJson) {
   const payload = preTag
-    ? { mode: 'pre-tag', topVersion, latestTag, pkgVersion, fails, warns, perVersion, strict, failed, preTag: preTagReport, skipped }
-    : { topVersion, latestTag, pkgVersion, fails, warns, perVersion, strict, failed }
+    ? { mode: 'pre-tag', topVersion, latestTag, pkgVersion, fails, warns, perVersion, strict, failed, preTag: preTagReport, preTagWarn, selfRecorded, skipped }
+    : { topVersion, latestTag, pkgVersion, fails, warns, perVersion, selfRecorded, staleBaseline, strict, failed }
   console.log(JSON.stringify(payload, null, 2))
 } else {
   console.log('══════════════════════════════════════════════════════════════════')
@@ -381,6 +479,22 @@ if (asJson) {
     console.log(`  [pre-tag] 检查 package.json 的 ${preTagReport.version} 是否有 CHANGELOG 段…`)
     for (const line of preTagReport.sectionLine) console.log(`  ${line}`)
     console.log('')
+    console.log('  ── 本版新增（prevTag..HEAD，只报当版，不报历史累积）──────')
+    if (!preTagWarn || !preTagWarn.available) {
+      console.log(`  ⏭️  跳过本版新增统计：${(preTagWarn && preTagWarn.reason) || '不可用'}`)
+    } else {
+      const c = preTagWarn.counts
+      console.log(`  [pre-tag] 本版新增：${preTagWarn.prevTag}..HEAD 区间 ${preTagWarn.total} 笔提交 —— ${c.matched} 匹配 / ${c.exempt} 豁免 / ${c.audited} 已人工核过 / ${c.selfref} 自身即 CHANGELOG / ${c.unmatched} 未匹配`)
+      if (c.unmatched) {
+        console.log(`  ⚠️  本版新增 ${c.unmatched} 笔未匹配提交（只算当版区间，不含历史累积；加 --strict 即失败）：`)
+        for (const r of preTagWarn.rows.filter((x) => x.status === 'unmatched')) {
+          console.log(`       NEW  ${r.hash}  ${r.subject.slice(0, 64)}`)
+        }
+      } else {
+        console.log('  ✅ 本版新增里没有未匹配提交')
+      }
+    }
+    console.log('')
     console.log('  ── 跳过与保留（说明为什么）────────────────────────────────')
     for (const s of skipped) console.log(`  ⏭️  跳过 ${s}`)
     console.log('  ↩️  保留 F4 版本降序（与 tag 无关，pre-tag 阶段同样成立）')
@@ -391,9 +505,12 @@ if (asJson) {
       for (const f of fails) console.log(`  ❌ [${f.id}] ${f.detail}`)
       console.log('')
     }
-    if (warns.length) {
+    // 本版新增的未匹配已在上面「本版新增」段逐笔列出，这里不再重复；但它们在 warns 里，
+    // 所以 --strict 仍然会把它们算成失败（语义不变）
+    const shownWarns = warns.filter((w) => w.id !== 'WARN')
+    if (shownWarns.length) {
       console.log('  ── WARN 层（仅提示）──────────────────────────────────────')
-      for (const w of warns) console.log(`  ⚠️  [${w.id}] ${w.detail}`)
+      for (const w of shownWarns) console.log(`  ⚠️  [${w.id}] ${w.detail}`)
       console.log('')
     }
     console.log(failed ? '  PRE-TAG=FAIL' : '  PRE-TAG=PASS')
@@ -417,11 +534,8 @@ if (asJson) {
 
   console.log('  ── WARN 层（逐提交关键词，仅提示）──────────────────────')
   for (const p of perVersion) {
-    const m = p.rows.filter((r) => r.status === 'matched').length
-    const e = p.rows.filter((r) => r.status === 'exempt').length
-    const a = p.rows.filter((r) => r.status === 'audited').length
-    const u = p.rows.filter((r) => r.status === 'unmatched').length
-    console.log(`  v${p.version}  ${p.rows.length} 笔：${m} 匹配 / ${e} 豁免 / ${a} 已人工核过 / ${u} **新增未匹配**`)
+    const c = countRows(p.rows)
+    console.log(`  v${p.version}  ${p.rows.length} 笔：${c.matched} 匹配 / ${c.exempt} 豁免 / ${c.audited} 已人工核过 / ${c.selfref} 自身即 CHANGELOG / ${c.unmatched} **新增未匹配**`)
     for (const r of p.rows.filter((x) => x.status === 'unmatched')) {
       console.log(`       NEW  ${r.hash}  ${r.subject.slice(0, 64)}`)
     }
@@ -436,6 +550,12 @@ if (asJson) {
     console.log('     加 --strict 可把新增未匹配当失败处理。')
   } else {
     console.log(`  ✅ 没有新增未匹配提交（${baselined.size} 笔历史未匹配已人工核对并记入基线）`)
+  }
+  if (selfRecorded.length) {
+    console.log('')
+    console.log(`  ℹ️  ${selfRecorded.length} 笔自身即 CHANGELOG 提交，自动视为已记载 —— 它们写的就是记载，`)
+    console.log('     不可能漏记（判据：这一笔真往 CHANGELOG.md 里新增了行；纯删除不算，见脚本「自指豁免」段）。')
+    console.log(`     这 ${selfRecorded.length} 笔不计入上面的未匹配笔数。`)
   }
   if (staleBaseline.length) {
     console.log('')

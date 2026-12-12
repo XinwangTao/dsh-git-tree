@@ -2,6 +2,45 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.94.0] - 2026-12-13
+
+**这一版处理的是仓库里剩下的最后三处警告 —— 但其中两处真正的结论是「警告本身是误报」，于是修的是判据，不是样式。** 上一版把 `docs-check` 修到 0 警告，剩下的三处是 `lint-css-geometry` 的 2 条与 `check-changelog-completeness` 的 83 笔。前两条我原本打算各加一个 `min-width:0` 把警告消掉：用 headless Edge 装进真实 CSS 实测四档宿主宽（755 / 400 / 300 / 200），加与不加盒宽**逐像素相同**、可见溢出 0 —— 那不是修复，是把「未验证的风险」换成「虚假的安心」。第三处的 83 笔逐笔核对完 **0 笔真漏记**，却在核对过程里露出两个结构性缺陷：49 笔「未匹配」自己就改过 CHANGELOG（它们本身就是 proof），以及 `--pre-tag` 整段跳过警告、导致每版发布时都不看、于是越积越多。
+
+### Added
+
+- **`MEASURED_EXEMPT`：一张实测豁免表，按整条选择器精确匹配。** 豁免只给「查过且测过」的规则开口子，不算警告，`--strict` 也放过它 —— 差别在于它不是「没查」，是「查过」。每一条必须写全三要素：凭什么说它不会溢出（实测数据 + 出处）、什么改动会让这条豁免失效（父级从 column 改成 row、规则出现显式宽度、删掉 `word-break` 之类）、怎么重新验证（测量手法、视口宽度、指标）。缺任何一项，下一个人就没法判断它是否还成立。
+- **两道结构守卫，把「前提变了」变成警告。** `exemptionRejection` 在规则出现显式宽度或必需声明缺失时，自动让对应豁免失效并转回警告 —— 实测：`.gt-body` 一旦钉死 `width`、`.gt-sessions-state` 一旦丢掉 `word-break:break-word`，都照常报。另加 `deadExempt`：豁免表里指向不存在选择器的条目会被点名，防止改名之后豁免静默变成死的。
+- **CHANGELOG 自指豁免（`selfref`）：49 笔「未匹配」不再被当成漏记。** 判据来自一次 `git log --format=%x00%h --numstat -- CHANGELOG.md` 扫全历史：按「这一笔真的改了 CHANGELOG.md，且**新增行数 > 0**」认。之所以要求新增行数 > 0，是因为只删不增的提交（清理、回退）不该被当成「写了记载」。换行重排这类无法用廉价规则识别，注释里写明了为什么这个边界可接受 —— 豁免只替这一笔自己说话，不会替别的提交免检。
+- **`--pre-tag` 的当版区间报告。** 原来 `--pre-tag` 在 WARN 层整段 return，等于每版发布时都不看这份报告。现在它照样报，但只报 `prevTag..HEAD` 的当版区间，并单列一行：`[pre-tag] 本版新增：<prevTag>..HEAD 区间 N 笔提交 —— 0 匹配 / 0 豁免 / 0 已人工核过 / 0 自身即 CHANGELOG / 0 未匹配`。这样每版能看见自己新增了几笔，而不是被八十多笔历史累积淹掉。
+- **`test/logic.mjs` 4 条（421 → 425）。** 422 自指豁免：自己改过 CHANGELOG 的提交不算「新增未匹配」，单独记为 `selfref`；423 豁免不过度：没改 CHANGELOG 的照报，只删一行的（新增行数 0）也不算已记载；424 基线条目 `e227957` 已移除且不再报「可以移除」（先证明 CHANGELOG 里还引用着它）；425 `--pre-tag` 报「本版新增」而不是整段跳过，计数只覆盖 `prevTag..HEAD`。
+
+### Changed
+
+- **`lint-css-geometry`：2 条警告 → 0 条，改的是判据而不是样式。** 两条都是误报，根因在布局方向而不是数值：`.gt-body` 是 `.gt-root`（`flex-direction:column`）的 flex 项，`min-width:auto` **只在主轴生效**，它在横轴上、宽度由 `align-items:stretch` 决定 —— 加 `min-width:0` 不构成任何约束。`.gt-sessions-state` 更明确：它带 `word-break:break-word`，200 字符**无空格**串实测 `scrollWidth - clientWidth = 0`、文字占宽 −18px（在框内），四档分别折 4/6/8/13 行；**对照组**去掉 `word-break` 后同一串溢出 +530 / +708 / +758 / +808。也就是说真正的守卫是那行 `word-break`，不是缺少的 `min-width`。
+- **`check-changelog-completeness`：83 笔 → 34 笔。** 83 笔逐笔核对完 **0 笔真漏记**；组成是 34 笔 `docs: vX.Y.Z` + 2 笔「补 vX.Y.Z 段」+ 7 笔其它 docs + 3 test + 18 feat + 17 fix + 1 perf + 1 截图。其中 49 笔自身即 CHANGELOG 提交，现在单独报一行「自动视为已记载」，不进警告。
+- **基线 12 → 10 条。** 删掉 `e227957 (MISSING)`：它现在能被匹配器命中了。删之前先 `grep e227957 CHANGELOG.md` 确认第 3274 行逐字引用了它 —— 能重新匹配上的条目留在基线里只会变成噪音，让「可以移除」的提示永远没人处理。
+- **刻意没有改匹配器。** 逐笔核对时复现了第二个根因：提交 `134dcab` 的候选短语「假警报也是一种谎」**在正文里逐字出现**，却因 CJK 片段计数 < 2 而不命中；而候选里的 `v1.32.0` 永远不会命中 —— 切 body 时 `## [1.32.0]` 那一行被切掉了。放宽匹配器正是「为了让数字好看而放宽判据」，所以本版只把两个结构性缺陷修掉，剩下 34 笔按设计就该被人扫一眼（脚本自己的输出也这么写）。
+- **历史段落一字未改。** v1.93.0 及更早段里写的「警告 2 条 / 83 笔」是当时的事实 —— 改它才是伪造。
+
+### Verified
+
+- **`node test/logic.mjs`：`PASS extras 425/425`、exit 0**（421 → 425，正好是新增的 4 条）。
+- **`node test/apps-host.mjs` 519 ok / exit 0**；`test/fresh.mjs` 31、`test/examples.mjs` 34、`scripts/audit-sort-keys.mjs --self-test` 18/18 —— 逐条 exit 0。
+- **`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok  (0 条警告)`**（改前 2 条），`--strict` 也 exit 0；`--self-test` **14/14 PASS**。脚本自己的统计：189 条 CSS 规则、其中 10 条 `flex-grow>0`、8 条有 `min-width` 或 overflow 兜底、**实测豁免 2 条**。
+- **`node scripts/check-changelog-completeness.mjs` → 34 笔新增未匹配 + 49 笔自身即 CHANGELOG 提交（自动视为已记载）**，`CHANGELOG-COMPLETENESS=PASS`；基线现 10 条，`e227957` 已不在其中。
+- **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条**，`RESULT=passed` —— 维持上一版的 0，本版没有让它回退。
+- **`check-doc-refs` 三类全绿 / 悬空引用 0、`pii-scan` → `PII clean`。**
+- **豁免不过度：可重跑的反证都在自测里。** 把两条的形状照抄、只换选择器（`.gt-body-extra`、`.gt-sessions-state-note`、`.gt-body .gt-child`、`.gt-sessions-state[data-level="warn"]`）→ 全部仍警告（3 条）；用后代组合器与属性选择器也一样不被豁免 —— 说明豁免认的是整条选择器，不是前缀。
+- **回退验证（实施时逐项临时改坏再复原）**：清空 CSS 豁免表 → 2 条警告回来、`test/logic.mjs` 的 417–421 全红；把豁免表改成前缀匹配 → 418 立刻红（4 条被误免）；关掉 CHANGELOG 自指豁免 → 未匹配警告回到 **83**、422 / 423 / 425 红。三处都只退一处、其余保持修复状态，红灯位置各不重叠。
+- **如实补一句**：`package.json` 仍是 1.93.0，本版未改它，所以 `npm run changelog:pre-tag` 检查的对象是 1.93.0 段（P1–P3 全过、`PRE-TAG=PASS`）。本版把 1.94.0 写在它上面，于是 P4 会提示「该段不是 CHANGELOG 里最新的一段」—— 只提示、不挡；1.94.0 段按同一套规则人工核对过：段存在、`### Added / ### Changed / ### Verified` 齐、正文远超 200 字、位于顶部且版本降序。
+
+### 已知限制
+
+1. **CSS 豁免是人工实测白名单，不是自动判据。** 它的正确性依赖那一次测量的环境（headless Edge、真实 189 条 CSS、四档宿主宽）；换浏览器引擎没有复测，结构守卫只兜「显式宽度 / 必需声明缺失」，兜不住引擎差异。
+2. **`--strict` 下 `check-changelog-completeness` 仍然是 FAIL。** 因为还剩 34 笔真的没匹配上；本版没有为了让 strict 变绿而放宽判据 —— 那等于把「未核对」伪装成「已核对」。
+3. **换行重排型的「改了 CHANGELOG」无法用廉价规则识别。** 只兜住了「新增行数 > 0」，纯重排会漏判；方向是漏报而不是假绿，但确实没有覆盖。
+4. **匹配器的中文分词缺陷未修。** 已复现并记录（`134dcab`、`v1.32.0` 两处），但修它等于放宽判据，本版刻意不做。
+
 ## [1.93.0] - 2026-12-13
 
 **这一版只动了一行文档，把挂了十几版的唯一一条文档警告修到 0 —— 但真正被纠正的是我自己的判断：那条警告不是「可以忽略的历史口径」，它一直指向一处该修的地方。** `scripts/docs-check.mjs` 的第 8 类判据（`[8/8] 排序键数`）从 v1.66.0 起就一直在报：`docs/ARCHITECTURE.md` 第 1229 行说「12 个排序键」，而 `index.js` 里 `SESSION_SORT_KEYS` 实际 18 个。十几版里它每次都被当成「历史口径，有意保留」带过去。这一版读完闸门实现才看清：**文档内容没错，是版本标注的位置错了** —— 第 59 节讲的是 v1.52.0 的口径，数字 12 在那份叙述里完全正确；问题在于版本号写在标题**下一行**的引用块里，而豁免规则要求「**同一行**带版本号」。所以修的是标题，不是数字。

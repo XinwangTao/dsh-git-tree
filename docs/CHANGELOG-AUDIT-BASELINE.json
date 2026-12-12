@@ -85,12 +85,6 @@
       "version": "1.4.0",
       "verdict": "COVERED",
       "note": "该提交本身就是发布说明；它改的另 4 个文件被 Changed 逐条列出"
-    },
-    {
-      "hash": "e227957",
-      "version": "1.4.0",
-      "verdict": "MISSING",
-      "note": "真漏记，已补：verify:history 上一版写死本机绝对路径且只扫一层 → 永远找不到会话；现已改可公开运行 + --root/--session + exit 2 契约（补进 1.4.0 的 Changed）"
     }
   ]
 }

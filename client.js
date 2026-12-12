@@ -4560,6 +4560,11 @@
     '.gt-history-hint-btn:disabled { opacity:.55; cursor:default; }',
     '.gt-history-hint-count, .gt-history-hint-note { flex:0 0 auto; font-size:10.5px; opacity:.85; }',
     '.gt-recent-note { flex:0 0 auto; padding:3px 10px; font-size:10.5px; line-height:1.45; color: var(--dsw-alias-label-tertiary,#8b919c); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',
+    /* 本规则**故意**不带 min-width:0（不是漏了）：它是 .gt-root（column 方向 flex）的项，在横轴上，
+       宽度由 stretch 决定 —— min-width:auto 只在主轴生效，加 min-width:0 实测逐像素无变化（no-op）。
+       所以这里不写它：无效改动只会制造「已经兜住了」的错觉。依据 / 失效条件 / 重测手法见
+       scripts/lint-css-geometry.mjs 的 MEASURED_EXEMPT，哨兵是 test/logic.mjs 417–421。
+       父级若从 column 改成 row，这条结论立刻失效，必须重测。 */
     '.gt-body { position:relative; flex:1 1 auto; min-height:0; display:flex; }',
     '.gt-scroll { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; }',
     '.gt-canvas { position:relative; }',
@@ -4790,6 +4795,10 @@
     /* 未统计（burn=null）：灰色虚线占位，不画彩色分色条，也不写 0 分 */
     '.gt-session-bar[data-level="none"] { box-sizing:border-box; background:transparent; border:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.22)); }',
     '.gt-session-score[data-level="none"] { flex:0 0 auto; font-size:10px; color: var(--dsw-alias-label-tertiary,#8b919c); }',
+    /* 同样**故意**不带 min-width:0：父级 .gt-sessions 是 column 方向 flex，本规则在横轴上、宽度由 stretch 决定；
+       长串不撑宽靠的是下面的 word-break:break-word（实测 200 字符无空格串、四档宿主溢出全为 0）。
+       删掉 word-break 就会真的溢出（+530 / +708 / +758 / +808），这也是 MEASURED_EXEMPT 的失效条件。
+       依据与重测手法见 scripts/lint-css-geometry.mjs，哨兵是 test/logic.mjs 417–421。 */
     '.gt-sessions-state { flex:1 1 auto; display:flex; align-items:center; justify-content:center; padding:12px 16px; text-align:center; font-size:11.5px; color: var(--dsw-alias-label-tertiary,#8b919c); word-break:break-word; }',
     '.gt-sessions-state[data-level="warn"] { color: var(--dsw-alias-state-warn-label,#f59e0b); }',
     '.gt-sessions-note { flex:0 0 auto; padding:3px 10px; font-size:10.5px; color: var(--dsw-alias-state-warn-label,#f59e0b); border-top:1px dashed var(--dsw-alias-border-l1,rgba(255,255,255,.08)); word-break:break-word; }',

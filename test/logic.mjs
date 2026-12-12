@@ -10,6 +10,8 @@ import os from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import assert from 'node:assert';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const src = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 
@@ -1164,7 +1166,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 416; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器） */
+const EXTRA_TOTAL = 425; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -8266,6 +8268,298 @@ testExtra('416 换会话复位收掉两个在飞灯并清掉 3s 定时器：DISK
     '复位没清 3s 探测定时器：它到点会给新会话判「翻不动」（A 的行数不是 B 的行数）');
   assert.strictEqual(src.slice(depsStart, src.indexOf(']);', depsStart) + 3), '}, [props.sessionId]);',
     '复位 effect 的依赖被动过（必须仍只有 props.sessionId）');
+});
+
+/* ===== 417–421 CSS 几何「实测豁免」（scripts/lint-css-geometry.mjs 的 MEASURED_EXEMPT）=====
+ * 为什么在这里测、而不是只用脚本自己的 --self-test：验收要的是「真实 client.js 上警告 2 → 0」
+ * 与「豁免只命中这两条」——那是脚本面对真文件的端到端行为。手法：把它当 CLI 跑（与 npm test
+ * 同一条命令），读它的输出。**不 import 它**：那个脚本顶层就是 process.exit(main(...))，
+ * import 会把测试进程直接带走（而且还可能看起来像全绿）。 */
+const LINT_SCRIPT = fileURLToPath(new URL('../scripts/lint-css-geometry.mjs', import.meta.url));
+
+/** 跑 lint 脚本 → { status, out }。非 strict 时「有警告」也是 exit 0，所以状态与文本都要看。 */
+function runLintCli(args) {
+  try {
+    const out = execFileSync(process.execPath, [LINT_SCRIPT].concat(args), {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { status: 0, out };
+  } catch (err) {
+    const status = err && typeof err.status === 'number' ? err.status : -1;
+    return { status, out: String((err && (err.stdout || err.stderr)) || '') };
+  }
+}
+
+/** 把几条 CSS 规则写进临时文件（数组形态 = lint 的 array 模式），跑一次并解析出被警告的选择器。 */
+function lintFixture(rules, extraArgs) {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'gt-css-exempt-'));
+  try {
+    const file = join(dir, 'fixture.js');
+    fs.writeFileSync(file, ['const CSS = [', ...rules.map((rule) => "  '" + rule + "',"), '];'].join('\n'), 'utf8');
+    const res = runLintCli(['--file', file].concat(extraArgs || []));
+    const warned = [];
+    res.out.split(/\r?\n/).forEach((line) => {
+      // 告警行形如「  ⚠️  <selector>  flex:1 1 auto 且无 …」：选择器截到 flex 之前
+      const m = /^\s*⚠️\s+(.+?)\s+flex(?:-grow)?:/.exec(line);
+      if (m) warned.push(m[1].trim());
+    });
+    return { status: res.status, out: res.out, warned };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/* 417 两处误报在真实 client.js 上不再报警：警告 2 → 0，且被豁免的正好是那两条。
+ * 这两条的实测依据（加 min-width:0 是 no-op）写在 lint 脚本的 MEASURED_EXEMPT 里；
+ * 本用例只咬「结果变了」，不复制测量数据 —— 数字一旦进了两个地方就会各自漂移。 */
+testExtra('417 CSS 实测豁免在真实 client.js 上生效：警告 2 → 0，只免 .gt-body / .gt-sessions-state', () => {
+  const res = runLintCli([]);
+  assert.strictEqual(res.status, 0, '真实 client.js 上 lint 应 exit 0，实际 ' + res.status + '\n' + res.out);
+  assert.ok(!/⚠️/.test(res.out), '真实 client.js 仍有几何警告（豁免没生效）：\n' + res.out);
+  assert.ok(res.out.indexOf('CSS-GEOMETRY=ok') >= 0, '缺少 CSS-GEOMETRY=ok：\n' + res.out);
+  const m = /实测豁免\s*(\d+)\s*条（([^）]*)）/.exec(res.out);
+  assert.ok(m, '报告里没有「实测豁免 N 条（…）」这一行，无法核对豁免范围：\n' + res.out);
+  assert.strictEqual(m[1], '2', '豁免条数应为 2，实际 ' + m[1] + '：\n' + res.out);
+  const names = m[2].split('、').map((s) => s.trim()).sort();
+  assert.deepStrictEqual(names, ['.gt-body', '.gt-sessions-state'],
+    '被豁免的选择器必须正好是这两条，实际 ' + JSON.stringify(names));
+});
+
+/* 418 防「豁免过度」——本切片最重要的一条：伪造的第三/第四/第五条必须仍然报警。
+ * 造法：形状与两条豁免规则**完全相同**，只把选择器改成前缀 / 后缀 / 后代组合器 / 属性选择器。
+ * 一个按前缀或 includes 匹配的实现会在这里露出原形；只有「整条选择器精确查表」才过得去。 */
+testExtra('418 豁免不过度：伪造的第三条（前缀 / 后缀 / 后代组合器 / 属性选择器）仍然警告', () => {
+  const res = lintFixture([
+    '.gt-body { position:relative; flex:1 1 auto; min-height:0; display:flex; }',
+    '.gt-sessions-state { flex:1 1 auto; display:flex; word-break:break-word; }',
+    '.gt-body-extra { flex:1 1 auto; display:flex; }',
+    '.gt-sessions-state-note { flex:1 1 auto; }',
+    '.gt-body .gt-child { flex:1 1 auto; }',
+    '.gt-sessions-state[data-level="warn"] { flex:1 1 auto; }',
+  ]);
+  assert.ok(/实测豁免\s*2\s*条/.test(res.out), '夹具里的两条豁免规则没生效，这条用例就没在测豁免：\n' + res.out);
+  assert.deepStrictEqual(
+    res.warned.slice().sort(),
+    ['.gt-body .gt-child', '.gt-body-extra', '.gt-sessions-state-note', '.gt-sessions-state[data-level="warn"]'].sort(),
+    '豁免把不该免的规则一起放过了（按前缀/包含匹配了？）：' + JSON.stringify(res.warned),
+  );
+});
+
+/* 419 豁免自带结构守卫：实测前提被改坏时不是静默继续免，而是**重新警告并说明理由**。
+ * 理由必须点名具体前提（width / word-break:break-word），否则人无法复核。 */
+testExtra('419 豁免带结构守卫：钉死 width / 删掉 word-break 后重新警告，并点名失效前提', () => {
+  const res = lintFixture([
+    '.gt-body { position:relative; flex:1 1 auto; width:1100px; }',
+    '.gt-sessions-state { flex:1 1 auto; display:flex; }',
+  ]);
+  assert.deepStrictEqual(res.warned.slice().sort(), ['.gt-body', '.gt-sessions-state'].sort(),
+    '前提被改坏后豁免还在生效 —— 这正是「假绿」：' + JSON.stringify(res.warned));
+  assert.ok(res.out.indexOf('结构守卫拒绝了豁免') >= 0, '警告里没说明为什么没免（人无法复核）：\n' + res.out);
+  assert.ok(res.out.indexOf('width') >= 0 && res.out.indexOf('word-break:break-word') >= 0,
+    '拒绝理由没点名具体前提：\n' + res.out);
+  // 反向：width:auto 等于没写，不该触发守卫 —— 否则守卫会为了「安全」到处误报，人就会开始忽略它
+  const auto = lintFixture(['.gt-body { position:relative; flex:1 1 auto; width:auto; }']);
+  assert.deepStrictEqual(auto.warned, [],
+    'width:auto 不构成约束，不该被结构守卫拒绝：' + JSON.stringify(auto.warned));
+});
+
+/* 420 豁免表不许静默变死：选择器改名/删规则后，表里的条目会命中不到任何规则。
+ * 真文件上必须 0 条失效；换成不含这两条规则的文件时必须被点名（说明结算是按真实规则来的）。 */
+testExtra('420 豁免表不许静默变死：真实 client.js 上失效 0 条，换文件时 2 条被点名', () => {
+  const real = runLintCli([]);
+  assert.ok(!/豁免表里有\s*\d+\s*条没命中/.test(real.out), '真实 client.js 上出现失效豁免条目：\n' + real.out);
+  ['.gt-body', '.gt-sessions-state'].forEach((sel) => {
+    assert.ok(cssRuleBodies(sel).length >= 1,
+      '豁免表里的 ' + sel + ' 在 client.js 里找不到规则块（改名/删除后豁免变成死的，必须回来更新 MEASURED_EXEMPT）');
+  });
+  const dead = lintFixture(['.gt-plain { flex:1 1 auto; }']);
+  const m = /豁免表里有\s*(\d+)\s*条没命中[^（]*（([^）]*)）/.exec(dead.out);
+  assert.ok(m, '换成一个不含豁免规则的文件时没有点名失效条目：\n' + dead.out);
+  assert.strictEqual(m[1], '2', '失效条数应等于豁免表条数 2，实际 ' + m[1] + '：\n' + dead.out);
+  assert.deepStrictEqual(m[2].split('、').map((s) => s.trim()).sort(), ['.gt-body', '.gt-sessions-state'].sort(),
+    '点名到的失效条目不对：' + m[2]);
+});
+
+/* 421 --strict 语义没被豁免改软：豁免后真实文件仍 exit 0；而任何一条真警告在 --strict 下仍 exit 1。 */
+testExtra('421 --strict 语义不变：豁免后仍 exit 0，真警告在 --strict 下照样 exit 1', () => {
+  const ok = runLintCli(['--strict']);
+  assert.strictEqual(ok.status, 0, '--strict 在豁免后应 exit 0，实际 ' + ok.status + '\n' + ok.out);
+  assert.ok(ok.out.indexOf('CSS-GEOMETRY=ok') >= 0, '--strict 输出不是 ok：\n' + ok.out);
+  const bad = lintFixture(['.gt-plain { flex:1 1 auto; }'], ['--strict']);
+  assert.strictEqual(bad.status, 1, '--strict 下真警告必须 exit 1（strict 被豁免改软了）：\n' + bad.out);
+  assert.ok(bad.out.indexOf('CSS-GEOMETRY=warn') >= 0, '--strict 没有打出 CSS-GEOMETRY=warn：\n' + bad.out);
+});
+
+/* ===== 422–425 CHANGELOG 完整性闸门的「自指豁免」（scripts/check-changelog-completeness.mjs）=====
+ * 为什么在夹具仓库里测、而不是只对真仓库跑一次：验收要三件事同时成立 ——
+ *   ① 自己改了 CHANGELOG.md 的提交不报（它就是在写记载）；
+ *   ② 没改 CHANGELOG 且匹配不上的提交**照报**（防豁免过度）；
+ *   ③ 只是**删**了 CHANGELOG 一行的提交不算「写了记载」，照报。
+ * 真仓库里数不出这种可控组合（那是历史，会被下一次提交带跑），所以造一个最小 git 仓库，
+ * 把脚本当 CLI 跑（与 npm test 同一条命令），读它的 --json。**不 import 它**：
+ * 那个脚本顶层就是 process.exit，import 会把测试进程直接带走。
+ */
+const CHANGELOG_SCRIPT = fileURLToPath(new URL('../scripts/check-changelog-completeness.mjs', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+/** 跑 changelog 闸门 → { status, out }；cwd 决定它读哪个仓库的 CHANGELOG/package.json */
+function runChangelogCli(args, cwd) {
+  try {
+    const out = execFileSync(process.execPath, [CHANGELOG_SCRIPT].concat(args), {
+      cwd: cwd || REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { status: 0, out };
+  } catch (err) {
+    const status = err && typeof err.status === 'number' ? err.status : -1;
+    return { status, out: String((err && (err.stdout || err.stderr)) || '') };
+  }
+}
+
+/** 在夹具仓库里跑 git（关掉签名与 hooks，避免吃用户全局配置；date 决定 creatordate 排序） */
+function gitFixture(dir, args, date) {
+  const env = Object.assign({}, process.env);
+  if (date) { env.GIT_AUTHOR_DATE = date; env.GIT_COMMITTER_DATE = date; }
+  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false'].concat(args), {
+    cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env,
+  });
+}
+
+function commitFixture(dir, msg, date) {
+  gitFixture(dir, ['add', '-A']);
+  gitFixture(dir, ['commit', '-q', '--no-verify', '-m', msg], date);
+  return gitFixture(dir, ['log', '-1', '--format=%h']).trim();
+}
+
+const FIXTURE_FILL = '夹具正文占位，用来把版本段撑过 200 字的空壳判据，不承载任何语义。'.repeat(6);
+
+function fixtureSection(v, date, extraLine) {
+  return [
+    '## [' + v + '] - ' + date,
+    '',
+    '### Added',
+    '- 夹具条目：' + v,
+    '',
+    '### Changed',
+    '- 夹具条目：' + v + ' 的另一处',
+    extraLine || '',
+    FIXTURE_FILL,
+    '',
+  ].join('\n');
+}
+
+/**
+ * 造一个最小 CHANGELOG 仓库，tag v1.0.0 之后放三笔区间提交：
+ *   ① 自指：改 CHANGELOG.md 且新增了一行；
+ *   ② 非自指：只改代码，标题关键词在正文里找不到；
+ *   ③ 纯删除：只删掉 CHANGELOG 里一行（新增行数 0）。
+ * tagHead=false → 不打 v1.1.0（给 --pre-tag 用：新版本 tag 还不存在）。
+ */
+function makeChangelogFixture(tagHead) {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'gt-changelog-'));
+  gitFixture(dir, ['init', '-q', '.']);
+  const head = fixtureSection('1.1.0', '2026-12-01');
+  const old = fixtureSection('1.0.0', '2026-11-01');
+  fs.writeFileSync(join(dir, 'CHANGELOG.md'), ['# CHANGELOG', '', head, old].join('\n'), 'utf8');
+  fs.writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.1.0' }, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(join(dir, 'src.js'), '// 夹具\n', 'utf8');
+  commitFixture(dir, 'chore: 初始化夹具', '2026-01-01T00:00:00');
+  gitFixture(dir, ['tag', 'v1.0.0']);
+
+  fs.writeFileSync(join(dir, 'src.js'), fs.readFileSync(join(dir, 'src.js'), 'utf8') + 'const selfRef = 1;\n', 'utf8');
+  fs.writeFileSync(join(dir, 'CHANGELOG.md'),
+    ['# CHANGELOG', '', fixtureSection('1.1.0', '2026-12-01', '- 补一条与提交标题无关的说明行'), old].join('\n'), 'utf8');
+  const selfHash = commitFixture(dir, 'feat: 甲乙自指样本一', '2026-01-02T00:00:00');
+
+  fs.writeFileSync(join(dir, 'src.js'), fs.readFileSync(join(dir, 'src.js'), 'utf8') + 'const plain = 2;\n', 'utf8');
+  const plainHash = commitFixture(dir, 'feat: 丙丁无自指样本二', '2026-01-03T00:00:00');
+
+  fs.writeFileSync(join(dir, 'CHANGELOG.md'),
+    ['# CHANGELOG', '', fixtureSection('1.1.0', '2026-12-01', '- 补一条与提交标题无关的说明行'), old]
+      .join('\n').replace('- 夹具条目：1.0.0 的另一处\n', ''), 'utf8');
+  const delHash = commitFixture(dir, 'fix: 戊己纯删样本三', '2026-01-04T00:00:00');
+
+  if (tagHead) gitFixture(dir, ['tag', 'v1.1.0']);
+  return { dir, selfHash, plainHash, delHash };
+}
+
+/* 422 自指豁免生效：自己改了 CHANGELOG.md 的提交不进「新增未匹配」，单独记成 selfref */
+testExtra('422 自指豁免：自己改过 CHANGELOG.md 的提交不算「新增未匹配」，单独记为 selfref', () => {
+  const fx = makeChangelogFixture(true);
+  try {
+    const res = runChangelogCli(['--json'], fx.dir);
+    assert.strictEqual(res.status, 0, '夹具仓库上应 exit 0，实际 ' + res.status + '\n' + res.out);
+    const j = JSON.parse(res.out);
+    const ver = j.perVersion.find((x) => x.version === '1.1.0');
+    assert.ok(ver, '夹具里没有 v1.1.0 区间行：\n' + res.out);
+    const row = ver.rows.find((r) => r.hash === fx.selfHash);
+    assert.strictEqual(row && row.status, 'selfref',
+      '自己改了 CHANGELOG 的提交应被判 selfref，实际 ' + JSON.stringify(row));
+    assert.ok(!j.warns.some((w) => w.hash === fx.selfHash), '自指提交仍被列进「新增未匹配」warns');
+    assert.deepStrictEqual(j.selfRecorded.map((s) => s.hash), [fx.selfHash],
+      'selfRecorded 应只含这一笔自指提交，实际 ' + JSON.stringify(j.selfRecorded));
+  } finally {
+    fs.rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+/* 423 防「豁免过度」——本切片最关键的一条：没改 CHANGELOG 的照报；
+ * 只删一行的（新增行数 0）也不算「写了记载」。一个只看「文件名出现过」的实现会在这里露原形。 */
+testExtra('423 豁免不过度：没改 CHANGELOG 的照报，只删一行的（新增行数 0）也不算已记载', () => {
+  const fx = makeChangelogFixture(true);
+  try {
+    const res = runChangelogCli(['--json'], fx.dir);
+    const j = JSON.parse(res.out);
+    const ver = j.perVersion.find((x) => x.version === '1.1.0');
+    const plainRow = ver.rows.find((r) => r.hash === fx.plainHash);
+    const delRow = ver.rows.find((r) => r.hash === fx.delHash);
+    assert.strictEqual(plainRow && plainRow.status, 'unmatched',
+      '没改 CHANGELOG 且匹配不上的提交必须仍然报，实际 ' + JSON.stringify(plainRow));
+    assert.ok(j.warns.some((w) => w.hash === fx.plainHash), '没改 CHANGELOG 的提交从 warns 里消失了 —— 豁免过度');
+    assert.strictEqual(delRow && delRow.status, 'unmatched',
+      '只删 CHANGELOG 一行的提交不算写了记载，必须仍然报，实际 ' + JSON.stringify(delRow));
+    assert.ok(j.warns.some((w) => w.hash === fx.delHash), '纯删除被当成了「写了记载」（added === 0 的闸门失效）');
+    assert.strictEqual(j.selfRecorded.length, 1, '夹具里应只有 1 笔自指提交，实际 ' + JSON.stringify(j.selfRecorded));
+  } finally {
+    fs.rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+/* 424 e227957 已从基线移除：它现在能被匹配器命中（1.4.0 段逐字引用短 hash），不该再报「可以移除」 */
+testExtra('424 e227957 已从基线移除且不再报「可以移除」：先证明 CHANGELOG 里还引用着它', () => {
+  const baseline = JSON.parse(fs.readFileSync(join(REPO_ROOT, 'docs/CHANGELOG-AUDIT-BASELINE.json'), 'utf8'));
+  assert.ok(!(baseline.entries || []).some((e) => e.hash === 'e227957'), 'e227957 仍在审计基线里（它已能被匹配器命中）');
+  assert.ok(fs.readFileSync(join(REPO_ROOT, 'CHANGELOG.md'), 'utf8').indexOf('e227957') >= 0,
+    'CHANGELOG 里已经找不到 e227957 —— 先证明它真被引用了，才允许把它从基线移走');
+  const res = runChangelogCli(['--json']);
+  assert.strictEqual(res.status, 0, '真仓库上应 exit 0，实际 ' + res.status + '\n' + res.out);
+  const j = JSON.parse(res.out);
+  assert.ok(!(j.staleBaseline || []).some((s) => s.hash === 'e227957'), 'e227957 仍被报成「可以移除」的基线条目');
+  const row = j.perVersion.flatMap((x) => x.rows).find((r) => r.hash === 'e227957');
+  assert.ok(row, 'e227957 不在任何版本区间里（tag 结构变了？）');
+  assert.strictEqual(row.status, 'matched', 'e227957 应被匹配器命中，实际 ' + row.status);
+});
+
+/* 425 --pre-tag 不再整段跳过 WARN：只报当版区间（prevTag..HEAD）新增了几笔，不报历史累积 */
+testExtra('425 --pre-tag 报「本版新增」而不是整段跳过：计数只覆盖 prevTag..HEAD', () => {
+  const fx = makeChangelogFixture(false);
+  try {
+    const res = runChangelogCli(['--pre-tag'], fx.dir);
+    assert.strictEqual(res.status, 0, '夹具 --pre-tag 应 exit 0，实际 ' + res.status + '\n' + res.out);
+    assert.ok(res.out.indexOf('跳过 WARN 层') < 0, '--pre-tag 仍在整段跳过 WARN 层');
+    const m = /本版新增：v1\.0\.0\.\.HEAD 区间 (\d+) 笔提交/.exec(res.out);
+    assert.ok(m, '没有「本版新增：…区间 N 笔提交」这一行：\n' + res.out);
+    assert.strictEqual(m[1], '3', '区间应覆盖 tag 之后的 3 笔提交（不是历史累积），实际 ' + m[1] + '\n' + res.out);
+    assert.ok(/本版新增 2 笔未匹配提交/.test(res.out), '应报出区间内 2 笔未匹配（自指那笔不算）：\n' + res.out);
+    assert.ok(res.out.indexOf('PRE-TAG=PASS') >= 0, '非 strict 下 --pre-tag 不该因 WARN 变红：\n' + res.out);
+    const real = runChangelogCli(['--pre-tag']);
+    assert.strictEqual(real.status, 0, '真仓库 --pre-tag 应 exit 0，实际 ' + real.status + '\n' + real.out);
+    assert.ok(/本版新增：v[0-9.]+\.\.HEAD 区间 \d+ 笔提交/.test(real.out), '真仓库没有「本版新增」那一行：\n' + real.out);
+  } finally {
+    fs.rmSync(fx.dir, { recursive: true, force: true });
+  }
 });
 
 if (extraFailures.length) {
