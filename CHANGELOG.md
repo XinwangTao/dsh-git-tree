@@ -2,6 +2,45 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.65.0] - 2026-12-12
+
+**这轮修的是流程，不是文档。** 同一个错误（发布时漏写 CHANGELOG 段）犯了两次（v1.55.1、v1.64.0），每次都要删本地 tag + 删远端 tag + 重打 + force push。**根因不是「忘了」，是门禁放错了位置。**
+
+### Added
+
+- **`check-changelog-completeness.mjs --pre-tag`**：在打 tag **之前**检查 `package.json` 的版本号有没有对应的 CHANGELOG 段。四条判据：**P1** 段存在 / **P2** 有 `### Added` / `### Changed` / `### Verified` / **P3** 正文 ≥ 200 字 / **P4** 该段是 CHANGELOG 顶部（仅 WARN，不拦）。
+- **`npm run changelog:pre-tag`** 快捷入口。
+
+### Changed
+
+- **`--pre-tag` 模式下逐条说明跳过了什么、为什么**：
+  - ⏭️ **跳过 F1**（每个 tag 都有条目）—— 按 git tag 列表检查，tag 还没打时新版本不在列表里是正常的；
+  - ⏭️ **跳过 F3**（顶部 == package.json == 最新 tag）—— tag 还没打，`latestTag` 必然落后于 `package.json`，**检查它只会得到假红**；
+  - ⏭️ **跳过 WARN 层**（逐提交关键词）—— 按 tag 区间 `prev..cur` 切分，新版本还没有自己的区间；
+  - ↩️ **保留 F4**（版本降序）—— 与 tag 无关，pre-tag 阶段同样成立。
+- **F2 与 pre-tag 的 P2/P3 复用同一个 `sectionFails()`** —— 两处规则不会漂移。
+
+**为什么这是「流程」而不是「记账」**：F3 描述的是**已发布状态**，它只能在事情做完之后才拦；而人在打 tag 时需要的是一条能在**动手之前**回答「这个版本有没有 CHANGELOG 段」的检查。**同一个错误犯两次，说明防线放错了位置，不是记性不好。**
+
+### Verified
+
+- `node --check scripts/check-changelog-completeness.mjs` → exit 0。
+- `--pre-tag` → `PRE-TAG=PASS`，exit 0（当前 v1.64.0 段正文 1919 字）。
+- **无参数模式完全不变**：`CHANGELOG-COMPLETENESS=PASS`，exit 0；**stdout 与改动前基线逐字节相同**（plain 与 `--json` 两种都是）。
+- `--json --pre-tag` → 合法 JSON，`mode=pre-tag failed=false`；`--pre-tag --strict` → exit 0；`--help` → exit 0 且含 `--pre-tag` 说明。
+- **三条手工验证**（该脚本没有 `--self-test` 框架，`grep` 确认只有另外三个脚本有）：
+  - **V1** 当前 v1.64.0 → PASS；
+  - **V2** `package.json` 临时改 `9.9.9` → **FAIL**（`❌ CHANGELOG 里没有 `## [9.9.9]` 段`），exit 1；还原后 sha256 `19e8ee28…` 校验一致；
+  - **V3** 删掉 1.64.0 的 `### Verified` → **FAIL**（`❌ [P2] v1.64.0 缺小节：### Verified`），exit 1；还原后 sha256 `d0734e66…` 校验一致。
+- **额外夹具**（仓库外临时目录）覆盖未走到的分支：非顶部段 → `⚠️ [P4]` 但 PASS（`--strict` 下才 exit 1）；正文 44 字 → `❌ [P3]` exit 1。
+- `node test/logic.mjs` → **`PASS extras 388/388`**；`test/apps-host.mjs` → **375 ok / 0 FAIL**；`test/fresh.mjs` → **31 ok**；`docs-check` 6 类全 PASS；`check-doc-refs` 三类全绿；`CSS-GEOMETRY=ok`；`PII clean`。
+- **回退验证**：把「缺段 ⇒ FAIL」注释掉后重跑 V2 → 打印 `❌` 却 `PRE-TAG=PASS` exit 0（**本该红没红**）；从备份还原，sha256 `70d71ab4…` 一致，未用 `git checkout`。
+
+### 已知限制
+
+- **`--pre-tag` 的 P1–P4 没有做成脚本内置 `--self-test`** —— 该脚本本就没有自测框架，本版只做了手工验证 + 仓库外夹具。将来若把框架补上，这四条应迁进去。
+- **P4（是否顶部）只 WARN 不拦** —— 因为「补写历史版本的 CHANGELOG 段」是合法操作，此时新段不一定在顶部。
+- **本版只影响发布流程，不改任何指标计算、界面行为或 API** —— 14 个排序键、7 条路由的行为与 v1.64.0 完全一致。
 ## [1.64.0] - 2026-12-12
 
 **这一轮不再修验证工具，回到用户可见的文档。** 前三轮（v1.61 ~ v1.63）全在修自己的门禁，没产出用户可见的改进；转回来立刻找到三类过时的数量说法。

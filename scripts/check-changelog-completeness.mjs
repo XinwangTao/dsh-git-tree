@@ -31,13 +31,29 @@
  *
  * 输出里明确写「WARN 不等于已记载，也不等于漏记」。诚实比自动化重要。
  *
+ * ## 为什么还要一个 `--pre-tag` 模式（同一个错误犯了两次）
+ *
+ * F3 的判据是「顶部版本 == package.json == **最新 tag**」，所以它只在
+ * **tag 已经打完之后**才可能通过。而实际发布顺序是：
+ *   改代码 → 升 package.json → 打 tag → 跑 F3 → 发现 CHANGELOG 没写 → 删 tag 重打。
+ *
+ * v1.55.1 与 v1.64.0 两次都栽在这里，每次都成了「删本地 tag + 删远端 tag
+ * + 重打 + force push」。根因不是忘了，是**判据放错了位置**：F3 描述的是
+ * 「已发布状态」，而需要拦住的时刻是「即将打 tag」。
+ *
+ * 所以 `--pre-tag` 只看两样东西（都不需要 tag 存在）：
+ *   package.json 的版本号 —— 即将发布的版本
+ *   CHANGELOG 里有没有它的 `## [x.y.z]` 段、小节齐不齐、正文够不够长、是不是最新一段
+ * tag 相关的 F1 / F3 与逐提交 WARN 层在这一模式下**全部跳过**（并逐条说明原因）。
+ *
  * ## 退出码（与本仓库其他闸门一致）
  *   0 = FAIL 层全过
  *   1 = FAIL 层有失败
- *   2 = 环境问题（缺 git / 不在仓库里 / 没有 tag）
+ *   2 = 环境问题（缺 git / 不在仓库里 / 没有 tag / 读不到 package.json）
  *
- * 用法：node scripts/check-changelog-completeness.mjs [--json] [--strict]
+ * 用法：node scripts/check-changelog-completeness.mjs [--json] [--strict] [--pre-tag] [--help]
  *       --strict 会把 WARN 也升级为失败（只在你想逐条核对时用）
+ *       --pre-tag 打 tag 之前用，见上面那节
  */
 
 import { execFileSync } from 'node:child_process'
@@ -53,17 +69,50 @@ function git(args) {
 }
 const gitLines = (args) => git(args).split(/\r?\n/).filter(Boolean)
 
+const USAGE = `CHANGELOG 完整性闸门
+
+用法：
+  node scripts/check-changelog-completeness.mjs                全面检查（发布后语义：tag 都已存在）
+  node scripts/check-changelog-completeness.mjs --pre-tag      打 tag 之前检查（不依赖 tag）
+  node scripts/check-changelog-completeness.mjs --json         机器可读输出
+  node scripts/check-changelog-completeness.mjs --strict       把 WARN 也当失败
+  node scripts/check-changelog-completeness.mjs --help         打印本说明
+
+  --pre-tag  打 tag 之前用：检查 package.json 的版本号有没有对应的 CHANGELOG 段。
+             少了这一步，F3 要等到 tag 打完之后才会红 —— 那时只能删 tag 重打。
+
+  --json --pre-tag  组合时 JSON 里带 \"mode\": \"pre-tag\" 与 preTag 明细。
+
+无参数模式（tag 已是发布态）检查：
+  F1 每个 git tag 在 CHANGELOG 里有 \`## [x.y.z]\` 条目
+  F2 每个条目有 Added / Changed / Verified 且正文 >= 200 字
+  F3 CHANGELOG 顶部版本 == package.json 版本 == 最新 tag
+  F4 版本条目降序排列
+  WARN 层 逐提交关键词匹配（只提示，不判失败；--strict 才拦）
+
+--pre-tag 模式检查（都不需要 tag 存在）：
+  P1 CHANGELOG 里有 \`## [<package.json 版本>]\` 段
+  P2 该段小节齐全（复用 F2 的规则）
+  P3 该段正文 >= 200 字（复用 F2 的规则）
+  P4 该段是 CHANGELOG 里最新的一段（不是则只 WARN，不拦）
+  F4 版本降序（与 tag 无关，仍然检查）
+  跳过 F1 / F3 / WARN 层 —— 它们都按 git tag 切分，tag 还没打时必然假红。
+
+退出码：0 = 通过，1 = 有失败，2 = 环境问题（缺 git / 无 tag / 读不到文件）
+`
+
 const args = process.argv.slice(2)
 const asJson = args.includes('--json')
 const strict = args.includes('--strict')
+const preTag = args.includes('--pre-tag')
+const wantHelp = args.includes('--help') || args.includes('-h')
 
-/* ---------- 输入 ---------- */
-const tags = gitLines(['tag', '-l', '--sort=creatordate'])
-if (tags.length === 0) {
-  console.error('[ENV] 仓库里没有任何 tag，无法按版本切分')
-  process.exit(2)
+if (wantHelp) {
+  console.log(USAGE)
+  process.exit(0)
 }
 
+/* ---------- 输入 ---------- */
 const CL = 'CHANGELOG.md'
 if (!fs.existsSync(CL)) {
   console.error(`[ENV] 找不到 ${CL}`)
@@ -73,6 +122,15 @@ const changelog = fs.readFileSync(CL, 'utf8')
 
 let pkg = null
 try { pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) } catch { /* 下面会判 */ }
+const pkgVersion = pkg?.version
+
+// --pre-tag 不读 tag：新版本还没打 tag，按 tag 切分的判据此时必然假红。
+// 其余模式保持原行为（包括「没有 tag 就 exit 2」）。
+const tags = preTag ? [] : gitLines(['tag', '-l', '--sort=creatordate'])
+if (!preTag && tags.length === 0) {
+  console.error('[ENV] 仓库里没有任何 tag，无法按版本切分')
+  process.exit(2)
+}
 
 /** 把 CHANGELOG 按 `## [x.y.z]` 切成 { version: {body, order} } */
 function splitVersions(text) {
@@ -91,11 +149,16 @@ function splitVersions(text) {
 const versions = splitVersions(changelog)
 const fails = []
 const warns = []
+const skipped = []
 
 /* ---------- F1：每个 tag 都要有条目 ---------- */
 const tagVersions = tags.map((t) => t.replace(/^v/, ''))
-for (const v of tagVersions) {
-  if (!versions.has(v)) fails.push({ id: 'F1', detail: `tag v${v} 在 CHANGELOG 里没有 ` + '`## [' + v + ']` 条目' })
+if (preTag) {
+  skipped.push('F1 每个 tag 都有版本条目：按 git tag 列表检查，tag 还没打时新版本不在列表里是正常的')
+} else {
+  for (const v of tagVersions) {
+    if (!versions.has(v)) fails.push({ id: 'F1', detail: `tag v${v} 在 CHANGELOG 里没有 ` + '`## [' + v + ']` 条目' })
+  }
 }
 
 /* ---------- F2：条目要有必需小节 ---------- */
@@ -119,28 +182,93 @@ function cmpVersion(a, b) {
   return 0
 }
 
-for (const v of tagVersions) {
-  const e = versions.get(v)
-  if (!e) continue
+/** 这个版本需要哪些二级小节（复用同一套规则：--pre-tag 也走这里） */
+function requiredSections(v) {
   const need = [...REQUIRED_SECTIONS]
   if (cmpVersion(v, VERIFIED_SINCE) >= 0) need.push('### Verified')
-  const lacking = need.filter((s) => !e.body.includes(s))
-  if (lacking.length) fails.push({ id: 'F2', detail: `v${v} 缺小节：${lacking.join(' / ')}` })
-  // 空壳条目也算缺失（有标题但正文太短）
+  return need
+}
+
+/** 小节 + 空壳两条判据（--pre-tag 与 F2 共用，避免两处规则漂移） */
+function sectionFails(v, e) {
+  const out = []
+  const lacking = requiredSections(v).filter((s) => !e.body.includes(s))
+  if (lacking.length) out.push({ id: 'F2', detail: `v${v} 缺小节：${lacking.join(' / ')}` })
   const bodyLen = e.body.replace(/\s/g, '').length
-  if (bodyLen < 200) fails.push({ id: 'F2', detail: `v${v} 正文只有 ${bodyLen} 字，疑似空壳条目` })
+  if (bodyLen < 200) out.push({ id: 'F2', detail: `v${v} 正文只有 ${bodyLen} 字，疑似空壳条目` })
+  return out
+}
+
+if (!preTag) {
+  for (const v of tagVersions) {
+    const e = versions.get(v)
+    if (!e) continue
+    fails.push(...sectionFails(v, e))
+  }
 }
 
 /* ---------- F3：顶部版本 == package.json == 最新 tag ---------- */
 const topVersion = [...changelog.matchAll(/^## \[([0-9]+\.[0-9]+\.[0-9]+)\]/gm)].map((m) => m[1])[0]
-const latestTag = tags[tags.length - 1].replace(/^v/, '')
-const pkgVersion = pkg?.version
+const latestTag = preTag ? null : tags[tags.length - 1].replace(/^v/, '')
 
-if (topVersion !== latestTag) {
-  fails.push({ id: 'F3', detail: `CHANGELOG 顶部是 ${topVersion}，最新 tag 是 v${latestTag}` })
+if (preTag) {
+  skipped.push('F3 顶部版本 == package.json == 最新 tag：tag 还没打，latestTag 必然落后于 package.json，检查它只会得到假红')
+} else {
+  if (topVersion !== latestTag) {
+    fails.push({ id: 'F3', detail: `CHANGELOG 顶部是 ${topVersion}，最新 tag 是 v${latestTag}` })
+  }
+  if (pkgVersion && pkgVersion !== latestTag) {
+    fails.push({ id: 'F3', detail: `package.json 是 ${pkgVersion}，最新 tag 是 v${latestTag}` })
+  }
 }
-if (pkgVersion && pkgVersion !== latestTag) {
-  fails.push({ id: 'F3', detail: `package.json 是 ${pkgVersion}，最新 tag 是 v${latestTag}` })
+
+/* ---------- pre-tag：即将发布的版本有没有合格的 CHANGELOG 段 ---------- */
+/**
+ * 这一段就是「把检查放回事情发生之前」。它只看 package.json 的版本号与
+ * CHANGELOG 的文本，不碰 git tag —— 所以在 `git tag` 之前跑也不会假红。
+ */
+const preTagReport = { version: pkgVersion ?? null, hasSection: false, missingSections: [], bodyLen: 0, isTop: false, sectionLine: [] }
+
+if (preTag) {
+  if (!pkgVersion) {
+    console.error('[ENV] 读不到 package.json 的 version，无法判断即将发布的是哪个版本')
+    process.exit(2)
+  }
+  const v = pkgVersion
+  const e = versions.get(v)
+  preTagReport.version = v
+  preTagReport.hasSection = Boolean(e)
+
+  if (!e) {
+    preTagReport.sectionLine.push(`❌ [pre-tag] CHANGELOG 里没有 \`## [${v}]\` 段 —— 打 tag 之前必须先写`)
+    fails.push({ id: 'P1', detail: `CHANGELOG 里没有 \`## [${v}]\` 段 —— 打 tag 之前必须先写` })
+  } else {
+    preTagReport.sectionLine.push(`✅ pre-tag ${v} 有 \`## [${v}]\` 段`)
+    const need = requiredSections(v)
+    const lacking = need.filter((s) => !e.body.includes(s))
+    preTagReport.missingSections = lacking
+    if (lacking.length) {
+      preTagReport.sectionLine.push(`❌ pre-tag 该段缺小节：${lacking.join(' / ')}`)
+      fails.push({ id: 'P2', detail: `v${v} 缺小节：${lacking.join(' / ')}` })
+    } else {
+      preTagReport.sectionLine.push(`✅ pre-tag 该段有 ${need.map((s) => s.replace(/^### /, '')).join(' / ')}`)
+    }
+    const bodyLen = e.body.replace(/\s/g, '').length
+    preTagReport.bodyLen = bodyLen
+    if (bodyLen < 200) {
+      preTagReport.sectionLine.push(`❌ pre-tag 该段正文只有 ${bodyLen} 字（< 200）—— 空壳段落也会挡住打 tag`)
+      fails.push({ id: 'P3', detail: `v${v} 正文只有 ${bodyLen} 字，疑似空壳条目` })
+    } else {
+      preTagReport.sectionLine.push(`✅ pre-tag 该段正文 ${bodyLen} 字（>= 200）`)
+    }
+    preTagReport.isTop = e.order === 0
+    if (e.order !== 0) {
+      preTagReport.sectionLine.push(`⚠️  pre-tag 该段不是 CHANGELOG 里最新的一段（它在第 ${e.order + 1} 段，顶部是 ${topVersion}）—— 只提示，不挡；但发布时顶部版本通常会被人误认为当前版本`)
+      warns.push({ id: 'P4', detail: `v${v} 不是 CHANGELOG 顶部段落（顶部是 ${topVersion}）` })
+    } else {
+      preTagReport.sectionLine.push(`✅ pre-tag 该段是 CHANGELOG 里最新的一段`)
+    }
+  }
 }
 
 /* ---------- F4：版本降序 ---------- */
@@ -176,7 +304,7 @@ function candidates(subject) {
   // 反引号标识符
   for (const m of s.matchAll(/`([^`]+)`/g)) if (m[1].length >= 5) out.add(m[1])
   // 英文标识符（含路径/驼峰/冒号名）
-  for (const m of s.matchAll(/[A-Za-z][A-Za-z0-9_.\-/:-]{4,}/g)) out.add(m[0])
+  for (const m of s.matchAll(/[A-Za-z][A-Za-z0-9_.\-/:\-]{4,}/g)) out.add(m[0])
   // 中文长片段：取 4–10 字的连续中文串，避免碎片太短造成偶然命中
   for (const m of s.matchAll(/[\u4e00-\u9fa5]{4,10}/g)) out.add(m[0])
   return [...out]
@@ -196,50 +324,85 @@ function howMentioned(commit, body) {
 
 const perVersion = []
 const staleBaseline = []
-for (let i = 1; i < tags.length; i++) {
-  const prev = tags[i - 1]
-  const cur = tags[i]
-  const ver = cur.replace(/^v/, '')
-  const commits = gitLines(['log', '--format=%h%x00%s', `${prev}..${cur}`]).map((l) => {
-    const [hash, subject] = l.split('\x00')
-    return { hash, subject }
-  })
-  const body = versions.get(ver)?.body ?? ''
-  const rows = commits.map((c) => {
-    if (EXEMPT_PREFIXES.some((p) => c.subject.toLowerCase().startsWith(p))) {
-      return { ...c, status: 'exempt' }
-    }
-    const how = howMentioned(c, body)
-    if (how) {
-      // 曾被人工核过、现在能被匹配器命中了 ⇒ 基线该缩小
+if (preTag) {
+  skipped.push('WARN 层（逐提交关键词）：按 tag 区间 `prev..cur` 切分，新版本还没有自己的区间')
+} else {
+  for (let i = 1; i < tags.length; i++) {
+    const prev = tags[i - 1]
+    const cur = tags[i]
+    const ver = cur.replace(/^v/, '')
+    const commits = gitLines(['log', '--format=%h%x00%s', `${prev}..${cur}`]).map((l) => {
+      const [hash, subject] = l.split('\x00')
+      return { hash, subject }
+    })
+    const body = versions.get(ver)?.body ?? ''
+    const rows = commits.map((c) => {
+      if (EXEMPT_PREFIXES.some((p) => c.subject.toLowerCase().startsWith(p))) {
+        return { ...c, status: 'exempt' }
+      }
+      const how = howMentioned(c, body)
+      if (how) {
+        // 曾被人工核过、现在能被匹配器命中了 ⇒ 基线该缩小
+        const b = baselined.get(c.hash)
+        return { ...c, status: 'matched', how, staleBaseline: b ? b.verdict : null }
+      }
       const b = baselined.get(c.hash)
-      return { ...c, status: 'matched', how, staleBaseline: b ? b.verdict : null }
+      if (b) return { ...c, status: 'audited', verdict: b.verdict, note: b.note }
+      return { ...c, status: 'unmatched' }
+    })
+    for (const r of rows) {
+      if (r.status === 'unmatched') warns.push({ version: ver, hash: r.hash, subject: r.subject })
+      if (r.staleBaseline) staleBaseline.push({ version: ver, hash: r.hash, verdict: r.staleBaseline })
     }
-    const b = baselined.get(c.hash)
-    if (b) return { ...c, status: 'audited', verdict: b.verdict, note: b.note }
-    return { ...c, status: 'unmatched' }
-  })
-  for (const r of rows) {
-    if (r.status === 'unmatched') warns.push({ version: ver, hash: r.hash, subject: r.subject })
-    if (r.staleBaseline) staleBaseline.push({ version: ver, hash: r.hash, verdict: r.staleBaseline })
+    perVersion.push({ version: ver, prev, cur, rows })
   }
-  perVersion.push({ version: ver, prev, cur, rows })
 }
 
 /* ---------- 输出 ---------- */
 const failed = fails.length > 0 || (strict && warns.length > 0)
 
 if (asJson) {
-  console.log(JSON.stringify({ topVersion, latestTag, pkgVersion, fails, warns, perVersion, strict, failed }, null, 2))
+  const payload = preTag
+    ? { mode: 'pre-tag', topVersion, latestTag, pkgVersion, fails, warns, perVersion, strict, failed, preTag: preTagReport, skipped }
+    : { topVersion, latestTag, pkgVersion, fails, warns, perVersion, strict, failed }
+  console.log(JSON.stringify(payload, null, 2))
 } else {
   console.log('══════════════════════════════════════════════════════════════════')
   console.log('  CHANGELOG 完整性')
   console.log('══════════════════════════════════════════════════════════════════')
   console.log(`  package.json : ${pkgVersion ?? '(读不到)'}`)
-  console.log(`  最新 tag     : v${latestTag}`)
-  console.log(`  CHANGELOG 顶 : ${topVersion}`)
-  console.log(`  tag 总数     : ${tags.length}`)
+  console.log(`  最新 tag     : ${preTag ? '(pre-tag 模式不读 tag)' : 'v' + latestTag}`)
+  console.log(`  CHANGELOG 顶 : ${topVersion ?? '(读不到)'}`)
+  console.log(`  tag 总数     : ${preTag ? '(pre-tag 模式不读 tag)' : tags.length}`)
   console.log('')
+
+  if (preTag) {
+    console.log('  ── pre-tag：即将发布的版本有没有 CHANGELOG 段 ─────────────')
+    console.log(`  [pre-tag] 检查 package.json 的 ${preTagReport.version} 是否有 CHANGELOG 段…`)
+    for (const line of preTagReport.sectionLine) console.log(`  ${line}`)
+    console.log('')
+    console.log('  ── 跳过与保留（说明为什么）────────────────────────────────')
+    for (const s of skipped) console.log(`  ⏭️  跳过 ${s}`)
+    console.log('  ↩️  保留 F4 版本降序（与 tag 无关，pre-tag 阶段同样成立）')
+    console.log(fails.some((f) => f.id === 'F4') ? '  ❌ F4 版本降序排列有失败，见下' : '  ✅ F4 版本降序排列')
+    console.log('')
+    if (fails.length) {
+      console.log('  ── FAIL 层 ───────────────────────────────────────────────')
+      for (const f of fails) console.log(`  ❌ [${f.id}] ${f.detail}`)
+      console.log('')
+    }
+    if (warns.length) {
+      console.log('  ── WARN 层（仅提示）──────────────────────────────────────')
+      for (const w of warns) console.log(`  ⚠️  [${w.id}] ${w.detail}`)
+      console.log('')
+    }
+    console.log(failed ? '  PRE-TAG=FAIL' : '  PRE-TAG=PASS')
+    console.log('══════════════════════════════════════════════════════════════════')
+    if (failed) {
+      console.log('  ↳ 打 tag 之前先补齐上面这些；补完再跑一次 --pre-tag，绿了才打 tag。')
+    }
+    process.exit(failed ? 1 : 0)
+  }
 
   console.log('  ── FAIL 层（可靠判据）───────────────────────────────────')
   if (fails.length === 0) {
