@@ -2,6 +2,46 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.82.0] - 2026-12-13
+
+**会话列表有 17 个排序键，没有一个回答「这个会话里工具调用失败得多不多」—— 而失败正是「这一轮为什么看起来在动、其实白跑了」最直接的答案。** 本版加第 18 个键 `toolFailRatio`（工具调用失败率 = `isError` 的 `tool/result` 条数 ÷ `tool/result` 总条数）。准入先做数据、后写代码：本机 200 个真实会话里每会话失败**计数**有 7 档（0 次 112 / 1 次 52 / 2 次 18 / 3 次 7 / 4 次 2 / 5 次 1 / 6 次 2，非零 42.3%），而失败**率**有 **48 种取值** —— 比值比计数更有区分度（「4 次调用 2 次失败」与「400 次调用 2 次失败」都叫 2 次失败，但一个坏了、一个只是量大）；与已发布键的 `max|rho|` = **0.5405**（vs `compactions`），低于 0.8 冗余阈值，是独立维度。真正要守的还是那条老线：**0 与 null 必须分开** —— 有 N 条结果、一条 `isError` 都没有是 **0**（真的没失败）；一个文件都没读到（空目录 / 解压失败 / 超预算）是 **null**（没量到）；**读到了但一条 `tool/result` 都没有也是 null** —— 分母为 0 时给 0 会伪造「完美」，这是本键最容易写错、也最该被门禁钉住的一支。
+
+### Added
+
+- **`index.js`：`SESSION_SORT_KEYS` 17 → 18**，`toolFailRatio` 按语义相关性插在 `llmRetries` **之后**、`jobDurationMs` **之前**（它与 `llmRetries` 是同一个问题的两半：模型重试了几次 / 工具失败了几次，都属「这个会话顺不顺」，排在「后台任务跑了多久」这种纯体量量之前）。**不在末尾**：`callGapCv` 继续守着 373 号用例的「列表最后一个键」历史锚点。
+- **统计复用同一趟扫描**：`makeCounter` 每行先过 `includes('tool/result')` 子串闸门，命中才 `JSON.parse`，就地累加 `totalResults`（分母）/ `failResults`（分子）两个标量 —— **不新增读盘、不新增按条内存**。大会话 3 万行 / 30MB，第二遍扫是纯白烧。
+- **失败标记统一走既有的 `resultIsError`**：实测真实落盘把失败挂在 **`data.message.isError`** 上（`data` 顶层只有 `data.error`，当年只看 `data.isError` 曾把 1408 条真失败全判成 `false`）。本版不另写判据，`resultIsError` 认的几种写法（`data.isError` / `data.message.isError` / `data.error` / `data.result.isError`）全部沿用。
+- **`toolFailRatioOf(failCount, totalCount, readFiles)` 纯函数并导出**：`readFiles === 0` → `null`；`totalCount === 0` → **`null`**（分母为 0，比率无定义）；`failCount > totalCount`（坏数据）→ `null`；否则 `Math.round(fail/total*10000)/10000`。真实盘上「一条 `tool/result` 都没有」能构造，但函数契约可以直接钉死 —— 谁把 `totalCount === 0` 那一支改成 `return 0`，`test/apps-host.mjs` 立刻红。
+- **`publicSession` / `sortValue` 显式分支**：`typeof === 'number' ? 值 : null`；`NO_STATS` 与 `makeSession` 的初值都是 `null`。`null` 交给既有的「升/降序都在末尾」规则，真实的 `0` 照常参与排序。
+- **`test/apps-host.mjs` 新增 8 条断言**（406 → **414 ok**）：字段契约（每行都有键、数字在 0..1 且最多 4 位小数）、**比率算对**（3 条里 2 条 `isError` → `0.6667`）、**0 与 null 分开**（3 条全成功 → `0`；**有 `tool/call` 但 0 条 `tool/result` → `null`**；空目录 / 坏 zstd 帧 → `null`）、降序 `0.6667 → 0 → null×3`、升序 `0 → 0.6667` 且 `null` 仍在末尾、`/stats` 与清单同投影、`toolFailRatioOf` 边界（`0/0` 与 `readFiles=0` 一律 `null`）、插键不倒退（`toolCalls` / `pressure` / `llmRetries` / `jobDurationMs` / `burn` 仍在同一行）。
+
+### Changed
+
+- **分母是 `tool/result` 条数，不是 `tool/call` 条数**：一次调用若根本没产生结果（进程被杀 / 客户端断开），它**不进入分母** —— 那是「没观测到底」，把它当成功会低估失败率，当失败同样没有证据。这条口径写进代码注释与已知限制，别在两处各理解一套。
+- **不依赖 `tool/call` 与 `tool/result` 的 id 对称性**：`tool/call` 的 id 在 `data.callId`（顶层），`tool/result` 没有 `data.callId`（只有 `data.toolCallId` / `data.message.source.callId`）。本键**只数条数、不做配对**，因此不会被这个历史坑带歪（当年拿 `data.id` 当配对键，实测 4602 条全配丢）。
+- **一屏里两种「没有失败」被拆开**：`0` 只表示「量到了、有结果、一条失败都没有」；`null` 表示「没量到」**或**「一条结果都没有（分母为 0）」。两者在出口与排序里都不是一回事，绝不互相顶替。
+
+### Verified
+
+- `node --check index.js` → exit 0。
+- `node test/apps-host.mjs` → **414 ok / 0 FAIL**（本版新增 8 条，原 406 条一条没删没改），exit 0。
+- `node test/logic.mjs` → `PASS 7/7` + **`FAIL extras 396/397`，唯一失败是 278「客户端 SESSION_SORT_KEYS 与 Host 逐字一致」** —— 预期内的红：`client.js` 不在本版改动范围，它仍是 17 键，Host 已是 18 键。这条必须由同步 `client.js` 的另一片转绿，不是本键的统计错。
+- `node scripts/audit-sort-keys.mjs --self-test` → **18/18 通过**，exit 0（自测用内联 fixture 自带键表，与本键无关）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，失败 **0** / 警告 **5**（原 4）：**`docs-check` 只扫 `README.md` + `docs/*.md`，不扫 CHANGELOG**，所以 `[4/8]` 版本号仍 PASS；5 处全在 `[8/8]` —— 键数旧口径：`README.md:292`、`docs/APPS.md:425`、`docs/APPS.md:461`、`docs/ARCHITECTURE.md:1229`、`docs/ARCHITECTURE.md:1730` 写 17 / 12（实际 18）。**本版不改文档**（不在写入范围），计数对齐留给文档片；这一类只 WARN 不 FAIL。
+- `node scripts/pii-scan.mjs` → `PII clean`（扫描 41 个文件，0 条命中）。
+- **真实会话盘实测**（`/git-tree/sessions?limit=200&sort=toolFailRatio&order=desc`，1234 个会话里取前 200）：**非 null 155 / 为 0 87 / 为 null 45**；前 10 名 **0.0735 / 0.0682 / 0.0632 / 0.0625 / 0.0571 / 0.0566 / 0.0556 / 0.0526 / 0.0508 / 0.0500**（降序单调，`null` 全在末尾），200 行里失败率有 **60 种取值**。与 `toolCalls` 的 **Spearman ρ = 0.1685**（< 0.8，确认独立）。
+- **`null` 的两条来源在真机上都出现了**：45 个 `null` 里 **44 个**是这一遍因为 8 秒预算 `partial=true` 没扫完（`records=null`），**1 个**（`5593b1fa…`，21 条记录 / **0 次工具调用**）是**真的没有 `tool/result`** —— 分母为 0，按定义给 `null` 而不是 0。换个跑次 `null` 会在 45–47 之间抖动（预算边界，改前改后都这样），但「0 条结果 → null」的那 1 个稳定存在。
+- **扫描耗时没变**：同一台机、同一批 200 个会话、各 3 跑取中位数，`/sessions` 改前 **8309 ms**（8262 / 8447 / 8309）、改后 **8265 ms**（8265 / 8264 / 8270）。差异在噪声内 —— 因为统计就长在同一趟扫描里，没有第二次读盘（两遍都贴着 `SESSIONS_BUDGET_MS = 8000` 的预算边界）。
+- **回退验证 ①**（把比率改成恒 `0`）→ `test/apps-host.mjs` 变红 **5 条**（比率算对、0/null 分离、降序、升序、`/stats` 投影），**409 ok / 5 FAIL**，exit 1。
+- **回退验证 ②**（把「分母为 0」改成 `return 0`）→ 变红 **4 条**（0/null 分离、降序、升序、纯函数边界），**410 ok / 4 FAIL**，exit 1。这条专门钉 `null` vs `0`：改值会红，改语义也会红。
+- 还原后 `sha256sum` 与回退前的快照一致（`index.js` = `d1b2514e…ce1216`），未使用 `git checkout`。
+
+### 已知限制
+
+1. **分母是 `tool/result` 条数，不含「根本没产生结果」的 `tool/call`**：一次调用若因进程被杀 / 客户端断开而没有结果事件，它不进分母。所以本键回答的是「**有结果的那些调用里，失败占多少**」，不是「发起了多少次调用、其中多少最终失败」。后者需要一个可靠的配对键（`tool/call.data.callId` ↔ `tool/result.data.toolCallId`），且要处理「结果丢失」，本键不承担。
+2. **`isError` 是宿主判定的，客户端无法复核**：本键只如实汇总落盘的那个布尔值 —— 宿主判成 `false` 的失败（例如命令成功退出但业务上失败）这里就是 `false`；反之宿主可能把「预期内的报错」（探测式调用、`grep` 没命中）判成 `true`。**失败率高不代表这个会话坏**，名字只描述比率，不含评价。
+3. **客户端 / 文档 / 发布待同步**：`client.js` 仍是 17 键 → `node test/logic.mjs` 的 278 号断言红，排序键在界面上还没有入口；`docs` 里五处键数（17 / 12）落在 `docs-check` 的 `[8/8]` WARN 里；而 CHANGELOG 顶部已是 1.82.0、最新 tag 仍是 `v1.81.0`（`package.json` 不在本版写入范围，未动），所以 `node scripts/check-changelog-completeness.mjs` 的 **[F3]** 会红。三件事都属客户端 / 文档 / 发布片，不是本键的统计错。
+
 ## [1.81.0] - 2026-12-12
 
 **会话列表有 16 个排序键，没有一个回答「这个会话的后台任务一共跑了多久」—— 而耗时正是「这个会话为什么看起来忙了十个小时」最直接的答案。** 本版加第 17 个键 `jobDurationMs`（每会话所有 `job/settled` 的 `finishedAt - startedAt` 之和）。准入先做数据、后写代码：本机 200 个真实会话里这个量 **200/200 取值互不相同**，p10 ≈ 10.4 s / p50 ≈ 109 s / p90 ≈ 513 s，与工具调用次数的 `max|rho|` 只有 **0.7440**（低于 0.8 冗余阈值）—— 它不是「toolCalls 的另一种写法」，是真的独立维度。口径刻意做到最简：**只数 `job/settled`（后台 bash / pwsh 这类异步任务），只把两条时间戳都合法的事件计入求和**。真正要守的是那条老线：**0 与 null 必须分开** —— 量到了、一条 `job/settled` 都没有是 **0**（真的没跑过后台任务）；一个文件都没读到（空目录 / 解压失败 / 超预算）是 **null**（没量到）；有事件但时间戳全坏也是 **null**（跑了多久不可知），绝不伪造 0。

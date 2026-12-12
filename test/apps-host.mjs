@@ -4174,6 +4174,142 @@ ok('空目录（三项全 null）burn 仍是 null 且排末尾（没有被一位
   pBurn['p-null'] === null && pIds[pIds.length - 1] === 'p-null',
   JSON.stringify({ burn: pBurn['p-null'], last: pIds[pIds.length - 1] }))
 
+/* ===== 第 18 个排序键 toolFailRatio（v1.82.0）：工具调用失败率 =====
+ * 准入条件（真实盘 200 个会话普查）：
+ *   每会话失败计数：0 次 112 / 1 次 52 / 2 次 18 / 3 次 7 / 4 次 2 / 5 次 1 / 6 次 2（非零 42.3%）；
+ *   **失败率有 48 种取值**（失败计数只有 7 档）—— 比值比计数更有区分度，这是选它的理由；
+ *   max|rho| = 0.5405（vs compactions；全部已发布键都 < 0.8，仍是独立轴）；
+ *   全盘 isError 率 1.15%（1408/122744）。
+ * 口径极简：**isError 的 tool/result 条数 ÷ tool/result 总条数**，范围 0..1，保留 4 位小数。
+ * 这里钉四件事（第 2 条最重要）：
+ *   ① 比率算对（3 条里 2 条 isError → 0.6667；3 条全成功 → 0）
+ *   ② **分母为 0 必须是 null，不是 0**：有 tool/call 但一条 tool/result 都没有 → null
+ *      （给 0 会读成「一次都没失败」= 伪造完美，这正是本项目铁律点名的谎）
+ *   ③ 读不到（空目录 / 坏 zstd 帧）也是 null，与「量到 0 次失败」严格分开
+ *   ④ 排序可用：sort=toolFailRatio 升降序都按值排，null 一律末尾
+ * ⚠️ 失败标记在 **data.message.isError** 上（实测真实落盘；data 顶层只有 data.error）——
+ *    fixture 就按这个形状写；另配一条 data.isError 变体，证明两种写法都认。 */
+const FR_ROOT = join(FIXTURE_DIR, 'sessions-failratio')
+const FR_PROJECT = join(FR_ROOT, '--failratio-project--')
+/** 一条 tool/result：失败标记按真实形状挂在 data.message.isError 上。 */
+const frResult = (seq, isError, viaTopLevel = false) => {
+  const message = { role: 'tool', toolCallId: 'call-' + seq, content: [{ type: 'text', text: 'x' }], id: 'msg-' + seq }
+  if (!viaTopLevel) message.isError = isError
+  const data = { turn: 1, step: 1, message, meta: { durationMs: 5 } }
+  if (viaTopLevel) data.isError = isError
+  return { type: 'tool/result', seq, time: 1000 + seq, data }
+}
+const frCall = (seq, name) => ({ type: 'tool/call', seq, time: 1000 + seq, data: { turn: 1, step: 1, callId: 'call-' + seq, name } })
+const frPlain = (n) => Array.from({ length: n }, (_, i) => ({ type: 'step/start', seq: 200 + i, time: 2000 + i }))
+mkdirSync(FR_PROJECT, { recursive: true })
+// 3 条 result 中 2 条 isError → 2/3 = 0.6667
+writePlainSession(join(FR_PROJECT, 'fr-two'), [
+  { type: 'session', version: 4 },
+  frCall(1, 'pwsh'), frCall(2, 'grep'), frCall(3, 'read'),
+  frResult(1, true), frResult(2, true), frResult(3, false),
+], new Date(NOW - 6000))
+// 3 条 result 全 isError:false → 真实的 0（不是 null）
+writePlainSession(join(FR_PROJECT, 'fr-allok'), [
+  { type: 'session', version: 4 },
+  frCall(1, 'pwsh'), frCall(2, 'grep'),
+  frResult(1, false), frResult(2, false, true), frResult(3, false),
+], new Date(NOW - 5000))
+// ⚠️ 有 tool/call、但一条 tool/result 都没有 → **分母为 0 → null**（绝不给 0）
+writePlainSession(join(FR_PROJECT, 'fr-onlycall'), [
+  { type: 'session', version: 4 },
+  frCall(1, 'pwsh'), frCall(2, 'grep'), frCall(3, 'read'),
+  ...frPlain(4),
+], new Date(NOW - 4000))
+// 空目录 → 没有可读文件 → null（没量到 ≠ 零失败）
+mkdirSync(join(FR_PROJECT, 'fr-empty'), { recursive: true })
+utimesSync(join(FR_PROJECT, 'fr-empty'), new Date(NOW - 3000), new Date(NOW - 3000))
+// 魔数在、帧坏 → feedZstd 解不出来 → null（**不许**因为「扫过这个目录」就报 0）
+mkdirSync(join(FR_PROJECT, 'fr-broken'), { recursive: true })
+writeFileSync(join(FR_PROJECT, 'fr-broken', 'session.v4.jsonl.zstd'),
+  Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('not-a-frame-at-all')]))
+utimesSync(join(FR_PROJECT, 'fr-broken'), new Date(NOW - 2000), new Date(NOW - 2000))
+process.env.GITTREE_SESSIONS_ROOT = FR_ROOT
+mod.resetSessionsCache()
+
+const frRes = await call('/git-tree/sessions?sort=toolFailRatio&order=desc')
+const frRows = (frRes.body || {}).sessions || []
+const frById = Object.fromEntries(frRows.map(s => [s.id, s]))
+const frDescIds = frRows.map(s => s.id)
+
+// F1) 字段契约：每一行都**有**这个键（不是 undefined），类型只允许 number|null；
+//     数字必须是 0..1 的有限数，且最多 4 位小数（Math.round(v*10000)/10000 的原样）
+ok('每行都有 toolFailRatio(number|null) 键，数字都在 0..1 且最多 4 位小数',
+  frRows.length === 5
+  && frRows.every(s => Object.prototype.hasOwnProperty.call(s, 'toolFailRatio')
+    && (s.toolFailRatio === null
+      || (typeof s.toolFailRatio === 'number' && Number.isFinite(s.toolFailRatio)
+        && s.toolFailRatio >= 0 && s.toolFailRatio <= 1
+        && Object.is(s.toolFailRatio, Math.round(s.toolFailRatio * 10000) / 10000)))),
+  JSON.stringify(frRows.map(s => s.id + ':' + s.toolFailRatio)))
+
+// F2) 比率真的算对：3 条 result 里 2 条 isError → 0.6667（不是 2、不是 0.67、不是 1）
+ok('toolFailRatio 真的按 isError/total 算：fr-two = 0.6667（2/3，4 位小数）',
+  (frById['fr-two'] || {}).toolFailRatio === 0.6667,
+  'fr-two=' + (frById['fr-two'] || {}).toolFailRatio)
+
+// F3) ⚠️ 0 与 null 严格分开（这条钉的是「分母为 0 时绝不伪造完美」）：
+//     3 条全成功 → 0（Object.is 排除 -0）；**有 tool/call 但 0 条 result → null**；
+//     空目录 / 坏 zstd 帧 → null
+ok('0 与 null 分开：fr-allok === 0（真实零失败）；fr-onlycall（无 result，分母 0）/ fr-empty / fr-broken 都是 null',
+  Object.is((frById['fr-allok'] || {}).toolFailRatio, 0)
+  && (frById['fr-allok'] || {}).toolFailRatio !== null
+  && (frById['fr-onlycall'] || {}).toolFailRatio === null
+  && (frById['fr-empty'] || {}).toolFailRatio === null
+  && (frById['fr-broken'] || {}).toolFailRatio === null,
+  JSON.stringify({ allok: frById['fr-allok'], onlycall: frById['fr-onlycall'], empty: frById['fr-empty'], broken: frById['fr-broken'] }))
+
+// F4) 排序可用（降序）：0.6667 → 0，三个 null 在末尾 —— 且没有被回落成默认 burn 排序
+ok('sort=toolFailRatio&order=desc：0.6667 → 0 → null × 3（真按这个键排，null 末尾）',
+  frRes.status === 200
+  && frDescIds.slice(0, 2).join(',') === 'fr-two,fr-allok'
+  && frDescIds.slice(2).every(id => (frById[id] || {}).toolFailRatio === null)
+  && frDescIds.length === 5,
+  frDescIds.join(','))
+
+// F5) 升序时 null 仍在末尾（不能被当成 0 排到最前冒充「零失败」）
+const frAsc = await call('/git-tree/sessions?sort=toolFailRatio&order=asc')
+const frAscIds = ((frAsc.body || {}).sessions || []).map(s => s.id)
+ok('sort=toolFailRatio&order=asc：0 → 0.6667，null 仍在末尾（不把 null 当 0）',
+  frAscIds.slice(0, 2).join(',') === 'fr-allok,fr-two'
+  && frAscIds.slice(2).every(id => (frById[id] || {}).toolFailRatio === null),
+  frAscIds.join(','))
+
+// F6) /stats 与清单走同一份投影：toolFailRatio 不是只在清单里出现
+const frStats = await call('/git-tree/stats?sessionId=fr-two')
+ok('stats 的 session 里也有 toolFailRatio=0.6667（与清单同一份 publicSession 投影）',
+  frStats.status === 200 && (frStats.body.session || {}).toolFailRatio === 0.6667,
+  JSON.stringify({ status: frStats.status, toolFailRatio: (frStats.body.session || {}).toolFailRatio }))
+
+/* F7) 纯函数边界：**「分母为 0」与「一个文件都没读到」都必须是 null，不是 0**。
+ * 这是本键唯一的易写错点，也是「伪造完美」这个缺陷的唯一入口 —— 有人把 totalCount===0 那一支
+ * 改成 return 0（或用 failCount/totalCount 直接算，NaN 静默变 null 也算侥幸通过），这条会红。
+ * 参数顺序：toolFailRatioOf(failCount, totalCount, readFiles)。 */
+const frPure = [
+  mod.toolFailRatioOf(2, 3, 1),   // 2/3 → 0.6667
+  mod.toolFailRatioOf(0, 3, 1),   // 有结果、0 条失败 → 0（真实零，不是 null）
+  mod.toolFailRatioOf(0, 0, 1),   // 分母为 0 → null（**绝不给 0**）
+  mod.toolFailRatioOf(0, 0, 0),   // 一个文件都没读到 → null
+  mod.toolFailRatioOf(2, 3, 0),   // 有比率但没读到文件 → 仍是 null（没量到）
+  mod.toolFailRatioOf(5, 3, 1),   // 分子大于分母是坏数据 → null（不猜也不夹取）
+  mod.toolFailRatioOf(NaN, 3, 1), // 分子非数字 → null
+  mod.toolFailRatioOf(1, 4, 2),   // 1/4 → 0.25（整数比值也按 4 位小数口径）
+]
+ok('toolFailRatioOf 边界：2/3=0.6667；0/3=0；**0/0 与 readFiles=0 一律 null**；坏数据 null',
+  frPure[0] === 0.6667 && Object.is(frPure[1], 0) && frPure[2] === null && frPure[3] === null
+  && frPure[4] === null && frPure[5] === null && frPure[6] === null && frPure[7] === 0.25,
+  JSON.stringify(frPure))
+
+// F8) 不倒退：同一个响应里原有键仍在（插键没有把别的投影挤掉）
+ok('插键不倒退：清单行里 toolCalls / pressure / llmRetries / jobDurationMs / burn 仍在',
+  ['toolCalls', 'pressure', 'llmRetries', 'jobDurationMs', 'burn'].every(k =>
+    Object.prototype.hasOwnProperty.call(frById['fr-two'] || {}, k)),
+  JSON.stringify(Object.keys(frById['fr-two'] || {}).sort().join(',')))
+
 // 收尾：还原真配置（幂等）
 restoreConfig()
 ok('跑完后本机 apps.json 与开跑前一致', hadUserConfig

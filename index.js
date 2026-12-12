@@ -430,8 +430,16 @@ const SESSIONS_MAX_OFFSET = 100000
  * 键的顺序不影响排序语义，只影响下拉框里的位置。
  * llmRetries（v1.80.0）同样插在 callGapCv 之前，理由与 callsPerTurn 相同：
  * 373 号用例断言「列表最后一个键是 callGapCv」，追加到末尾会把那个历史锚点挪走。
- * jobDurationMs（v1.81.0，第 17 个键）照样插在 callGapCv 之前，理由不变。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'jobDurationMs', 'callGapCv']
+ * jobDurationMs（v1.81.0，第 17 个键）照样插在 callGapCv 之前，理由不变。
+ * toolFailRatio（v1.82.0，第 18 个键）按语义相关性插在 llmRetries 之后、jobDurationMs 之前：
+ *  它和 llmRetries 回答的是同一个问题的两半（「模型重试了几次」与「工具失败了几次」），
+ *  都属于「这个会话顺不顺」，所以排在「后台任务跑了多久」这种纯体量量之前。
+ *  仍然不在末尾，callGapCv 继续守着 373 号用例的「列表最后一个键」锚点。
+ * 为什么它不与 toolCalls 冗余：**失败率是比值，失败计数是总量** —— 一个 4 次调用 2 次失败的
+ *  会话（0.5）与一个 400 次调用 2 次失败的会话（0.005）都叫「2 次失败」，但一个是坏了、
+ *  一个只是量大。实测失败率有 48 种取值（失败计数只有 7 档），max|rho| = 0.5405（vs compactions）。
+ * **失败率高不代表坏**（有的工具天生爱报错，例如探测式调用），所以名字只描述比率。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -525,6 +533,12 @@ function makeSession(id, project, dir, files) {
      * **0 是有效观测**（量到了、这个会话一条 job/settled 都没有 = 真的没跑过后台任务），
      * 与「没量到」不是一回事 —— 这里初始值只能是 null，量到之后才可能是 0。 */
     jobDurationMs: null,
+    /* 工具调用失败率（4 位小数，v1.82.0）：该会话 isError 的 tool/result 条数 ÷ tool/result 总条数。
+     * null = 没量到 / **一条 tool/result 都没有（分母为 0，比率无意义）**；
+     * **0 是有效观测**（有 N 条结果、一条 isError 都没有 = 真的没失败），与「没量到」不是一回事 ——
+     * 这里初始值只能是 null，量到之后才可能是 0。分母为 0 时给 0 会伪造「完美」，
+     * 那正是本项目铁律里点名禁止的一类谎。 */
+    toolFailRatio: null,
   }
 }
 
@@ -903,6 +917,11 @@ function publicSession(session, burn) {
      * 有事件但时间戳全不可用）；**0 会原样发出去** —— 那是「量到了、一条 job/settled 都没有」
      * 这个有效观测（真的没跑过后台任务），不是「没量到」。绝不把 null 折成 0。 */
     jobDurationMs: typeof session.jobDurationMs === 'number' ? session.jobDurationMs : null,
+    /* 工具调用失败率（4 位小数，v1.82.0）：同一个 measureSession 在同一趟扫描里数出来的
+     * isError 条数 ÷ tool/result 总条数。null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 /
+     * 超预算）**或一条 tool/result 都没有（分母为 0）**；**0 会原样发出去** ——
+     * 那是「有结果、一条失败都没有」这个有效观测，不是「没量到」。绝不把 null 折成 0。 */
+    toolFailRatio: typeof session.toolFailRatio === 'number' ? session.toolFailRatio : null,
   }
 }
 
@@ -1158,6 +1177,13 @@ function makeCounter() {
     jobSettled: 0,
     jobTimed: 0,
     jobMs: 0,
+    /* 工具失败率的原料（toolFailRatio，v1.82.0）：totalResults = tool/result 条数（分母），
+     * failResults = 其中 isError 的条数（分子）。与上面几条同一趟扫描、同一趟解析，
+     * 不为此再读一遍盘（大会话 30MB / 3 万行，第二遍是纯白烧）。
+     * ⚠️ 失败标记挂在 **data.message.isError** 上（实测真实落盘；data 顶层只有 data.error），
+     * 由 resultIsError 认全几种写法 —— 别在这里另写一套判据。 */
+    totalResults: 0,
+    failResults: 0,
     carry: '',
     line(line) {
       const trimmed = line.trim()
@@ -1260,6 +1286,21 @@ function makeCounter() {
               acc.jobMs += finishedAt - startedAt
               acc.jobTimed += 1
             }
+          }
+        } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
+      }
+      /* 工具结果（toolFailRatio，v1.82.0）：只数条数与 isError，不存结果正文。
+       * 与上面几条同一趟流式扫描 —— 每行先过 includes('tool/result') 子串闸门，命中才 parse。
+       * ⚠️ 分母是 **tool/result 条数**，不是 tool/call 条数：一次调用若根本没产生结果
+       * （进程被杀 / 客户端断开），它不进入分母 —— 那是「没观测到底」，不是「成功」。
+       * isError 的判据统一走 resultIsError（认 data.message.isError / data.isError / data.error 等），
+       * 当年只看 data.isError 曾把 1408 条真失败全判成 false。 */
+      if (trimmed.includes('tool/result')) {
+        try {
+          const record = JSON.parse(trimmed)
+          if (record && record.type === 'tool/result') {
+            acc.totalResults += 1
+            if (resultIsError(record)) acc.failResults += 1
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
@@ -1875,6 +1916,10 @@ const NO_STATS = {
   // 后台任务总耗时同理：没量到只能是 null；量到了、一条 job/settled 都没有才是真实的 0
   // （由 measureSession 给）。拿 0 顶替会在升序里排最前，冒充「零耗时」。
   jobDurationMs: null,
+  /* 工具失败率同理，而且这里多一条：**分母为 0（一条 tool/result 都没有）也必须是 null**。
+   * 比率在空分母上无定义，给 0 会读成「一次都没失败」= 伪造完美。真实的 0
+   * （有 N 条结果、全是 isError:false）由 measureSession 给，两者在出口靠 null/0 区分。 */
+  toolFailRatio: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1971,6 +2016,12 @@ async function measureSession(session, deadline) {
      * 量到了、一条 job/settled 都没有 → 0（真的没跑过后台任务）；
      * 有 job/settled 但时间戳全不可用 → null（跑了多久不可知，绝不留一个假的 0）。 */
     jobDurationMs: jobDurationMsOf(counter.jobSettled, counter.jobTimed, counter.jobMs, readFiles),
+    /* 工具调用失败率（v1.82.0）：同一条扫描里数好的 isError 条数 ÷ tool/result 总条数。
+     * ⚠️ readFiles === 0（一个文件都没读到）→ null：那是「没量到」，不是「零失败」。
+     * ⚠️ totalResults === 0（读到了、但一条 tool/result 都没有）→ **null**：分母为 0，
+     * 比率无定义 —— 给 0 会读成「一次都没失败」，等于伪造完美。
+     * 有 N 条结果、一条 isError 都没有 → 真实的 0。 */
+    toolFailRatio: toolFailRatioOf(counter.failResults, counter.totalResults, readFiles),
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
@@ -2036,6 +2087,25 @@ export function jobDurationMsOf(settled, timed, sumMs, readFiles) {
   if (!(typeof timed === 'number' && Number.isFinite(timed) && timed > 0)) return null
   if (!(typeof sumMs === 'number' && Number.isFinite(sumMs) && sumMs >= 0)) return null
   return sumMs
+}
+
+/**
+ * 工具调用失败率：isError 的 tool/result 条数 ÷ tool/result 总条数（4 位小数，v1.82.0，第 18 个排序键）。
+ * 口径极简：**只数 tool/result**，不数 tool/call —— 一次调用若根本没产生结果（进程被杀 /
+ * 客户端断开），它不进入分母；那是「没观测到底」，把它当成功会低估失败率，当失败同样没证据。
+ *   · readFiles === 0（空目录 / 所有文件都读不到 / 解压失败 / 超预算）→ null（没量到，绝不伪造 0）；
+ *   · totalCount === 0（读到了、但一条 tool/result 都没有）→ **null**（分母为 0，比率无定义）；
+ *   · totalCount > 0 且 failCount === 0 → **0**（有结果、一条失败都没有 = 真的没失败）。
+ * ⚠️ 第二行是本函数唯一的「易写错点」：分母为 0 时给 0 会伪造「完美」——
+ *    那与「算不出来给 null」这条铁律直接冲突，也是这一版最该被钉死的一支。
+ * 导出给自测：真实盘上「一条 tool/result 都没有」能构造（fixture），但函数契约可以直接钉死。
+ */
+export function toolFailRatioOf(failCount, totalCount, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof totalCount === 'number' && Number.isFinite(totalCount) && totalCount > 0)) return null
+  if (!(typeof failCount === 'number' && Number.isFinite(failCount) && failCount >= 0)) return null
+  if (failCount > totalCount) return null // 分子大于分母是坏数据，不猜也不夹取
+  return Math.round((failCount / totalCount) * 10000) / 10000
 }
 
 /** 30 秒缓存（键是 root）：/health 与 /stats 都读它，只有 /sessions 会触发扫盘。 */
@@ -2204,6 +2274,10 @@ function sortValue(session, key, scores) {
    * 规则 —— 拿 0 顶替会在升序里排最前，冒充「零耗时」。真实的 0（一条 job/settled 都没有）
    * 在这里是普通数字 0，照常参与排序。 */
   if (key === 'jobDurationMs') return typeof session.jobDurationMs === 'number' ? session.jobDurationMs : null
+  /* 工具调用失败率（4 位小数，v1.82.0）：与 publicSession 同一个字段。null（没量到 /
+   * 一条 tool/result 都没有 = 分母为 0）交给末尾规则 —— 拿 0 顶替会在降序里排到「零失败」那一头，
+   * 冒充「一次都没失败」。真实的 0（有结果、全是 isError:false）在这里是普通数字 0，照常参与排序。 */
+  if (key === 'toolFailRatio') return typeof session.toolFailRatio === 'number' ? session.toolFailRatio : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }

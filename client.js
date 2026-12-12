@@ -289,6 +289,10 @@
        * 重试多可能是网络抖动，也可能是超长任务被迫重来，绝不写「稳定性 / 失败率」。
        * 4 个字；同 395 那条尺子（按实测最长 en 25 / zh 11 钉住，不再按像素折算）。 */
       sessionsSortLlmRetries: '重试次数',
+      /* 工具调用里 isError 的条数 ÷ tool/result 总条数（0–1，4 位小数）：只描述比例，
+       * 不判好坏 —— 失败多可能正是在试错、在探路，绝不写「质量 / 健康 / 可靠」这类词。
+       * 5 个字；同 395 那条尺子（按实测最长 en 25 / zh 11 钉住，不再按像素折算）。 */
+      sessionsSortToolFailRatio: '工具失败率',
       /* 调用间隔变异系数（3 位小数）：也只描述、不评价 —— 波动大不代表坏
        * （先想很久再连着做，是正常的阵发式工作方式），所以绝不用「规律性」「节奏感」
        * 「稳定性」这类词。与「工具密度趋势（方向）」区分：那个问方向，这个问波动大小。 */
@@ -373,6 +377,12 @@
       sessionsValueCallGapCv: '调用间隔波动 {value}',
       sessionsValueCallGapCvNote: '相邻工具调用间隔的标准差 ÷ 平均值（只描述波动大小，不作评价）',
       sessionsValueCallsPerTurnNote: '工具调用条数 ÷ 可配对回合数（一轮里平均调几次工具；调用多不代表好，可能是反复试错）',
+      /* 工具失败率的值格（4 位小数、**补零**）：0 在这里是真实观测（有 result、一条都没失败），
+       * 必须显示成 0.0000 —— 与 eventsPerCallText 那组 v <= 0 判空相反，见 toolFailRatioText。
+       * 实测最大值只有 0.0735、前 10 名全在 0.05 上下，分辨力全在第 3~4 位：
+       * 1 位会把 0.0735 / 0.0682 / 0.0632 全压成「0.1」，所以这里绝不压缩位数。 */
+      sessionsValueToolFailRatio: '工具失败率 {value}',
+      sessionsValueToolFailRatioNote: '工具调用里 isError 的条数 ÷ tool/result 总条数（只描述比例；失败多可能正是在试错，不作评价）',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
       /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释）。
@@ -672,6 +682,8 @@
       sessionsSortCallsPerTurn: 'Calls/turn (partly same)',
       // Count of llm/retry events only: no verdict (retries can be jitter, not a bad session).
       sessionsSortLlmRetries: 'LLM retries',
+      // Ratio only, no verdict: many failures can just mean trial and error, never "quality"/"health".
+      sessionsSortToolFailRatio: 'Tool fail rate',
       // Same caliber as zh: spread only, no verdict (bursty calls can be exactly right).
       // Total wall time of background jobs (every job/settled), ms. Duration only, no verdict.
       sessionsSortJobDurationMs: 'Total job duration',
@@ -724,6 +736,9 @@
       sessionsValueCallGapCv: 'call gap variability {value}',
       sessionsValueCallGapCvNote: 'standard deviation ÷ mean of the gaps between adjacent tool calls (spread only, no verdict)',
       sessionsValueCallsPerTurnNote: 'tool calls ÷ paired turns (average tool calls per turn; more calls is not better — it can be repeated trial and error)',
+      // Value cell, 4 decimals zero-padded: 0 is a real reading (results exist, none failed) and the top values are only ~0.07.
+      sessionsValueToolFailRatio: 'tool fail rate {value}',
+      sessionsValueToolFailRatioNote: 'tool/result rows with isError ÷ total tool/result rows (ratio only; failures can be trial and error, no verdict)',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsSelfHint: 'The current session already shows its live tree, so there is nothing to preview here — select another row and press Enter to see that read-only tree',
@@ -976,7 +991,12 @@
    * 界面却不给入口（v1.19.0 的反面缺陷，本仓库已记过多次）。
    * 位置与 Host 逐字一致：插在 callsPerTurn 之后、callGapCv 之前（列表最后一个键仍是
    * callGapCv，373 号用例的现场锚点不动）。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'jobDurationMs', 'callGapCv'];
+  /* toolFailRatio 也必须在这份表里（v1.82.0）：Host 已经把它列进 SESSION_SORT_KEYS
+   * （index.js），sortValue 有显式分支（null 排末尾）—— 客户端少一条 = Host 能按它排、
+   * 界面却不给入口（v1.19.0 的反面缺陷，本仓库已记过多次）。
+   * 位置与 Host 逐字一致：插在 llmRetries 之后、jobDurationMs 之前（列表最后一个键仍是
+   * callGapCv，373 号用例的现场锚点不动）。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -1014,6 +1034,11 @@
      * 重试多可能是网络抖动，也可能是超长任务被迫重来，不代表这个会话「差」，
      * 所以绝不用「稳定性 / 可靠性 / 失败率」这类词。 */
     llmRetries: 'sessionsSortLlmRetries',
+    /* 工具失败率（isError 的 tool/result 条数 ÷ tool/result 总条数，0–1，4 位小数）：
+     * 只描述比例、不判好坏 —— 失败多可能正是在试错，不代表这个会话「差」，
+     * 所以绝不用「质量 / 健康 / 可靠」这类词。
+     * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
+    toolFailRatio: 'sessionsSortToolFailRatio',
     /* 该会话里后台任务（bash / pwsh）settled 事件的 startedAt→finishedAt 总耗时，毫秒。
      * 只描述「一共跑了多久」，**不评价** —— 跑得久可能正是在跑一个长任务，
      * 所以绝不用「慢 / 拖沓 / 低效 / 性能」这类词。
@@ -1791,23 +1816,42 @@
     return t(isLang(lang) ? lang : 'zh', 'sessionsValueCallsPerTurn', { value: v.toFixed(1) });
   }
 
+  /* 工具调用失败率（Host：toolFailRatio = isError 的 tool/result 条数 ÷ tool/result 总条数，
+   * 0–1，**4 位**小数）。
+   *
+   * ⚠️ 判空与 eventsPerCallText 那组**相反**、与 userMessageShareText / callGapCvText 一组：
+   * 这里 0 是量出来的观测（有 result、一条都没失败），必须显示成 0.0000；只有
+   * null / 非数字 / 负数 / 大于 1 的坏值才是「没量到」→ 空串（整格不渲染）。
+   * Host 侧 toolFailRatioOf 特意把「分母为 0（一条结果都没有）」与「一条都没失败」分成
+   * null 与 0，就是为了守住这条区分 —— 客户端不许把它们重新混成同一格。
+   * **补零到 4 位**（0.05 → 0.0500，不用 shortDecimals 去尾零）：实测 200 个会话里最大值
+   * 只有 0.0735、前 10 名全在 0.05 上下，这个量的分辨力全在第 3–4 位 ——
+   * 1 位会把 0.0735 / 0.0682 / 0.0632 全压成「0.1」，2 位压成 0.07/0.06，48 种取值被压成个位数。
+   * 文案只描述比例：失败多可能正是在试错、在探路，**不代表会话差**，所以不写「质量 / 健康」。
+   * test/logic.mjs 399 同时钉住「4 位」「0 上屏」与「真渲染出的那一格就是 0.0735」。 */
+  function toolFailRatioText(v, lang) {
+    if (typeof v !== 'number' || !isFinite(v) || v < 0 || v > 1) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsValueToolFailRatio', { value: v.toFixed(4) });
+  }
+
   /* 排序键 → 行上那一格的值：**这是方案 C 的核心机制**（纯函数，可直接断言）。
    *
-   * 只有六个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
-   * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn）。
+   * 只有七个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
+   * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn，v1.82.0 起含 toolFailRatio）。
    * 其余 11 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
    * toolEvenness / callDensityTrend / llmRetries / jobDurationMs）在行上都不额外渲染
    * （前九个各有固定格，llmRetries / jobDurationMs 没有常驻格）：返回空串，
    * 行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
    * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
-   * ⚠️ 但上面「也不画 0」有**三个例外**——它们都是「量出来的 0」（有效观测），必须上屏，
+   * ⚠️ 但上面「也不画 0」有**四个例外**——它们都是「量出来的 0」（有效观测），必须上屏，
    * 而且判空方向是一组：v < 0 才判空（其余三个值格是 v <= 0）：
    *   · userMessageShareText —— 0 → 0.0000（4 位小数，全自动会话一个人都没说话）；
+   *   · toolFailRatioText —— 0 → 0.0000（4 位小数，有 result、一条都没失败）；
    *   · callGapCvText —— 0 → 0.000（3 位小数，每个间隔都相等 = 机械式节奏）；
    *   · callsPerTurnCellText —— 0 → 0.0（1 位小数，有回合但一次工具都没调）。
-   * test/logic.mjs 384–388 同时盯住这两件事：六个分支（改第七个键必须同步改注释与断言）
-   * 与三个例外的位数 —— 断言存在的价值就是逼人同步，别只改一边。 */
+   * test/logic.mjs 384–388 同时盯住这两件事：七个分支（改第八个键必须同步改注释与断言）
+   * 与四个例外的位数 —— 断言存在的价值就是逼人同步，别只改一边。 */
   function sessionSortKeyValueText(session, key, lang) {
     if (!session || typeof session !== 'object') return '';
     if (key === 'eventsPerCall') return eventsPerCallText(session.eventsPerCall, lang);
@@ -1816,11 +1860,12 @@
     if (key === 'userMessageShare') return userMessageShareText(session.userMessageShare, lang);
     if (key === 'callGapCv') return callGapCvText(session.callGapCv, lang);
     if (key === 'callsPerTurn') return callsPerTurnCellText(session.callsPerTurn, lang);
+    if (key === 'toolFailRatio') return toolFailRatioText(session.toolFailRatio, lang);
     return '';
   }
 
-  /* 值格的悬停说明：**六个**值格各一句「这个数是怎么算的 + 不判好坏」
-   * （与 sessionSortKeyValueText 的六个分支一一对应，由 386 号断言强制同步）。
+  /* 值格的悬停说明：**七个**值格各一句「这个数是怎么算的 + 不判好坏」
+   * （与 sessionSortKeyValueText 的七个分支一一对应，由 386 号断言强制同步）。
    * 与 SESSION_SORT_LABELS 一样按排序键索引，渲染处只查一次。 */
   const SESSION_SORT_VALUE_NOTES = {
     eventsPerCall: 'sessionsValueEventsPerCallNote',
@@ -1832,6 +1877,8 @@
     callGapCv: 'sessionsValueCallGapCvNote',
     // 每轮调用次数：写清分母是回合数，且调用多不代表好
     callsPerTurn: 'sessionsValueCallsPerTurnNote',
+    // 工具失败率：写清分母是 tool/result 条数（不是 tool/call），且失败率高不作评价
+    toolFailRatio: 'sessionsValueToolFailRatioNote',
   };
 
   /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
@@ -7314,8 +7361,8 @@
             const trendText = callDensityTrendText(s ? s.callDensityTrend : null, lang);
             /* 当前排序键的值（v1.52.0，方案 C「按什么排就看什么」）：只有排序键是这几个没有
              * 自己格子的指标（eventsPerCall / tokenInputPerEvent / outputInputRatio /
-             * v1.53.0 的 userMessageShare）且这一行有值时才出格。
-             * 空串 → 整格不渲染：其它 9 个排序键下行的 DOM 与 v1.51.0 逐字节相同。 */
+             * v1.53.0 的 userMessageShare / v1.82.0 的 toolFailRatio）且这一行有值时才出格。
+             * 空串 → 整格不渲染：其它排序键下行的 DOM 与 v1.51.0 逐字节相同。 */
             const sortValText = sessionSortKeyValueText(s, sessSort, lang);
             const title = s && typeof s.title === 'string' && s.title.trim()
               ? s.title
@@ -8557,6 +8604,8 @@
       callGapCvText: callGapCvText,
       // v1.59.0：每轮调用次数的值格（0 也是有效观测，1 位小数补零）
       callsPerTurnCellText: callsPerTurnCellText,
+      // v1.82.0：工具失败率的值格（0 也是有效观测，4 位小数补零；绝不压成 0.1 / 0）
+      toolFailRatioText: toolFailRatioText,
       sessionSortKeyValueText: sessionSortKeyValueText,
       SESSION_SORT_VALUE_NOTES: SESSION_SORT_VALUE_NOTES,
       relativeTime: relativeTime,

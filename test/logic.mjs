@@ -891,6 +891,34 @@ function fakeRuntimeSmoke() {
   }));
   const sessionsBytesCapture = { nodes: captured.nodes, text: captured.text };
 
+  /* (k4e) 工具调用失败率（Host 契约：publicSession.toolFailRatio，0–1 四位小数）。
+   *      排序键切到 toolFailRatio 时，行上那一格必须显示 0.0735 —— **不许被格式化压成 0.1 或 0**：
+   *      实测最大值只有 0.0735、前 10 名全在 0.05 上下，分辨率全在第 3–4 位。
+   *      0 是真实观测（有 result、一条都没失败）→ 必须显示 0.0000；
+   *      null 是「没扫到 result / 没扫完」→ 整格不渲染、行上也不带 data-sortval。
+   *      这条是端到端看门狗：纯函数断言只看得到 format，拦不住渲染处换掉 sortValText 的来源
+   *      （本仓库「能排序、看不见值」已记过三次，客户端限位必须真的上屏）。 */
+  store.set('dsh-git-tree:sort.v1', JSON.stringify({ key: 'toolFailRatio', at: 1 }));
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-fail-max', project: 'p1', title: '失败率最高的会话', mtime: 3000, bytes: 8000, records: 1000, compactions: 3, toolCalls: 100, burn: 40, toolFailRatio: 0.0735 },
+      { id: 'sess-fail-zero', project: 'p1', title: '一条都没失败的会话', mtime: 2000, bytes: 7000, records: 900, compactions: 2, toolCalls: 80, burn: 30, toolFailRatio: 0 },
+      { id: 'sess-fail-null', project: 'p1', title: '算不出来的会话', mtime: 1000, bytes: 6000, records: null, compactions: null, toolCalls: null, burn: null, toolFailRatio: null },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-toolfail',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsToolFailCapture = { nodes: captured.nodes, text: captured.text };
+  // 排序偏好别泄漏到后面的用例：删掉后 readSortKey 回到默认 burn
+  store.delete('dsh-git-tree:sort.v1');
+
   /* (k5) 插件已更新但没重启（GET /git-tree/health 的 stale / repoVersion / version）：
    *      磁盘 1.12.1、运行中 1.9.0 → 提示条出现且两个版本号都在；同一份数据 stale=false →
    *      整条不渲染（老 Host 没有这两个字段时行为与升级前一致）。health 走 props 注入：
@@ -1020,6 +1048,7 @@ function fakeRuntimeSmoke() {
     sessionsEvennessCapture: sessionsEvennessCapture,
     sessionsTrendCapture: sessionsTrendCapture,
     sessionsBytesCapture: sessionsBytesCapture,
+    sessionsToolFailCapture: sessionsToolFailCapture,
     staleCapture: staleCapture, staleDiag: staleDiag,
     noStaleCapture: noStaleCapture, noStaleDiag: noStaleDiag,
     staleDismissedCapture: staleDismissedCapture,
@@ -1108,7 +1137,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 397; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏） */
+const EXTRA_TOTAL = 399; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -7021,15 +7050,15 @@ testExtra('383 sortSessions 按 callsPerTurn 排序：降序 / 升序，null 都
   assert.strictEqual(JSON.stringify(list), before, 'sortSessions 不许修改入参数组');
 });
 
-/* ===== 384–388 注释与代码同步：六个值格 / 三个例外 / 其余 9 个键（v1.63.0 起）=====
+/* ===== 384–388 注释与代码同步：七个值格 / 四个例外 / 其余 11 个键（v1.63.0 起）=====
  * 为什么要有这一组：client.js 那两条文档注释曾长期写着「只有五个」「唯一的例外在
  * userMessageShareText 里」，而代码早就是六个键、三个 v < 0 的例外 —— 注释比代码旧，
  * 后人照着注释改代码就会把「量出来的 0」画成「没量到」。
  *
  * 所以这组断言不是重复测值格行为，而是**同时**钉住两件事：
- *   · 值格函数对 0 的真实行为（v <= 0 的三个空串 / v < 0 的三个上屏，位数 4/3/1）；
- *   · 注释里的说法与代码一致（说「六个」就真的有六个 if (key === '...') 分支）。
- * 将来加第七个键时，必须同时改注释、值格与这里 —— 这条断言的价值就是逼人同步。
+ *   · 值格函数对 0 的真实行为（v <= 0 的三个空串 / v < 0 的四个上屏，位数 4/4/3/1）；
+ *   · 注释里的说法与代码一致（说「七个」就真的有七个 if (key === '...') 分支）。
+ * 将来加第八个键时，必须同时改注释、值格与这里 —— 这条断言的价值就是逼人同步。
  */
 
 /** 取 client.js 里 sessionSortKeyValueText 的文档注释（函数正上方那一整块）。 */
@@ -7073,9 +7102,10 @@ function sortValueBranchKeys() {
   return keys;
 }
 
-/** 值格键的预期集合（与注释里的「六个」对应；改这里必须同时改注释）。 */
+/** 值格键的预期集合（与注释里的「七个」对应；改这里必须同时改注释）。
+ *  v1.82.0 起含 toolFailRatio：它同样是没有自己格子的排序键，必须有值格（否则「能排、看不见」）。 */
 const SIX_VALUE_KEYS = ['callGapCv', 'callsPerTurn', 'eventsPerCall', 'outputInputRatio',
-  'tokenInputPerEvent', 'userMessageShare'];
+  'tokenInputPerEvent', 'toolFailRatio', 'userMessageShare'];
 
 /* 384 三个 v <= 0 的值格：0 = 没量到，返回空串（注释「也不画 0」的原口径） */
 testExtra('384 判空 v <= 0 的三个值格：0 = 没量到 → 空串', () => {
@@ -7114,27 +7144,27 @@ testExtra('385 判空 v < 0 的三个值格：0 是有效观测 → 0.0000 / 0.0
   });
 });
 
-/* 386 注释「六个」= sessionSortKeyValueText 实际分支数 */
-testExtra('386 注释「六个」= sessionSortKeyValueText 实际 if (key === ...) 分支数', () => {
+/* 386 注释「七个」= sessionSortKeyValueText 实际分支数（v1.82.0 起七个） */
+testExtra('386 注释「七个」= sessionSortKeyValueText 实际 if (key === ...) 分支数', () => {
   const keys = sortValueBranchKeys();
   assert.deepStrictEqual(keys.slice().sort(), SIX_VALUE_KEYS.slice().sort(),
-    '分支名与预期六个不一致，实际 ' + keys.join(','));
-  assert.strictEqual(keys.length, 6, '注释说六个，实际 ' + keys.length + ' 个：' + keys.join(','));
+    '分支名与预期七个不一致，实际 ' + keys.join(','));
+  assert.strictEqual(keys.length, 7, '注释说七个，实际 ' + keys.length + ' 个：' + keys.join(','));
   const doc = sortValueDocSrc();
-  assert.ok(doc.indexOf('六个') >= 0, '文档注释里没有「六个」（代码与注释不同步）');
+  assert.ok(doc.indexOf('七个') >= 0, '文档注释里没有「七个」（代码与注释不同步）');
   assert.strictEqual(doc.indexOf('只有五个'), -1, '文档注释里还留着「只有五个」');
-  // 六个键都必须是排序键，否则这几个值格永远走不到（Host 给得出、行上看得见）
+  // 七个键都必须是排序键，否则这几个值格永远走不到（Host 给得出、行上看得见）
   keys.forEach((k) => assert.ok(X.SESSION_SORT_KEYS.indexOf(k) >= 0,
     k + ' 不在 SESSION_SORT_KEYS 里（值格永远走不到）'));
 });
 
-/* 387 注释里的「三个例外」与代码一一对上（且判空方向确实都是 v < 0） */
-testExtra('387 注释的「三个例外」= userMessageShare / callGapCv / callsPerTurn（4/3/1 位，v < 0）', () => {
+/* 387 注释里的「四个例外」与代码一一对上（判空方向都是 v < 0；v1.82.0 起四个） */
+testExtra('387 注释的「四个例外」= userMessageShare / toolFailRatio / callGapCv / callsPerTurn（4/4/3/1 位，v < 0）', () => {
   const doc = sortValueDocSrc();
-  assert.ok(doc.indexOf('三个例外') >= 0, '文档注释没有写「三个例外」');
-  assert.strictEqual(src.indexOf('唯一的例外'), -1, 'client.js 里还留着「唯一的例外」（实际有三个）');
-  const names = ['userMessageShareText', 'callGapCvText', 'callsPerTurnCellText'];
-  names.forEach((n) => assert.ok(doc.indexOf(n) >= 0, '「三个例外」没点名 ' + n));
+  assert.ok(doc.indexOf('四个例外') >= 0, '文档注释没有写「四个例外」');
+  assert.strictEqual(src.indexOf('唯一的例外'), -1, 'client.js 里还留着「唯一的例外」（实际有四个）');
+  const names = ['userMessageShareText', 'toolFailRatioText', 'callGapCvText', 'callsPerTurnCellText'];
+  names.forEach((n) => assert.ok(doc.indexOf(n) >= 0, '「四个例外」没点名 ' + n));
   ['4 位', '3 位', '1 位'].forEach((s) => assert.ok(doc.indexOf(s) >= 0, '文档注释缺位数「' + s + '」'));
   // 注释说「判空方向是一组：v < 0」——那就逐个把函数体抓出来验，注释不许比代码松
   names.forEach((n) => {
@@ -7150,11 +7180,11 @@ testExtra('387 注释的「三个例外」= userMessageShare / callGapCv / calls
     'callGapCvText 的注释没点到 callsPerTurnCellText（三个是一组）');
 });
 
-/* 388 注释「其余 11 个键」与实际差集（17 − 6 = 11）逐个一致 */
-testExtra('388 注释「其余 11 个键」= SESSION_SORT_KEYS 减去六个值格键（逐个点名，顺序一致）', () => {
+/* 388 注释「其余 11 个键」与实际差集（18 − 7 = 11）逐个一致 */
+testExtra('388 注释「其余 11 个键」= SESSION_SORT_KEYS 减去七个值格键（逐个点名，顺序一致）', () => {
   const doc = sortValueDocSrc();
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 17,
-    '排序键总数从 17 变了（注释里的「其余 11 个键」必须跟着改）');
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 18,
+    '排序键总数从 18 变了（注释里的「其余 11 个键」必须跟着改）');
   const branch = sortValueBranchKeys();
   // Array.from 先把 vm 域数组转成宿主域数组：deepStrictEqual 会连原型一起比
   const rest = Array.from(X.SESSION_SORT_KEYS).filter((k) => branch.indexOf(k) < 0);
@@ -7299,7 +7329,7 @@ testExtra('393 六个无独立信息的键：下拉文案与审计结论一致�
   });
 
   // ⑤ 只改了文案：选项数、键名、文案键映射都不许动（删选项 = 破坏 localStorage 里的排序偏好）
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 17, '排序键数变了: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 18, '排序键数变了: ' + X.SESSION_SORT_KEYS.join(','));
   assert.strictEqual(X.SESSION_SORT_LABELS.burn, 'sessionsSortBurn');
   assert.strictEqual(X.SESSION_SORT_LABELS.records, 'sessionsSortRecords');
   assert.strictEqual(X.SESSION_SORT_LABELS.toolCalls, 'sessionsSortToolCalls');
@@ -7308,14 +7338,14 @@ testExtra('393 六个无独立信息的键：下拉文案与审计结论一致�
   assert.strictEqual(X.SESSION_SORT_LABELS.toolEvenness, 'sessionsSortToolEvenness');
 });
 
-/* 394 通用尺子：**所有 17 个键**的文案都要短到不会把工具栏挤成两行（zh <= 12 / en <= 32）。
+/* 394 通用尺子：**所有 18 个键**的文案都要短到不会把工具栏挤成两行（zh <= 12 / en <= 32）。
  * .gt-sessions-sort 是 max-width:100% + 按内容取自然宽（v1.55.1 起没有像素上限），
  * 过长的选项撑不破工具栏，只会被 .gt-sessions-bar 的 flex-wrap 兜成第二行 —— 换行是降级，不是想要的结果。
  * 228 / 283 / 291 只各盯一个键；v1.77.0 一次改了 6 个键的文案，如果只有个别键有尺子，
  * 剩下 9 个键谁超长也没人管。这条把 228 的尺子套到全表上 —— 只会更严，不会放松任何一条。
  * 这两条阈值仍是经验值（没有真实浏览器实测宽度）；真正数过字符的是 395。 */
-testExtra('394 全部 17 个排序键的文案都要短到不会把工具栏挤成两行（zh<=12 / en<=32）', () => {
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 17, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
+testExtra('394 全部 18 个排序键的文案都要短到不会把工具栏挤成两行（zh<=12 / en<=32）', () => {
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 18, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
   X.SESSION_SORT_KEYS.forEach((k) => {
     const labelKey = X.SESSION_SORT_LABELS[k];
     assert.ok(labelKey, k + ' 缺少文案键（下拉里会出现一行空白）');
@@ -7443,6 +7473,113 @@ testExtra('397 jobDurationMs 文案只描述后台任务总耗时、中英都不
   const trapEn = 'Slow job duration';
   assert.ok(bannedEn.some((w) => trapEn.toLowerCase().indexOf(w) >= 0),
     'en 禁忌词表必须能抓住「' + trapEn + '」这种评价性改写');
+});
+
+/* ── 398~399 第 18 个排序键 toolFailRatio（v1.82.0）────────────────────────────
+ * 这个键 = isError 的 tool/result 条数 ÷ tool/result 总条数（0–1，Host 侧已舍到 4 位小数）。
+ * 本机 200 个真实会话实测：非 null 155（其中 =0 的 87 个）、null 45；前 10 名
+ * 0.0735 / 0.0682 / 0.0632 / 0.0625 / 0.0571 / 0.0566 / 0.0556 / 0.0526 / 0.0508 / 0.0500。
+ * 两件事必须同时站住：
+ *   · 文案只说比例、不判好坏 —— 失败多可能正是在试错、在探路，行上没有任何证据支持
+ *     「差 / 质量低 / 不可靠」这种判断；
+ *   · **数值很小**（最大 0.0735），格式化不许把它吃掉 —— 1 位小数会变成 0.1、截成整数就是 0，
+ *     而 0 在这个键里有专门含义（有 result、一条都没失败），两者绝不能混成同一格。
+ */
+
+/* 398 文案不判好坏（禁忌词表 + 反向自检） */
+testExtra('398 toolFailRatio 文案只描述失败比例、中英都不出现评价词', () => {
+  const labelKey = X.SESSION_SORT_LABELS.toolFailRatio;
+  assert.strictEqual(labelKey, 'sessionsSortToolFailRatio',
+    'toolFailRatio 的文案键被改了（278 / 279 靠它把下拉选项接到 STRINGS）: ' + labelKey);
+  const zh = X.STRINGS.zh[labelKey];
+  const en = X.STRINGS.en[labelKey];
+  assert.strictEqual(typeof zh, 'string', 'zh 的 ' + labelKey + ' 不是字符串');
+  assert.strictEqual(typeof en, 'string', 'en 的 ' + labelKey + ' 不是字符串');
+  // 必须点明量的是「失败率」：退化成空壳、或换个量（重试 / 错误数）也算没接上
+  assert.ok(zh.indexOf('失败率') >= 0, 'zh 文案应写明量的是失败率: ' + zh);
+  assert.ok(/fail/i.test(en) && /rate/i.test(en), 'en 文案应写明 fail rate: ' + en);
+  /* 评价性词汇表：出现任一个就是「替用户下判断」。
+   * ⚠️ 表里**不许**放「失败 / fail」：那是指标名本身（量什么 ≠ 怎么评价它）。 */
+  const bannedZh = ['质量', '健康', '可靠', '糟糕', '好坏', '优劣', '风险', '差'];
+  const bannedEn = ['quality', 'health', 'reliable', 'unreliable', 'bad', 'worst', 'good', 'stable', 'brittle'];
+  assert.strictEqual(bannedZh.indexOf('失败'), -1, '「失败」是指标名，不能进禁忌表');
+  const zhAll = [zh, X.STRINGS.zh.sessionsValueToolFailRatio, X.STRINGS.zh.sessionsValueToolFailRatioNote].join(' ');
+  const enAll = [en, X.STRINGS.en.sessionsValueToolFailRatio, X.STRINGS.en.sessionsValueToolFailRatioNote].join(' ');
+  bannedZh.forEach((w) => {
+    assert.strictEqual(zhAll.indexOf(w), -1, 'zh 文案出现评价词「' + w + '」（失败多可能正是在试错）: ' + zhAll);
+  });
+  bannedEn.forEach((w) => {
+    assert.strictEqual(enAll.toLowerCase().indexOf(w), -1, 'en 文案出现评价词「' + w + '」: ' + enAll);
+  });
+  // 值格文案与悬停说明都得在（缺一个就是「能排、看不见值」的第四次）
+  assert.ok(typeof X.STRINGS.zh.sessionsValueToolFailRatio === 'string', '缺 zh 值格文案');
+  assert.strictEqual(X.SESSION_SORT_VALUE_NOTES.toolFailRatio, 'sessionsValueToolFailRatioNote',
+    '值格的悬停说明键被改了');
+  ['zh', 'en'].forEach((lang) => {
+    assert.ok(typeof X.STRINGS[lang][X.SESSION_SORT_VALUE_NOTES.toolFailRatio] === 'string',
+      lang + ' 的悬停说明为空');
+  });
+  // 反向自检：这张表真的抓得住典型改写 —— 否则「禁忌词表」本身成了摆设
+  const trapZh = '工具质量评分';
+  const trapEn = 'Tool call health score';
+  assert.ok(bannedZh.some((w) => trapZh.indexOf(w) >= 0), '禁忌词表必须能抓住「' + trapZh + '」');
+  assert.ok(bannedEn.some((w) => trapEn.toLowerCase().indexOf(w) >= 0), 'en 禁忌词表必须能抓住「' + trapEn + '」');
+});
+
+/** 从会话视图的渲染快照里取某一行的值格文本（.gt-session-sortval）；没有值格返回 null。 */
+function sessSortValText(cap, id) {
+  assert.ok(cap, 'smoke 未渲染会话视图');
+  const row = cap.nodes.find((n) => n.props && n.props['data-session'] === id);
+  assert.ok(row, '会话行没画出来：' + id);
+  const kids = Array.isArray(row.props.children) ? row.props.children : [row.props.children];
+  const cell = kids.find((c) => c && c.props && c.props.className === 'gt-session-sortval');
+  return cell ? cell.props.children : null;
+}
+
+/* 399 值格精度：**这一条是本键的重点** —— 0.0735 上屏时不许变成 0.1 或 0 */
+testExtra('399 值格 toolFailRatio：4 位小数补零，0.0735 上屏不被压成 0.1 / 0', () => {
+  // ① 纯函数：4 位小数、补零（0.05 → 0.0500，不是 0.5、也不是 0.05）
+  assert.strictEqual(X.toolFailRatioText(0.0735, 'zh'), '工具失败率 0.0735');
+  assert.strictEqual(X.toolFailRatioText(0.0682, 'zh'), '工具失败率 0.0682');
+  assert.strictEqual(X.toolFailRatioText(0.05, 'zh'), '工具失败率 0.0500', '补零到 4 位：一列数字小数点对齐');
+  assert.strictEqual(X.toolFailRatioText(0, 'zh'), '工具失败率 0.0000', '0 是真实观测（有 result、一条都没失败），必须上屏');
+  assert.strictEqual(X.toolFailRatioText(1, 'zh'), '工具失败率 1.0000');
+  assert.strictEqual(X.toolFailRatioText(0.0735, 'en'), 'tool fail rate 0.0735');
+  assert.strictEqual(X.toolFailRatioText(0.0735), '工具失败率 0.0735', 'lang 缺省应回落 zh');
+  // ② 关键反面：不许退化成 1 位 / 2 位 / 整数（0.0735 → 0.1 / 0.07 / 0）
+  const shown = X.toolFailRatioText(0.0735, 'zh');
+  ['工具失败率 0.1', '工具失败率 0.07', '工具失败率 0', '工具失败率 0.0'].forEach((bad) => {
+    assert.notStrictEqual(shown, bad, '0.0735 被格式化吃掉了 → ' + bad + '（分辨率全在第 3–4 位）');
+  });
+  assert.ok(shown.indexOf('0.0735') >= 0, '必须能看见 0.0735，实际 ' + shown);
+  // ③ 机制函数走同一条格式化（改了 toolFailRatioText 忘改分支、或反之，立刻红）
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', toolFailRatio: 0.0735 }, 'toolFailRatio', 'zh'),
+    '工具失败率 0.0735');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', toolFailRatio: 0 }, 'toolFailRatio', 'zh'),
+    '工具失败率 0.0000');
+  // ④ 坏值 → 空串（整格不渲染）：Host 算不出来给的是 null，绝不许画成 0
+  [null, undefined, NaN, Infinity, -Infinity, '0.0735', '', {}, [], -0.0001, 1.2].forEach((v) => {
+    assert.strictEqual(X.toolFailRatioText(v, 'zh'), '', '坏值应为空串（没量到）：' + String(v));
+  });
+  // ⑤ 端到端：真渲染出来的那一格就是 0.0735（不是 0.1、也不是 0）
+  const cap = smokeResult && smokeResult.sessionsToolFailCapture;
+  assert.ok(cap, '缺少排序键=toolFailRatio 的会话视图渲染捕获');
+  const maxCell = sessSortValText(cap, 'sess-fail-max');
+  assert.strictEqual(typeof maxCell, 'string', '0.0735 的那一行应有值格，实际 ' + typeof maxCell);
+  assert.strictEqual(maxCell, '工具失败率 0.0735', '上屏文本必须保住 4 位，实际 ' + JSON.stringify(maxCell));
+  assert.strictEqual(String(maxCell).indexOf('0.1'), -1, '上屏成了 0.1（1 位小数把 0.0735 吃掉了）');
+  assert.notStrictEqual(maxCell, '工具失败率 0', '上屏成了 0（截成整数会吃掉整列）');
+  assert.strictEqual(maxCell.length, '工具失败率 0.0735'.length, '字符数与 4 位口径不一致');
+  // 0（量到了、一条都没失败）必须出格；null（没量到）整格不存在
+  assert.strictEqual(sessSortValText(cap, 'sess-fail-zero'), '工具失败率 0.0000', '真实 0 也必须出格');
+  assert.strictEqual(sessSortValText(cap, 'sess-fail-null'), null, 'null 不许出格（不画「—」也不画 0）');
+  // 值格必须挂在 data-sortval 上，否则趋势格不让位 —— 那就变成「加一格」而不是「换一格」
+  const rowMax = cap.nodes.find((n) => n.props && n.props['data-session'] === 'sess-fail-max');
+  assert.strictEqual(rowMax.props['data-sortval'], 'toolFailRatio', '行上缺 data-sortval 接线');
+  // ⑥ 回归：它真的是排序键，且列表最后一个键仍是 callGapCv（373 号用例的现场锚点）
+  assert.strictEqual(X.isSessionSortKey('toolFailRatio'), true, 'isSessionSortKey 拒了它（onChange 会打回 burn）');
+  assert.strictEqual(X.SESSION_SORT_KEYS[X.SESSION_SORT_KEYS.length - 1], 'callGapCv',
+    '列表最后一个键必须仍是 callGapCv');
 });
 
 if (extraFailures.length) {

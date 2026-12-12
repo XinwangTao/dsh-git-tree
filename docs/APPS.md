@@ -422,7 +422,7 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
-| `sort` | `burn` | 排序键共 **17 个**：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` / `callDensityTrend` / `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callsPerTurn` / `llmRetries` / `jobDurationMs` / `callGapCv`（Host 的 `SESSION_SORT_KEYS` 与客户端下拉框逐字一致，顺序也一致）。**这 17 个键里有 6 个没有独立信息**（5 共线 / 1 覆盖低；第 16 个 `llmRetries` 判 `sparse`、第 17 个 `jobDurationMs` 判 `ok`，都不计入），逐键实测见下文「哪些排序键真的有信息」 |
+| `sort` | `burn` | 排序键共 **18 个**：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` / `callDensityTrend` / `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callsPerTurn` / `llmRetries` / `toolFailRatio` / `jobDurationMs` / `callGapCv`（Host 的 `SESSION_SORT_KEYS` 与客户端下拉框逐字一致，顺序也一致）。**这 18 个键里有 6 个没有独立信息**（5 共线 / 1 覆盖低；第 16 个 `llmRetries` 判 `sparse`、第 17 个 `jobDurationMs` 判 `ok`、第 18 个 `toolFailRatio` 判 `sparse`，都不计入），逐键实测见下文「哪些排序键真的有信息」 |
 | `order` | `desc` | `desc` 大的在前、`asc` 小的在前 |
 | `limit` | 200 | 本次最多返回多少个会话（夹在 1–200 之间，超出上限按 200）；上限与扫盘统计上限 `SESSIONS_LIMIT = 200` 一致 —— 超出这个范围的行没有统计，返回它们只会堆出一片 `burn: null`；被截断时 `truncated` 为 `true` |
 | `offset` | 0 | 翻页起点：从**过滤排序后**的第几条开始发。夹在 0–100000 之间；缺省 / 空串 / 负数 / 非数字一律当 **0**（不报 400，与 `limit` 同一套宽容策略）。超出总数时 `slice` 自然给出空数组，仍 200 —— 100000 只是防荒谬值的护栏，不是「最多能翻到这里」 |
@@ -458,7 +458,7 @@ burn = Math.min(1000, Math.round(raw*10)) / 10        # 1 位小数；上限收�
 
 ### 哪些排序键真的有信息 / Which sort keys actually carry information
 
-17 个键到底有几个真的在区分会话？**从来没人系统回答过。** 当时加了 `node scripts/audit-sort-keys.mjs`（零依赖 ESM，只读本机会话目录，不联网），对 `/sessions?limit=200` 的 200 个真实会话逐键算出 **覆盖 / 取值数 / 众数占比 / 与其它 16 个键的最高 Spearman |ρ|**，再按固定判据给判定 —— 结论可复跑，不是采样印象。
+**18 个键**到底有几个真的在区分会话？（清单从 v1.52.0 的 12 键、v1.66.0 的 15 键一路长到这里；下面那张逐键表仍是 v1.66.0 的 15 行快照）**从来没人系统回答过。** 当时加了 `node scripts/audit-sort-keys.mjs`（零依赖 ESM，只读本机会话目录，不联网），对 `/sessions?limit=200` 的 200 个真实会话逐键算出 **覆盖 / 取值数 / 众数占比 / 与其它 16 个键的最高 Spearman |ρ|**，再按固定判据给判定 —— 结论可复跑，不是采样印象。
 
 | 键 | 覆盖 | 取值 | 众数占比 | max\|ρ\| | 与之最相关 | 判定 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -495,7 +495,34 @@ burn = Math.min(1000, Math.round(raw*10)) / 10        # 1 位小数；上限收�
 
 **判定在 `partial` 下会抖、结论不抖**：8 秒预算下三次重跑，覆盖率落在 **85.5% ~ 98.0%**、|ρ| 在 **0.7165 ~ 0.7422** 之间（被截断的会话是 `null`，不当 0），**三次都判 `ok`**。上面写的是完整扫描那一次；`CHANGELOG.md` 记的同口径分布是 **10.4 / 109 / 513 s** —— 会话目录还在长、每次 `partial` 换一批样本，**这不是矛盾，是两次测量**。
 
-**汇总（17 个键；2026-12-12 重跑，键表 17 键、`jobDurationMs` 插在 `llmRetries` 与 `callGapCv` 之间）：`ok 8 / collinear 5 / sparse 3 / scale-collapse 0 / degenerate 0 / low-coverage 1`。** **另有一列独立汇总**：**`前 10 名判据：ok 15 / 重复 dense 2 / n/a 0`** —— 判 `dense` 的两个是 `callsPerTurn`（`8 / 10 = 80.0%`）与 `llmRetries`（`7 / 8 = 87.5%`），口径见下面「前 10 名判据」一段，**它不在下表的优先级链里**。**历史对照**：v1.72.0 那次 15 键重跑是 `ok 15 / dense 0`（2 位口径下是 `ok 14 / dense 1`，唯一命中项 `toolEvenness` 的 `7 / 10 = 70%`）；本次 17 键又出现 2 个 —— **`dense` 随样本与键数变，它只是观察，不是缺陷标签**。判定判据（写死在脚本里，按此顺序取第一个命中的）：
+**第 18 个键 `toolFailRatio`（本版新增：`isError` 的 `tool/result` 条数 ÷ `tool/result` 总条数，0–1、4 位小数）的实测**（200 个会话的一次重跑）：非 `null` **152** 个，其中 **86 个 = 0**（真的没失败）、`null` **48** 个（没扫到 `tool/result` / 没扫完）、不同取值 **58** 种；前 10 名 **0.0735 / 0.0682 / 0.0632 / 0.0625 / 0.0571 / 0.0566 / 0.0556 / 0.0526 / 0.0508 / 0.0500** —— **最大只有 7.35%**，这个量的分辨力全在第 3–4 位（1 位小数会把前 10 名压成同一个「0.1」）。众数是 `0`（86 / 152 = **56.6%**），`count(M+1) / count(M)` = **0 / 86 = 0.0000** < 0.05 —— `0` 之后就断开了，判 **`sparse`**（真实低频：多数会话本来就不失败，**不报警、不进「没有独立信息」的并集**）。相关性：与其它 17 个键的最高 |ρ| = **0.5405**（`compactions`），与 `toolCalls` 只有 **0.1685** —— 调用多不等于失败多，**在 0.8 的共线线以内**。
+
+**`0` 与 `null` 在这个键上是四种不同的现实**（`toolFailRatioOf` 的契约，`test/apps-host.mjs` 与 `index.js` 的导出函数各钉住一半）：
+
+| 情形 | 值 |
+| --- | --- |
+| 文件读不到 / 解压失败 / 扫盘预算超时（`readFiles === 0`） | `null` |
+| 读到了，但**一条 `tool/result` 都没有**（分母为 0） | **`null`** —— 不是 `0`；给 `0` 等于伪造「一条都没失败」 |
+| 有 N 条 `tool/result`，0 条 `isError` | `0`（真的没失败） |
+| 有 N 条 `tool/result`，M 条 `isError` | `M / N`（4 位小数） |
+
+⚠️ **第二行是最容易写错的一支**：分母为 0 时给 `0` 会伪造「完美」，与「算不出来给 `null`」这条铁律直接冲突。**分母是 `tool/result` 条数，不是 `tool/call` 条数** —— 一次调用若根本没产生结果（进程被杀 / 客户端断开），它不进分母：那是「没观测到底」，不是「成功」。`partial` 截断的会话同样是 `null`（没量完）。
+
+**字段位置（真实落盘，之前没人记过）**：
+
+```text
+tool/result 的 data.message.isError      ← 失败标记（也认 data.isError / data.error / data.result.isError）
+tool/result 的 data.message.toolCallId   ← result 侧的 callId（data.toolCallId / data.message.source.callId 是后备）
+tool/call 的   data.callId               ← call 侧的 callId（在顶层，与 result 侧不对称）
+```
+
+⚠️ **`data.meta` 可能不存在**，`data.message` 也可能不是对象：取值前逐层判空，直接点 `.meta.xxx` / `.message.isError` 会在坏形状上抛 `TypeError`，把整个会话的统计打断。**只认 `data.isError` 曾经把 1408 条真失败全判成 `false`**（实测真实落盘的主路径是 `data.message.isError`），所以判据统一收在 `resultIsError()` 一处，不要在解析里另写一套。
+
+**在会话行上按它排序时会出现一格值**（`.gt-session-sortval`，`工具失败率 0.0735` / en `tool fail rate 0.0735`，4 位补零）：**真实的 `0` 显示 `0.0000`**，`null` 时整格不渲染；`420px` 以下整格隐藏，机制同其它条件值格（见 `docs/ARCHITECTURE.md` 第 49 节与第 59 节）。
+
+**判定在 `partial` 下会抖、结论不抖**：8 秒预算下四次重跑，非 `null` 落在 **148 ~ 158**、其中 `=0` 的 **84 ~ 87** 个、`null` **42 ~ 52** 个、不同取值 **57 ~ 62** 种，max|ρ| 落在 **0.36 ~ 0.39**（`bytes`）、ρ(`toolCalls`) **0.17 ~ 0.19**，**四次都判 `sparse`**。最大失败率随新会话升到 **10.0% ~ 11.5%** —— 会话目录还在长，每次 `partial` 换一批样本，**这不是矛盾，是两次测量**。
+
+**汇总（脚本当前的 17 个键；2026-12-12 重跑，脚本键表 17 键、`jobDurationMs` 插在 `llmRetries` 与 `callGapCv` 之间）：`ok 8 / collinear 5 / sparse 3 / scale-collapse 0 / degenerate 0 / low-coverage 1`（这是**脚本当前键表**的结果；把第 18 个键 `toolFailRatio` 并入后是 `ok 8 / collinear 5 / sparse 4 / scale-collapse 0 / degenerate 0 / low-coverage 1` —— 它在脚本里还差一行，见下文「复跑前先对齐脚本的键表」）。** **另有一列独立汇总**：**`前 10 名判据：ok 15 / 重复 dense 2 / n/a 0`** —— 判 `dense` 的两个是 `callsPerTurn`（`8 / 10 = 80.0%`）与 `llmRetries`（`7 / 8 = 87.5%`），口径见下面「前 10 名判据」一段，**它不在下表的优先级链里**。**历史对照**：v1.72.0 那次 15 键重跑是 `ok 15 / dense 0`（2 位口径下是 `ok 14 / dense 1`，唯一命中项 `toolEvenness` 的 `7 / 10 = 70%`）；本次 17 键又出现 2 个 —— **`dense` 随样本与键数变，它只是观察，不是缺陷标签**。判定判据（写死在脚本里，按此顺序取第一个命中的）：
 
 | 判定 | 判据 |
 | --- | --- |
@@ -534,11 +561,11 @@ burn = Math.min(1000, Math.round(raw*10)) / 10        # 1 位小数；上限收�
 
 **优先级：`degenerate` > `scale-collapse` / `sparse` > `low-coverage` > `collinear` > `ok`** —— 取值太少必须第一个拦：`distinct === 1` 时众数占比必然 100%、`M+1` 必然 0，不先拦住就会被判成 `sparse`；众数分支只可能命中一种，报了 `scale-collapse` 就不必再报它的良性孪生；一个键既退化又共线时只报更根本的那个 —— 「自己不分档」比「和别人一样」更根本。
 
-**真实低频（`sparse`，不是刻度问题，什么都不用改）：`compactions`、`pressure`、`llmRetries`。**
+**真实低频（`sparse`，不是刻度问题，什么都不用改）：`compactions`、`pressure`、`llmRetries`、`toolFailRatio`。**
 
-**没有独立信息的键是 6 个**（`scale-collapse` + `degenerate` + `collinear` + `low-coverage` 的并集）：`burn` / `records` / `toolCalls` / `bytes` / `callsPerTurn`（共线）、`toolEvenness`（覆盖低）。**`compactions` / `pressure` 已经不在其中了** —— 它们现在是 `sparse`，真实低频是健康的分布，把它列进「没有独立信息」会让人去改一个本来没问题的键。**第 16 个键 `llmRetries` 同样不在其中**：它判 `sparse`（真实低频，`0` 占 95.0%），分布极集中这件事已经如实写在上面的实测里 —— **不因为「看起来几乎全是 0」就把它从选项里删掉，也不把它算进「没有独立信息」**。**第 17 个键 `jobDurationMs` 也不在其中**：判 `ok`（|ρ| = 0.74，没到 0.8 的线），覆盖率与取值数都健康 —— **它不进「没有独立信息」，也不该因为「看着像工具调用的近亲」被顺手删掉**。**`dense` 同样不在这个并集里**（它只是「前 10 名有重复取值」这个观察，不是缺陷标签，也不是删键的理由）。
+**没有独立信息的键是 6 个**（`scale-collapse` + `degenerate` + `collinear` + `low-coverage` 的并集）：`burn` / `records` / `toolCalls` / `bytes` / `callsPerTurn`（共线）、`toolEvenness`（覆盖低）。**`compactions` / `pressure` 已经不在其中了** —— 它们现在是 `sparse`，真实低频是健康的分布，把它列进「没有独立信息」会让人去改一个本来没问题的键。**第 16 个键 `llmRetries` 同样不在其中**：它判 `sparse`（真实低频，`0` 占 95.0%），分布极集中这件事已经如实写在上面的实测里 —— **不因为「看起来几乎全是 0」就把它从选项里删掉，也不把它算进「没有独立信息」**。**第 17 个键 `jobDurationMs` 也不在其中**：判 `ok`（|ρ| = 0.74，没到 0.8 的线），覆盖率与取值数都健康 —— **它不进「没有独立信息」，也不该因为「看着像工具调用的近亲」被顺手删掉**。**第 18 个键 `toolFailRatio` 同样不在其中**：判 `sparse`（真实低频，`0` 占 56.6%），分布偏斜这件事已经如实写在上面那段实测里 —— **不因为「大多数会话几乎不失败」就把它删掉，也不把它算进「没有独立信息」**（失败的会话正是「这一轮为什么卡住」的那批）。**`dense` 同样不在这个并集里**（它只是「前 10 名有重复取值」这个观察，不是缺陷标签，也不是删键的理由）。
 
-**复跑前先对齐脚本的键表。** `scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 与 `index.js` 的 `SESSION_SORT_KEYS` 是**两份手抄表**：17 键的顺序是 `… / callsPerTurn / llmRetries / jobDurationMs / callGapCv`，少一个键，脚本打出来就是 16 行、跟上面这张汇总对不上。`--self-test` 用的是内联 fixture（仍是 18 条），它**不会替你对齐**键表。
+**复跑前先对齐脚本的键表。** `scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 与 `index.js` 的 `SESSION_SORT_KEYS` 是**两份手抄表**：18 键的顺序是 `… / callsPerTurn / llmRetries / toolFailRatio / jobDurationMs / callGapCv`，但**本版脚本的 `SORT_KEYS` 仍是 17 个、没有 `toolFailRatio`** —— 本版实测重跑，它打出来只有 17 行，缺的正是第 18 个键，跟插件现有的 18 键对不上。`--self-test` 用的是内联 fixture（仍是 18 条），它**不会替你对齐**键表；补这个键不在文档的写范围，记在这里等代码侧跟进。
 
 **下拉框文案已经把这 6 个标出来了（v1.77.0）。** 之前 15 个选项长得一样重要，用户切来切去常常是在看同一份列表；现在文案里直接写「和谁排出同一份列表 / 谁排得完全不一样」。**只改文案，不动选项、不动顺序、不动渲染** —— `test/logic.mjs` 的 279 号断言要求下拉选项列表与 `SESSION_SORT_KEYS` 逐项相等且 `children` 严格等于 `STRINGS`，所以能改的位置只有那 12 条中英文案：
 
