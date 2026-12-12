@@ -2,6 +2,33 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.55.1] - 2026-12-12
+
+这一版修两个**只在真实浏览器里才看得见**的缺陷，都在排序控件（`<select>`）上：英文选项被 `max-width` 截掉 14px；按方向键换一次键，**焦点就丢了**，想按第二下必须重新点一次。
+
+### Added
+
+- **`test/logic.mjs` 新增 352–358 共 7 条静态契约断言**：select 上不再有原生 `disabled` / 有 `aria-disabled` / `onChange` 有 `sessLoading === true` 的提前 return 且取值逻辑逐字未改 / `max-width` 为 `100%` / **刷新按钮的 `disabled` 仍在（回归）** / v1.38.0 三条 `@container` 仍在（回归）/ 视觉态迁到 `[aria-disabled="true"]`。`EXTRA_TOTAL` 351 → **358**。
+
+### Changed
+
+- **英文选项不再被截断**：`.gt-sessions-sort` 的 `max-width:144px` → **`max-width:100%`**（按内容取自然宽 = 最长选项 + 内边距 + 边框 + 箭头，工具栏 `flex-wrap` 兜窄档）。实测英文 `Pressure ≈ Compactions` 自然宽 **158px**，改前 `rect=144 shortBy=14`，改后 `rect=158 shortBy=0`；680 / 560 / 470 / 400 / 300 五档侧栏宽下**全部 14 个选项都不截断**，工具栏与列表横向溢出均为 0。中文本来就不截断（最长 110px），**这是英文界面特有的缺陷**，且与侧栏宽度无关 —— 是上限设小了，不是窄屏问题。
+- **方向键换键后不再丢焦点**：select 的 `disabled: sessLoading === true` → **`'aria-disabled': sessLoading === true ? 'true' : 'false'`**，事件在 `onChange` 里自己拦。实测改前「按一次 `ArrowDown` → 请求发出 → `disabled` 变 true → `document.activeElement` 不再是 select」；改后请求在飞时 `aria-disabled='true'`、`disabled=false`、`focused=True`，请求期间再按一次**不会发出第二个请求**（2 → 2），请求结束后第三下正常换键（2 → 3）。**`disabled` 的初衷（防连点）是对的，但它会把元素移出 tab 序列并强制失焦 —— 用错了工具。**
+- **`aria-disabled` 不拦事件，所以要自己回拨**：`aria-disabled` 只是语义，原生 select 已经把这次按键的选项写进 DOM 了，直接 return 会让下拉框**显示一个「没生效」的键**（用户看到 `records`，实际还排着 `burn`）。因此提前 return 前把 `ev.target.value` 拨回真实选择（不触发 change）。
+- **`[aria-disabled="true"]` 承接原 `.gt-sessions-sort:disabled` 的 `opacity:.55`** —— 视觉态跟着语义走，不然禁用期间看不出状态。
+
+### Verified
+
+- `node test/logic.mjs` → `PASS 7/7` + `PASS extras 358/358`；`node test/apps-host.mjs` → 360 ok / 0 FAIL；`node test/fresh.mjs` → 31 ok。
+- `node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（2 条原有警告，与改前相同）；`node scripts/pii-scan.mjs` → `PII clean`。
+- 真实浏览器（受控 14 行 / 1680 视口 / 中英各 14 选项）：32 项断言全 PASS；库存探针 `probe_sort_ux.py` 原样重跑，改前 en 四档 `截断=True 差=14`、`焦点=False`，改后 `截断=False 差=0`、`焦点=True`。
+- **两次回退验证**：把 `aria-disabled` 改回 `disabled` → 焦点断言红 2 条（浏览器）+ 逻辑 352/353/354 红；把 `100%` 改回 `144px` → 截断断言红 5 条（en × 5 档）+ 逻辑 355 红。两次均还原并核对 sha256 一致。
+
+### 已知限制
+
+- **刷新按钮的 `disabled` 刻意没改**：`<button disabled>` 是标准做法且不失焦，断言 356 专门守着它没被一起改。
+- **`aria-disabled` 期间的回拨不触发 change**，所以如果外部代码在同一次请求里改了 `sessSort`，下拉框会显示外部那个值 —— 目前没有这种路径，但语义上是「拨回上一次已生效的值」。
+- **`max-width:100%` 依赖工具栏 `flex-wrap`**：极窄档（< 300px）下选项文字仍会被原生控件截断，这是浏览器的行为，不是 CSS 能解的。
 ## [1.55.0] - 2026-12-12
 
 这一版新增一个**排序维度** `callGapCv`（调用间隔波动，en `call gap variability`）：把所有 `tool/call` 按事件序号排好，取相邻间隔 `g[i] = seq[i+1] - seq[i]`，再算**总体标准差 ÷ 平均值**（3 位小数）。已发布的指标要么量总量、要么量水平、要么量走向 —— **没有一条回答「整体波动有多大」**：同样是「后半程更密」，一个会话机械地每 N 条调一次（CV 接近 0），一个忽而连发、忽而长歇（CV 大）。**它与 `callDensityTrend` 实测 ρ 只有 0.3153，是两条独立的轴。**
