@@ -13,7 +13,7 @@
  * 所以前端无法把任意命令塞进来执行。
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -330,14 +330,54 @@ const SHELL_META_RE = /[&|<>^%";$`\u0000-\u001f]/
 
 /** exe 型 target 的解析：
  *  - 绝对路径：不存在 → null（调用方报 400 missing-exe）；
- *  - 不含分隔符（node / code / notepad）：当 PATH 名原样交给 spawn，行为不变；
+ *  - 不含分隔符（node / code / notepad）：先探测它在不在 PATH 上（isOnPath），
+ *    在 → 原样交给 spawn（行为不变），不在 → null（调用方报 400 missing-exe）；
  *  - 相对但含分隔符（./x.exe、..\..\system32\calc.exe）：先按「真正会用的 cwd」解析成
  *    绝对路径再查存在性。改前这里完全放行：相对路径由**进程 CWD**决定，等于既能挑到
  *    意外目录里的 exe，失败时又只是一次静默的 spawn error（响应照样 200 ok）。 */
+/* ── 裸 PATH 名的存在性探测（2026-12-13）──────────────────────────────────────
+ * 缺陷：target 是不含分隔符的裸名（notepad / code / node）时 resolveExeTarget 原样放行，
+ * 完全不管它在不在 PATH 上。于是 apps.json 里名字写错一个字，spawn 的 ENOENT 被
+ * launchDetached 的 child.on('error') 吞掉，路由照样回 200 { ok: true } —— 客户端显示
+ * 「已启动」，实际什么都没发生。这是最糟的一类失败：用户看到成功，然后疑惑为什么没反应。
+ * 绝对路径与含分隔符的相对路径本来就有 existsSync 兜底（→ 400 missing-exe），只有裸名漏了。
+ *
+ * 探测方式：spawnSync + 系统自带的查询器 —— Windows 用 where.exe，POSIX 用 shell 内建的
+ * command -v（内建不依赖外部文件，所以必须 shell: true；which 在精简镜像里可能没有）。
+ * 代价是**同步阻塞**：每次都要新建一个进程把 PATH 扫一遍。本机（DSH 沙箱内、PATH 106 条）
+ * 实测稳态 160~190ms/次 —— 其中约 150ms 是这台机器「建一个进程」的固定开销（同一时刻裸
+ * cmd /c exit 146ms、node -e 0 89ms），where 自身扫 106 条 PATH 只占 20~25ms；
+ * command -v 是 shell 内建，POSIX 上只有一次 fork/exec，比这更快。
+ * 这只发生在用户点「启动」的那一下（不在渲染 / 轮询路径上），可以接受。
+ * 刻意**不缓存**结果：PATH 在进程运行期可以被改（装完软件刷新环境变量），
+ * 缓存一个 true 就会伪造出「启动成功」——
+ * 那正是本次要消灭的那类谎。
+ *
+ * 下面两种情况一律按「不在 PATH 上」处理（保守方向：宁可 400 说找不到，也不谎报成功）：
+ *   · 查询器本身不存在 / 抛错（极老的 Windows、精简镜像）—— try/catch 兜住；
+ *   · 名字里带 shell 元字符 —— 那种名字不可能真的通过 PATH 命中，却会被 sh -c 当成
+ *     命令拼接解释，所以不交给 shell。
+ * 注意 GITTREE_NO_OPEN 只拦 launchDetached 里**真的拉起**，探测发生在它之前，
+ * 所以单测环境（GITTREE_NO_OPEN=1）照样能测出 missing-exe。
+ */
+const PATH_NAME_RE = /^[A-Za-z0-9._+-]+$/
+
+function isOnPath(name) {
+  if (!PATH_NAME_RE.test(name)) return false
+  try {
+    const result = process.platform === 'win32'
+      ? spawnSync('where', [name], { stdio: 'ignore', windowsHide: true, timeout: 3000 })
+      : spawnSync('command', ['-v', name], { stdio: 'ignore', shell: true, timeout: 3000 })
+    return result.status === 0
+  } catch {
+    return false
+  }
+}
+
 function resolveExeTarget(target, base) {
   if (!target) return null
   if (isAbsolute(target)) return existsSync(target) ? target : null
-  if (!/[\\/]/.test(target)) return target
+  if (!/[\\/]/.test(target)) return isOnPath(target) ? target : null
   const abs = resolve(base || process.cwd(), target)
   return existsSync(abs) ? abs : null
 }

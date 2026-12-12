@@ -4448,6 +4448,21 @@
     return out;
   }
 
+  /* 「从磁盘补回的历史」那一组状态的复位值 = 各 useState 的初值。
+   * 换会话必须回到这里：diskNext 是当前会话的分页游标，留着上一个会话的 before 就会把 Host
+   * 问成空页 + hasMore=false，按钮永久变「磁盘历史已全部加载」—— 新会话于是静默看不到自己的
+   * 磁盘历史。单点定义：useState 初值与换会话复位对着同一份，避免两处漂移（自测钉住两边相等）。
+   * more=true 是「还有下一页」，dead/reason/incomplete 是「读不了 / 为什么 / 数据全不全」的初始结论。 */
+  const DISK_RESET = {
+    nodes: EMPTY,
+    next: null,
+    more: true,
+    dead: false,
+    reason: '',
+    incomplete: null,
+    olderDead: false,
+  };
+
   /* 行数护栏：从磁盘补回多少条，就按档位给多少行上限；到 3000 为止不再涨（再涨 DOM 会卡死）。 */
   function historyBudget(loadedCount) {
     const n = num(loadedCount, 0);
@@ -5451,6 +5466,23 @@
             if (demo) return;
             setCalls(readCalls(props.sessionId));
           }, [props.sessionId, demo]);
+          /* 「从磁盘补回的历史」跟着会话走：diskNodes / diskNext 是**当前会话**的分页，
+           * 换会话不复位就会把上一个会话的游标（before=<A 的 seq>）发到新会话上 —— Host 按 before
+           * 回空页 + hasMore=false，按钮于是永久变「磁盘历史已全部加载」，新会话静默看不到自己的
+           * 磁盘历史（实测：B 会话点「加载更早」发的是 A 的 before=3）。
+           * 依赖只有 sessionId，**故意不放 demo**：放进来后「演示」开关一关就会清掉本会话已加载的
+           * 磁盘历史（同一会话内的行为必须一个字节都不变）；挂载那一次是空转（复位值 = 各 useState 初值）。
+           * 也绝不放 diskNodes / diskNext：那会让「刚加载的这一页」自己把自己清掉，翻页当场就坏。 */
+          React.useEffect(function () {
+            if (demo) return;
+            setDiskNodes(DISK_RESET.nodes);
+            setDiskNext(DISK_RESET.next);
+            setDiskMore(DISK_RESET.more);
+            setDiskDead(DISK_RESET.dead);
+            setDiskReason(DISK_RESET.reason);
+            setDiskIncomplete(DISK_RESET.incomplete);
+            setOlderDead(DISK_RESET.olderDead);
+          }, [props.sessionId]);
 
           // 工具条清单：优先用 Host 的 apps.json，取不到就退回内置的四个
           React.useEffect(function () {
@@ -8654,6 +8686,8 @@
       missingKind: missingKind,
       mergeHistoryNodes: mergeHistoryNodes,
       historyBudget: historyBudget,
+      // 换会话时「从磁盘补回的历史」复位到的那一组值（= 各 useState 初值），自测直接打
+      DISK_RESET: DISK_RESET,
       nodeTailSig: nodeTailSig,
       outlineSignature: outlineSignature,
       callsSignature: callsSignature,

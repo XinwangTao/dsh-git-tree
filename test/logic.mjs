@@ -1164,7 +1164,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 407; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线） */
+const EXTRA_TOTAL = 411; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -7872,6 +7872,120 @@ testExtra('407 接线：incomplete 按三态读入（缺失≠false），空树�
   // ⑦ 不新增 CSS 类：提示都复用现有 .gt-preview-note / .gt-history-hint / .gt-empty
   assert.strictEqual(src.indexOf('.gt-incomplete'), -1, '发明了新的 CSS 类');
   assert.ok(src.indexOf("'gt-history-hint'") >= 0 && src.indexOf("'gt-preview-note'") >= 0);
+});
+
+/* 408 「磁盘历史」复位常量 = 各 useState 初值：换会话复位绝不能把初值写反（more=true 是「还有下一页」） */
+testExtra('408 DISK_RESET 与 diskNodes/diskNext/diskMore/diskDead/diskReason/diskIncomplete/olderDead 的 useState 初值逐项相同', () => {
+  const R = X.DISK_RESET;
+  assert.ok(R && typeof R === 'object' && !Array.isArray(R), '没有 DISK_RESET（换会话复位没有单点定义）');
+  assert.ok(Array.isArray(R.nodes), 'DISK_RESET.nodes 应为数组');
+  assert.strictEqual(R.nodes.length, 0, 'diskNodes 复位值必须是空');
+  assert.strictEqual(R.next, null, 'diskNext 复位值必须是 null（不是 0 / undefined）');
+  assert.strictEqual(R.more, true, 'diskMore 初值是 true（还有下一页），复位写成 false 会让按钮一上线就永久禁用');
+  assert.strictEqual(R.dead, false, 'diskDead 复位值必须是 false');
+  assert.strictEqual(R.reason, '', 'diskReason 复位值必须是空串');
+  assert.strictEqual(R.incomplete, null, 'diskIncomplete 复位值必须是 null（老 Host「不知道」，不是 false）');
+  assert.strictEqual(R.olderDead, false, 'olderDead 复位值必须是 false');
+  // 与源码里的 useState 初值逐项对齐：两边漂移（改一边不改另一边）= 换会话后状态不对
+  assert.ok(/const diskNodesState = React\.useState\(EMPTY\);\n\s*const diskNodes = diskNodesState\[0\];/.test(src), 'diskNodes 初值不再是 EMPTY');
+  assert.ok(/const diskNextState = React\.useState\(null\);/.test(src), 'diskNext 初值不再是 null');
+  assert.ok(/const diskMoreState = React\.useState\(true\);/.test(src), 'diskMore 初值不再是 true');
+  assert.ok(/const diskDeadState = React\.useState\(false\);/.test(src), 'diskDead 初值不再是 false');
+  assert.ok(/const diskReasonState = React\.useState\(''\);/.test(src), 'diskReason 初值不再是空串');
+  assert.ok(/const diskIncompleteState = React\.useState\(null\);/.test(src), 'diskIncomplete 初值不再是 null');
+  assert.ok(/const olderDeadState = React\.useState\(false\);/.test(src), 'olderDead 初值不再是 false');
+  // 定义了没人用 = 换会话照样不复位（旧代码就是这种情况）
+  assert.ok(src.indexOf('setDiskNodes(DISK_RESET.nodes);') > 0, 'DISK_RESET 只是定义了，复位根本没接上');
+});
+
+/* 409 换会话复位：A 加载两页磁盘历史（带游标与终态）→ 切到 B，7 个状态全回初值，提示条随之消失 */
+testExtra('409 换会话复位：A 加载两页磁盘历史后切到 B，diskNodes/游标/终态全回初值，「已加载 N 条」不再出现', () => {
+  // A 会话：第一页（seq 9,10，nextBefore=9）→ 第二页（seq 7，hasMore=false = 加载到底）
+  const pageA1 = [{ kind: 'tool-result', seq: 9 }, { kind: 'tool-result', seq: 10 }];
+  const pageA2 = [{ kind: 'tool-result', seq: 7 }];
+  const a = {
+    nodes: X.mergeHistoryNodes(X.DISK_RESET.nodes, pageA1.slice()),
+    next: 9,
+    more: true,
+    dead: false,
+    reason: '',
+    incomplete: null,
+    olderDead: false,
+  };
+  a.nodes = X.mergeHistoryNodes(a.nodes, pageA2.slice());
+  a.next = 7;
+  a.more = false;          // 这一页回 hasMore=false：A 已加载到底
+  a.olderDead = true;      // A 点过「加载更早」并且没涨行
+  assert.strictEqual(a.nodes.length, 3, '前置：A 应先有 3 条磁盘节点');
+  assert.strictEqual(a.more, false, '前置：A 应加载到底');
+  // 切到 B：复位 effect 逐项套用 DISK_RESET（与源码里 7 个 setter 同序）
+  const b = {
+    nodes: X.DISK_RESET.nodes,
+    next: X.DISK_RESET.next,
+    more: X.DISK_RESET.more,
+    dead: X.DISK_RESET.dead,
+    reason: X.DISK_RESET.reason,
+    incomplete: X.DISK_RESET.incomplete,
+    olderDead: X.DISK_RESET.olderDead,
+  };
+  assert.strictEqual(b.nodes.length, 0, 'B 会话还挂着 A 的磁盘节点（跨会话污染）');
+  assert.strictEqual(b.next, null, 'B 会话还留着 A 的游标 —— 下一次请求会发 A 的 before');
+  assert.strictEqual(b.more, true, 'B 会话的「还能翻页」没恢复，按钮会被永久禁用');
+  assert.strictEqual(b.dead, false, 'B 会话还带着 A 的「读不了」结论，按钮会隐藏');
+  assert.strictEqual(b.reason, '', 'B 会话还带着 A 的失败理由');
+  assert.strictEqual(b.incomplete, null, 'B 会话还带着 A 的「数据不全」结论');
+  assert.strictEqual(b.olderDead, false, 'B 会话还带着 A 的「翻不动」终态');
+  // 上屏后果 ①：「已加载 N 条」只在 diskNodes.length > 0 时渲染 → 复位后消失
+  assert.ok(/diskNodes\.length > 0\s*\n\s*\? h\('span', \{\s*\n\s*className: 'gt-history-hint-count',/.test(src),
+    '「已加载 N 条」的显隐条件不再是 diskNodes.length > 0');
+  assert.strictEqual(b.nodes.length > 0, false, '复位后提示条仍会出现');
+  // 上屏后果 ②：下一次「加载更早」的 URL 里 before 只由 diskNext 决定 → 复位后一定没有 before
+  assert.ok(/\+ \(diskNext === null \|\| diskNext === undefined \? '' : '&before=' \+ encodeURIComponent\(String\(diskNext\)\)\)/.test(src),
+    'before 参数不再只由 diskNext 决定（复位后仍可能发出别处的游标）');
+  // 触发条件：这 7 个值必须真的在 sessionId 变化时套用（旧代码一段都没有 → 本条在旧代码上红）
+  assert.ok(/setOlderDead\(DISK_RESET\.olderDead\);\s*\n\s*\}, \[props\.sessionId\]\);/.test(src),
+    '复位没挂在 props.sessionId 上，换会话根本不会触发');
+});
+
+/* 410 接线：复位必须真的挂在 props.sessionId 上、7 个 setter 一个不少、依赖里不许出现分页状态 */
+testExtra('410 接线：复位 effect 依赖正好是 [props.sessionId]，7 个 setter 全用 DISK_RESET，demo 跳过，依赖里没有分页状态', () => {
+  assert.strictEqual(src.split('setDiskNodes(DISK_RESET.nodes);').length - 1, 1, '复位 effect 不存在或重复');
+  const start = src.indexOf('setDiskNodes(DISK_RESET.nodes);');
+  const open = src.lastIndexOf('React.useEffect(function () {', start);
+  assert.ok(open >= 0, '复位没有写在 effect 里（换会话时根本不会触发）');
+  assert.ok(/if \(demo\) return;/.test(src.slice(open, start)), 'demo 模式没有跳过（参考 calls 那条 effect 的规矩）');
+  const depsStart = src.indexOf('}, [', start);
+  const deps = src.slice(depsStart, src.indexOf(']);', depsStart) + 3);
+  assert.strictEqual(deps, '}, [props.sessionId]);', '复位 effect 的依赖必须正好是 [props.sessionId]，实际: ' + deps.replace(/\s+/g, ' '));
+  ['setDiskNext(DISK_RESET.next)', 'setDiskMore(DISK_RESET.more)', 'setDiskDead(DISK_RESET.dead)',
+    'setDiskReason(DISK_RESET.reason)', 'setDiskIncomplete(DISK_RESET.incomplete)', 'setOlderDead(DISK_RESET.olderDead)']
+    .forEach((call) => { assert.ok(src.indexOf(call) >= 0, '复位漏了一项: ' + call); });
+  // 复位区间里不许碰分页状态：它们一旦进依赖，「刚加载的这一页」会自己把自己清掉，翻页当场坏
+  const span = src.slice(start, depsStart);
+  ['diskNodes', 'diskNext', 'diskMore', 'diskLoading', 'previewPage'].forEach((bad) => {
+    assert.strictEqual(span.indexOf(bad), -1, '复位把加载中的状态也带进来了（' + bad + '）');
+  });
+  // 也别把预计要清的 previewPage 混进来（那是另一个会话的隔离机制，本切片不动它）
+  assert.strictEqual(src.split('setPreviewPage(DISK_RESET').length - 1, 0, '预览翻页状态被并进了磁盘复位');
+});
+
+/* 411 同会话内行为不变（最重要的防回归）：连加载两页仍纯合并、游标跟最后一页、复位不插进来 */
+testExtra('411 同会话两页：合并结果逐字不变（seq 升序 + 同 seq 留先来的那份），空页不清空，复位不会打断翻页', () => {
+  const first = X.mergeHistoryNodes([], [
+    { kind: 'tool-result', seq: 9, name: 'a' },
+    { kind: 'tool-result', seq: 11, name: 'b' },
+  ]);
+  const laterCopy = { kind: 'tool-result', seq: 9, name: 'later-page-copy' };
+  const second = X.mergeHistoryNodes(first, [laterCopy, { kind: 'tool-result', seq: 5, name: 'c' }]);
+  assert.strictEqual(second.length, 3, '两页合并后应只有 3 条（同 seq 不许重复）');
+  assert.strictEqual(second.map((n) => n.seq).join(','), '5,9,11', '合并后的顺序 / 去重变了: ' + second.map((n) => n.seq).join(','));
+  assert.strictEqual(second[1].name, 'a', '同 seq 应保留先来的那份（翻页不许把已显示的节点换掉）');
+  assert.strictEqual(X.mergeHistoryNodes(second, []).length, 3, '空页把已加载的节点清掉了');
+  // 加载路径本身没被改：仍然是「并进 prev」，不是整份替换
+  assert.ok(/setDiskNodes\(function \(prev\) \{ return mergeHistoryNodes\(prev, page\); \}\);/.test(src), '磁盘加载不再是合并（被改成整份替换了）');
+  // 游标 / 终态仍按「最后一页」推进：数字才记，拿不到就置 null（与升级前逐字相同）
+  assert.ok(/if \(typeof nb === 'number' && isFinite\(nb\)\) setDiskNext\(nb\);\s*\n\s*else setDiskNext\(null\);/.test(src), 'nextBefore 的推进语义被改了');
+  assert.ok(/setDiskMore\(data\.hasMore === true && typeof nb === 'number' && isFinite\(nb\)\);/.test(src), 'hasMore 的判定被改了');
 });
 
 if (extraFailures.length) {

@@ -481,6 +481,49 @@ ok('launch：PATH 名（不含分隔符的 exe target）仍放行 → 200',
   pathNameExe.status === 200 && pathNameExe.body.ok === true,
   'status=' + pathNameExe.status + ' ' + JSON.stringify(pathNameExe.body))
 
+// ── launch 的安全边界③：裸 PATH 名不存在时必须报错，不能静默 200 ───────────────
+/* 改前：resolveExeTarget 对「不含分隔符的 target」直接原样放行，从不问它在不在 PATH 上。
+ * 于是 apps.json 里名字写错一个字 → spawn 的 ENOENT 被 launchDetached 的
+ * child.on('error') 吞掉 → 路由照样回 200 { ok: true }，客户端显示「已启动」，
+ * 实际什么都没发生 —— 这是最糟的一类失败（用户看到成功，然后疑惑为什么没反应）。
+ * 绝对路径 / 含分隔符的相对路径本来就有 existsSync 兜底，只有裸名漏了（见 index.js 的 isOnPath）。
+ * 这里经**真实路由**钉住三种情况，并确认 GITTREE_NO_OPEN=1 下探测照样生效
+ * （那个开关只拦 launchDetached 里真的拉起，探测在它之前）。 */
+const PATH_EXE_FIXTURE = {
+  apps: [
+    fixtureApp('bare-missing', 'Bare missing', 'exe', 'definitely-not-a-real-exe-xyz'),
+    // node 一定在 PATH 上：测试自己就是 node 跑的
+    fixtureApp('bare-present', 'Bare present', 'exe', 'node'),
+    // 名字里的 shell 元字符不该被交给 sh 解释（否则探测本身成了注入点）
+    fixtureApp('bare-metachar', 'Bare metachar', 'exe', 'node;echo pwned'),
+    fixtureApp('abs-missing', 'Abs missing', 'exe', join(FIXTURE_DIR, 'no-such-exe-xyz.exe')),
+  ],
+}
+writeFileSync(CONFIG, JSON.stringify(PATH_EXE_FIXTURE, null, 2) + '\n', 'utf8')
+try {
+  const bareMissing = await call('/git-tree/launch', { method: 'POST', body: { id: 'bare-missing' } })
+  ok('launch：裸 PATH 名不在 PATH 上 → 400 missing-exe（不许静默 200）',
+    bareMissing.status === 400 && bareMissing.body.code === 'missing-exe',
+    'status=' + bareMissing.status + ' ' + JSON.stringify(bareMissing.body))
+
+  const barePresent = await call('/git-tree/launch', { method: 'POST', body: { id: 'bare-present' } })
+  ok('launch：裸 PATH 名在 PATH 上（node）→ 200（探测不能误杀正常条目）',
+    barePresent.status === 200 && barePresent.body.ok === true,
+    'status=' + barePresent.status + ' ' + JSON.stringify(barePresent.body))
+
+  const bareMetachar = await call('/git-tree/launch', { method: 'POST', body: { id: 'bare-metachar' } })
+  ok('launch：裸名里的 shell 元字符不交给 sh 解释 → 400 missing-exe',
+    bareMetachar.status === 400 && bareMetachar.body.code === 'missing-exe',
+    'status=' + bareMetachar.status + ' ' + JSON.stringify(bareMetachar.body))
+
+  const absMissing = await call('/git-tree/launch', { method: 'POST', body: { id: 'abs-missing' } })
+  ok('launch：绝对路径不存在 → 400 missing-exe（既有兜底没被这次改动碰坏）',
+    absMissing.status === 400 && absMissing.body.code === 'missing-exe',
+    'status=' + absMissing.status + ' ' + JSON.stringify(absMissing.body))
+} finally {
+  writeFileSync(CONFIG, JSON.stringify(FIXTURE, null, 2) + '\n', 'utf8')
+}
+
 
 // ── 新增：apps.example.json 存在 + /health + 回退 + 缓存按路径失效 ──
 
