@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 372;
+const EXTRA_TOTAL = 379;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6763,6 +6763,139 @@ testExtra('372 搜索没命中说「没有匹配」，不搜索/缺省仍说「�
     '目录都不存在时「没有匹配」也是假话');
   assert.strictEqual(X.sessionsEmptyNotice({ missing: 2 }, 'zh', true).kind, 'missing',
     '读不到的目录不该被说成「没有匹配」');
+});
+
+/* ===== 373–379 排序选择持久化（v1.58.0）=====
+ * 缺陷：会话排序的初始值硬编码 'burn'，14 个键里选了第 10 个（callGapCv），一刷新就回到
+ * burn —— 而语言 / 视图 / 密集 / 关注泳道 / 跟随 全都记得住，排序是唯一「选了就丢」的偏好。
+ * 修法照 view.v1：另开 dsh-git-tree:sort.v1，值用 { key, at } 信封，只认 SESSION_SORT_KEYS。
+ * 为什么不塞进 prefs：readPrefs 的五个字段被本文件 7/8 号用例 deepEqual 到字段级，且
+ * normalizePrefs 是个白名单 —— 未知字段读回来就被丢掉（下面 379 号现场证明），
+ * 往里加 sort 要么破坏老形状，要么得改白名单，两头都不划算。 */
+
+/** 假 storage：Map 背书，可按需让 getItem 抛错。 */
+function fakeStorage(initial, throwOnGet) {
+  const map = new Map(Object.entries(initial || {}));
+  return {
+    getItem(k) {
+      if (throwOnGet) throw new Error('denied');
+      return map.has(k) ? map.get(k) : null;
+    },
+    setItem(k, v) { map.set(k, String(v)); },
+  };
+}
+const SORT_STORE_KEY = X.SORT_STORAGE_KEY;
+
+/* 373 存了合法键 → 读回同一个键（全 14 个都过一遍；现场那个键是 callGapCv） */
+testExtra('373 存了合法排序键 → readSortKey 读回同一个键', () => {
+  assert.strictEqual(X.DEFAULT_SESS_SORT, 'burn', '默认排序键必须还是 burn');
+  assert.strictEqual(SORT_STORE_KEY, 'dsh-git-tree:sort.v1');
+  X.SESSION_SORT_KEYS.forEach((key) => {
+    const s = fakeStorage({ [SORT_STORE_KEY]: JSON.stringify({ key: key, at: 1 }) });
+    assert.strictEqual(X.readSortKey(s), key, key + ' 没读回来');
+  });
+  // 现场：缺陷里用户选的就是列表最后一个键
+  assert.strictEqual(X.SESSION_SORT_KEYS[X.SESSION_SORT_KEYS.length - 1], 'callGapCv');
+  assert.strictEqual(X.readSortKey(fakeStorage({ [SORT_STORE_KEY]: JSON.stringify({ key: 'callGapCv' }) })), 'callGapCv');
+});
+
+/* 374 非法键（hacked / 空串 / 老键名 / 非字符串 / 非信封）→ burn，不报错 */
+testExtra('374 非法排序键 → 回落 burn（hacked / 空串 / 老键名 toolDiversity / 非字符串）', () => {
+  const badKeys = ['hacked', '', 'toolDiversity', 'BURN', ' burn', 'burn ', 42, null, true, {}, ['burn']];
+  badKeys.forEach((v) => {
+    const s = fakeStorage({ [SORT_STORE_KEY]: JSON.stringify({ key: v }) });
+    assert.strictEqual(X.readSortKey(s), 'burn', '坏值应回落 burn: ' + JSON.stringify(v));
+  });
+  // 不是 { key } 信封的 JSON：数组 / 标量 / null / 裸字符串，一律当没存过
+  ['[]', '["burn"]', '"callGapCv"', '42', 'true', 'null'].forEach((raw) => {
+    assert.strictEqual(X.readSortKey(fakeStorage({ [SORT_STORE_KEY]: raw })), 'burn', '非信封 JSON 应回落: ' + raw);
+  });
+});
+
+/* 375 没存过 / storage 缺失 → burn；不串读别的键 */
+testExtra('375 没存过 / storage 缺失 → burn（且不串读视图键）', () => {
+  assert.strictEqual(X.readSortKey(fakeStorage({})), 'burn');
+  assert.strictEqual(X.readSortKey(null), 'burn');
+  assert.strictEqual(X.readSortKey(undefined), 'burn');
+  assert.strictEqual(X.readSortKey({}), 'burn', '没有 getItem 也得回落，不许抛');
+  assert.strictEqual(X.readSortKey(fakeStorage({ [SORT_STORE_KEY]: '' })), 'burn');
+  assert.strictEqual(X.readSortKey(fakeStorage({ 'dsh-git-tree:view.v1': 'sessions' })), 'burn');
+  assert.strictEqual(X.readSortKey(fakeStorage({ 'dsh-git-tree:prefs': JSON.stringify({ lang: 'en' }) })), 'burn');
+});
+
+/* 376 getItem 抛错 / 返回非字符串 → burn，不抛异常 */
+testExtra('376 getItem 抛错 → burn 且不抛异常', () => {
+  const thrown = fakeStorage({}, true);
+  assert.doesNotThrow(() => X.readSortKey(thrown));
+  assert.strictEqual(X.readSortKey(thrown), 'burn');
+  assert.strictEqual(X.readSortKey({ getItem() { throw new Error('SecurityError: denied'); } }), 'burn');
+  // 隐私模式里的怪返回值（数字 / 对象 / undefined）同样回落，不 String() 硬拼
+  assert.strictEqual(X.readSortKey({ getItem: () => 42 }), 'burn');
+  assert.strictEqual(X.readSortKey({ getItem: () => ({ key: 'callGapCv' }) }), 'burn');
+  assert.strictEqual(X.readSortKey({ getItem: () => undefined }), 'burn');
+});
+
+/* 377 坏 JSON（半截 / 乱码）→ burn，不抛异常 */
+testExtra('377 坏 JSON → burn', () => {
+  ['{', '{"key":', 'not json', '{"key":"callGapCv"', '{{}}', '{]'].forEach((raw) => {
+    assert.doesNotThrow(() => X.readSortKey(fakeStorage({ [SORT_STORE_KEY]: raw })));
+    assert.strictEqual(X.readSortKey(fakeStorage({ [SORT_STORE_KEY]: raw })), 'burn', '坏 JSON 应回落 burn: ' + raw);
+  });
+});
+
+/* 378 写入后立刻读回一致；坏键不落盘；storage 抛错不抛 */
+testExtra('378 writeSortKey → readSortKey 往返一致，坏键不落盘', () => {
+  const s = fakeStorage({});
+  X.writeSortKey(s, 'callGapCv');
+  assert.strictEqual(X.readSortKey(s), 'callGapCv');
+  const parsed = JSON.parse(s.getItem(SORT_STORE_KEY));
+  assert.strictEqual(parsed.key, 'callGapCv');
+  assert.strictEqual(typeof parsed.at, 'number', '信封要带 at（与 sessions.v1 一致）');
+  // 换一个键立刻一致：不是只认第一次写入
+  X.writeSortKey(s, 'mtime');
+  assert.strictEqual(X.readSortKey(s), 'mtime');
+  // 坏键不覆盖已存的选择；没存过时坏键也写不进去
+  X.writeSortKey(s, 'hacked');
+  assert.strictEqual(X.readSortKey(s), 'mtime', '坏键不该覆盖已存的选择');
+  const empty = fakeStorage({});
+  X.writeSortKey(empty, 'hacked');
+  assert.strictEqual(empty.getItem(SORT_STORE_KEY), null, '坏键不该被写进去');
+  // storage 缺失 / 抛错：静默，不抛
+  assert.doesNotThrow(() => X.writeSortKey(null, 'burn'));
+  assert.doesNotThrow(() => X.writeSortKey(undefined, 'burn'));
+  assert.doesNotThrow(() => X.writeSortKey({ getItem: () => null }, 'burn'));
+  assert.doesNotThrow(() => X.writeSortKey({ setItem() { throw new Error('quota'); } }, 'mtime'));
+});
+
+/* 379 回归：readPrefs / readViewKey 行为不变；排序读写真的接在组件上，且不是每渲染都写 */
+testExtra('379 回归：readPrefs/readViewKey 不变，排序读写接线正确（值变了才写）', () => {
+  // prefs 白名单会把未知字段丢掉 —— 这正是「不把 sort 塞进 prefs」的现场证据
+  const prefs = X.readPrefs({ getItem: () => JSON.stringify({ lang: 'en', dense: true, sort: 'callGapCv' }) });
+  assert.deepEqual(prefs, { lang: 'en', dense: true, follow: true, focusLane: null, recentOnly: false });
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(prefs, 'sort'), false, 'readPrefs 不该多出 sort 字段');
+  assert.strictEqual(X.readViewKey({ getItem: () => 'sessions' }), 'sessions');
+  assert.strictEqual(X.readViewKey({ getItem: () => 'bogus' }), null);
+  // 两个键互不干扰，也不与 prefs 同键
+  const s = fakeStorage({});
+  X.writeSortKey(s, 'callGapCv');
+  X.writeViewKey(s, 'sessions');
+  assert.strictEqual(X.readSortKey(s), 'callGapCv');
+  assert.strictEqual(X.readViewKey(s), 'sessions');
+  assert.notStrictEqual(X.SORT_STORAGE_KEY, X.VIEW_STORAGE_KEY);
+  assert.notStrictEqual(X.SORT_STORAGE_KEY, 'dsh-git-tree:prefs');
+  // 组件接线：初始 state 读 storage（不再硬编码 'burn'）
+  assert.strictEqual(/const sessSortState = React\.useState\('burn'\)/.test(src), false,
+    '排序初始值仍硬编码 burn');
+  assert.ok(src.indexOf('React.useState(function () { return readSortKey(prefsStorage()); })') >= 0,
+    '初始 state 没有读 readSortKey');
+  // 写回只有一处，且挂在依赖 [sessSort] 的 effect 上（不是每渲染都写；首帧跳过）
+  assert.strictEqual((src.match(/writeSortKey\(/g) || []).length, 2, 'writeSortKey 应只有定义 + 1 个调用点');
+  assert.ok(/const sortReadyRef = React\.useRef\(false\);/.test(src), '缺少首帧跳过的就绪 ref');
+  assert.ok(/React\.useEffect\(function \(\) \{[\s\S]{0,220}writeSortKey\(prefsStorage\(\), sessSort\);\s*\n\s*\}, \[sessSort\]\);/.test(src),
+    '排序写回没有挂在依赖 [sessSort] 的 effect 上（要么没写，要么每渲染都写）');
+  // 取值归一化仍是原来那一个表达式（持久化不许在 onChange 里另立一套口径）
+  assert.ok(src.indexOf("setSessSort(isSessionSortKey(next) ? next : 'burn')") >= 0,
+    'onChange 的取值逻辑被改成了另一套口径');
 });
 
 if (extraFailures.length) {

@@ -821,6 +821,40 @@
     } catch (err) { /* 隐私模式写不进去就算了 */ }
   }
 
+  /* ===== 排序选择的本地记忆（v1.58.0）=====
+   * 缺陷：排序的初始值硬编码 'burn'，14 个排序键里选第 10 个，一刷新就回到 burn ——
+   * 而语言 / 视图 / 密集 / 关注泳道 / 跟随 全都记得住，排序是唯一「选了就丢」的偏好。
+   * 为什么**不塞进 prefs**：readPrefs 的返回形状（五个字段）被自测逐字断言（deepEqual 到
+   * 字段级），往 normalizePrefs 里加 sort 会直接让「readPrefs 行为不变」这条回归变红，
+   * 也会让每个老调用点读到一份形状变了的偏好对象。所以照 view.v1 的做法另开一个键。
+   * 值用 JSON 信封 { key, at }（不是裸字符串）：裸字符串分不清「没存过」与「存了个坏值」，
+   * 而这里要求读到未知键（hacked / 老版本残留键名）必须回落 burn 且不报错。
+   * 只落盘 SESSION_SORT_KEYS 里的键：坏值不许被写进去固化下来。 */
+  const SORT_STORAGE_KEY = 'dsh-git-tree:sort.v1';
+  const DEFAULT_SESS_SORT = 'burn';
+
+  /** 读排序选择：没存过 / 坏 JSON / 值不是合法键 / storage 抛错 → 一律 burn，绝不抛。 */
+  function readSortKey(storage) {
+    try {
+      if (!storage || typeof storage.getItem !== 'function') return DEFAULT_SESS_SORT;
+      const raw = storage.getItem(SORT_STORAGE_KEY);
+      if (typeof raw !== 'string' || !raw) return DEFAULT_SESS_SORT;
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return DEFAULT_SESS_SORT;
+      return typeof data.key === 'string' && isSessionSortKey(data.key) ? data.key : DEFAULT_SESS_SORT;
+    } catch (err) {
+      return DEFAULT_SESS_SORT;
+    }
+  }
+
+  function writeSortKey(storage, key) {
+    try {
+      if (!storage || typeof storage.setItem !== 'function') return;
+      if (!isSessionSortKey(key)) return;
+      storage.setItem(SORT_STORAGE_KEY, JSON.stringify({ key: key, at: Date.now() }));
+    } catch (err) { /* 隐私模式写不进去就算了 */ }
+  }
+
   /** 读会话列表缓存：坏 JSON / 形状不对 / storage 抛错，一律当没有（返回 null）。 */
   function readSessionsCache(storage) {
     try {
@@ -4865,7 +4899,9 @@
           const sessInfoState = React.useState(null);
           const sessInfo = sessInfoState[0];
           const setSessInfo = sessInfoState[1];
-          const sessSortState = React.useState('burn');
+          /* 排序选择的初始值：读上次存的（没存过 / 坏值 / storage 抛错 → burn）。
+           * 原来硬编码 'burn'，用户选了第 10 个键一刷新就丢（见 readSortKey 上面的注释）。 */
+          const sessSortState = React.useState(function () { return readSortKey(prefsStorage()); });
           const sessSort = sessSortState[0];
           const setSessSort = sessSortState[1];
           const sessLoadingState = React.useState(false);
@@ -5111,6 +5147,18 @@
               lang: lang, dense: dense, follow: follow, focusLane: focusLane, recentOnly: recentOnly,
             });
           }, [lang, dense, follow, focusLane, recentOnly]);
+
+          /* 排序选择写回（v1.58.0）：依赖只有 sessSort，所以**只在排序真的变了**时写一次；
+           * 首次挂载跳过 —— 那一刻的值本来就是从 storage 读回来的，再写一遍是空转。
+           * 写失败（隐私模式 / 配额满）由 writeSortKey 自己吞掉，不影响界面。 */
+          const sortReadyRef = React.useRef(false);
+          React.useEffect(function () {
+            if (!sortReadyRef.current) {
+              sortReadyRef.current = true;
+              return;
+            }
+            writeSortKey(prefsStorage(), sessSort);
+          }, [sessSort]);
 
           // 本机调用记录跟着会话走
           React.useEffect(function () {
@@ -8384,6 +8432,11 @@
       BURN_COLORS: BURN_COLORS,
       readViewKey: readViewKey,
       writeViewKey: writeViewKey,
+      // 排序选择的本地记忆（v1.58.0）：接受假 storage 的纯函数，自测直接打
+      readSortKey: readSortKey,
+      writeSortKey: writeSortKey,
+      SORT_STORAGE_KEY: SORT_STORAGE_KEY,
+      DEFAULT_SESS_SORT: DEFAULT_SESS_SORT,
       readSessionsCache: readSessionsCache,
       writeSessionsCache: writeSessionsCache,
       VIEW_STORAGE_KEY: VIEW_STORAGE_KEY,
