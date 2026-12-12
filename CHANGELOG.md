@@ -2,6 +2,37 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.70.0] - 2026-12-12
+
+**诊断本身也会误诊。** `scripts/audit-sort-keys.mjs` 原来用 `degenerate = modeShare > 50 || distinct < 3` 一把抓，把两种完全不同的病判成同一个 —— v1.66.0 的 `burn`（众数约 59%，121 个不同的原始分被取整压进同一格，**真缺陷**）与 v1.69.0 的 `compactions`（众数 95.5% ~ 96%，192 个会话真的从没压缩过，**真实分布**）都被它叫成 `degenerate`，两轮各误导一次。本版把这一档拆成 **`scale-collapse`**（报警，要改刻度）与 **`sparse`**（不报警，什么都不用改），判据只有一条：**看众数紧邻的 `M+1` 还有没有人**。
+
+### Added
+
+- **新档位 `scale-collapse` 与 `sparse`**：众数占比 > 50% 时不再一律判 `degenerate`，而是看 `count(M+1)/count(M)` —— `>= 0.05` 判 `scale-collapse`（刻度塌缩），`< 0.05` 判 `sparse`（真实低频）。`degenerate` 保留原义（取值数 < 3）。
+- **`--self-test` 从 5 条变 8 条**：原 5 条重编号，新增三条 —— ① 众数 60%、`M+1` 比值 0.5 → `scale-collapse`（且不报 `collinear`）；② 众数 80%、`M+1` 计数 0 → `sparse`，且**不进**「没有独立信息」的集合；③ 众数 1.5（小数）→ `M+1` 判据标 `n/a`，不误判成 `sparse` / `scale-collapse`。
+- **`docs/ARCHITECTURE.md` 新增第 73 节**「旁边那个值还有没有人」：三个论点（为什么看 `M+1` / 为什么不能只看众数占比 / 这个判据自己也会漏报）与一条可复用判断。
+
+### Changed
+
+- **汇总从此是重跑出来的实测值**：15 个键 → `ok 7 / collinear 5 / sparse 2 / scale-collapse 0 / degenerate 0 / low-coverage 1`。`compactions` / `pressure` 从 `degenerate` 改判 **`sparse`**（众数 0、`count(M)` 192、`count(M+1)` 0、比值 0.0000）；`burn` 从 `degenerate` 改判 **`collinear`**（众数 9.0%，v1.68.0 修好刻度后不再退化）。
+- **「没有独立信息的键」从 8 个变 6 个**：`burn` / `records` / `toolCalls` / `bytes` / `callsPerTurn`（共线）、`toolEvenness`（覆盖低）。`compactions` / `pressure` **出列** —— `sparse` 是健康分布，把它算进「没有独立信息」会让人去改一个本来没问题的键。
+- **优先级重排**：`degenerate` > `scale-collapse` / `sparse` > `low-coverage` > `collinear` > `ok`。取值太少必须第一个拦：`distinct === 1` 时众数占比必然 100%、`M+1` 必然 0，不先拦住就会把它判成 `sparse`。
+- **`docs/APPS.md` 的判据表 / 汇总行 / 优先级 / 自检条数 / 「没有独立信息」名单全部对齐**；`compactions` / `pressure` 那段实测证据（`compactions = 1` 的会话是 0 个）**保留**，口径从「脚本仍会判 `degenerate`，这是它的已知局限」改成「现在脚本也这么判了」。v1.69.0 已知限制第 3 条因此作废 —— 那句描述的是 1.69.0 的脚本状态，**没有回改历史条目**。
+
+### Verified
+
+- `node scripts/pii-scan.mjs` → `PII clean`，exit 0（新增文字里没有盘符路径、用户目录、token）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，六类全 PASS、0 警告，exit 0（正文里未发布的版本一律写「本版」，不写高于 `package.json` 的版本号）。
+- `node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空引用 0，exit 0（「第 73 节」有定义）。
+- `node -e` 四条自检：本段 `### Added` / `### Changed` / `### Verified` 三节齐；`docs/ARCHITECTURE.md` 含「旁边那个值还有没有人」；`docs/APPS.md` 的汇总行含 `sparse 2` 且旧的「三退化」汇总已消失；`docs/APPS.md` 的「没有独立信息的键」是 6 个，且 `compactions` / `pressure` 不在名单里。
+- **没有跑 `npm test`、也没有跑 `test/*.mjs`**：本任务只改文档；`scripts/audit-sort-keys.mjs` 的改动由另一条任务负责，测试链结果不在这里断言。
+
+### 已知限制
+
+1. **`sparse` 不报警** —— 它是真实低频，不需要改；但**「真实低频」也可能掩盖「这个维度根本不重要」**，脚本不做这个判断。
+2. **只连着看 `M+1`**，步长不是 1 的塌缩测不出来（按 0.1 取整、按 10 取整的情形）；这是**故意的取舍**：宁可漏报，不要误报。
+3. **众数不是整数时判据标 `n/a`** —— 这类指标（`mtime` / `bytes` / 各比值指标）**完全不经过这条判据**，它们的判定只来自覆盖率与相关系数。
+
 ## [1.69.0] - 2026-12-12
 
 **这一版没有一行代码改动，它是一次「否决」。** v1.68.0 修掉 `burn` 的刻度塌缩之后，同一个问题又被问了一遍：`compactions` 与 `pressure` 的众数同样在 **95.5% 以上**，是不是同一种病？**实测答案：不是。** 这两个指标一个字符都不改 —— 结论是「不需要改」。
