@@ -2196,6 +2196,18 @@ async function scanSessions(root) {
   list.sort((a, b) => (b.mtime - a.mtime) || a.id.localeCompare(b.id))
   const total = list.length
   const truncated = total > SESSIONS_LIMIT
+  /* 扫描窗口**固定** SESSIONS_LIMIT 行，不跟请求的 limit / offset 走 —— 这是契约，不是欠优化。
+   * 最直觉的「优化」（按 limit 取前几条再 enrich）会同时改坏三件事：
+   *   ① 排序键全都要测完才有值：只测 limit 条，就没有「谁最烧」的依据，
+   *      limit=1 会退化成「mtime 最新那条」而不是 burn 最高那条；
+   *   ② burn 的分母是**本窗口里三项各自的最大值**（见 burnMap）：窗口一缩分母就缩，
+   *      每个会话的 burn 都跟着变形（只剩一条时恒等于 100）；
+   *   ③ scanned / statsMissing / partial 描述「盘上有多少统计量可用」，也按这个窗口算，
+   *      与「这次要发几行」无关 —— 窗口一缩它们就跟着缩水，等于谎报「统计更全 / 更缺」。
+   * limit / offset 只在最后一刻切片（见 /sessions 的 page）。要让它变快，只能降低窗口里
+   * **单个会话的测量成本**（或提高 SESSIONS_CONCURRENCY），不能减少窗口的行数。
+   * 实测（本机 1247 个会话目录 / 窗口 200 / 冷缓存）：limit=1 与 limit=200 都是 ~6.1s ——
+   * 同价不是 bug，是「limit=1 的答案同样需要测完 200 行」的必然结果。 */
   const top = list.slice(0, SESSIONS_LIMIT)
   /* 即使本机没有 zstd 也要跑 enrich：纯 .jsonl 会话本来就不需要解压，照样能统计。
    * 含 .zstd 的会话由 measureSession 自己降级为 null，partial 仍会如实为 true。 */

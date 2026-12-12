@@ -814,6 +814,38 @@ ok('limit=1 时那条的 burn 仍是 100（分母不随 limit 缩小）',
   && (one.body.sessions || [])[0].id === 'burn-big',
   JSON.stringify(one.body.sessions && one.body.sessions[0]))
 
+// 61b) 扫描窗口固定 200：limit 只在最后切片，不缩小统计窗口
+/* 回归护栏（这次唯一该钉住的东西）。最直觉的「优化」是让扫描量跟着 limit 走
+ * （list.slice(0, limit) 再 enrich），它会同时改坏三件事：
+ *   ① burn 的分母是窗口内三项各自的最大值 —— 窗口一缩分母就缩，每个会话的 burn 都变形；
+ *   ② scanned / statsMissing / partial 描述「盘上有多少统计量可用」，也会跟着缩水；
+ *   ③ 按统计键排序时 limit=1 只能返回「mtime 最新那条」，而不是「烧得最凶那条」。
+ * 所以窗口必须恒为 SESSIONS_LIMIT，limit 只决定发几行。下面 5 条在「按 limit 缩窗口」
+ * 的实现下会红；在「窗口恒定」的实现下必须全绿。 */
+const lim50 = await call('/git-tree/sessions?limit=50')
+const oneRow = (one.body.sessions || [])[0] || {}
+ok('limit=1 只回 1 行，且这行的统计是真算出来的（statsReady=true、records=10 而非 null）',
+  (one.body.sessions || []).length === 1 && oneRow.statsReady === true && oneRow.records === 10,
+  JSON.stringify({ n: (one.body.sessions || []).length, id: oneRow.id, records: oneRow.records, statsReady: oneRow.statsReady }))
+ok('limit=1 的那行是 burn 最高那行（不是 mtime 最新那行）：id=burn-big 且 burn=100',
+  oneRow.id === 'burn-big' && oneRow.burn === 100,
+  JSON.stringify({ id: oneRow.id, burn: oneRow.burn }))
+ok('扫描窗口不随 limit 缩：limit=1 / 2 / 50 / 200 的 scanned 恒为 4（= 整份清单）',
+  [one, limited, lim50].every(r => r.body.scanned === 4) && bd.scanned === 4,
+  JSON.stringify({ one: one.body.scanned, two: limited.body.scanned, fifty: lim50.body.scanned, full: bd.scanned }))
+/* 四个「整份清单」口径的数：只取 body（bd 本身就是 body，其余是 {status,body}） */
+const tallyOf = (body) => ({
+  total: body.total, truncated: body.truncated, partial: body.partial, statsMissing: body.statsMissing,
+})
+const tallyFull = tallyOf(bd)
+ok('total / truncated / partial / statsMissing 四个数不随 limit 变化（1 / 2 / 50 / 200 逐一比对）',
+  [one, limited, lim50].every(r => JSON.stringify(tallyOf(r.body)) === JSON.stringify(tallyFull)),
+  JSON.stringify({ full: tallyFull, one: tallyOf(one.body), two: tallyOf(limited.body), fifty: tallyOf(lim50.body) }))
+const sameInFull = (bd.sessions || []).find(s => s.id === oneRow.id)
+ok('同一会话在 limit=1 与 limit=200 里逐字段相同（limit 不改任何统计值、burn 分母不缩）',
+  Boolean(sameInFull) && JSON.stringify(sameInFull) === JSON.stringify(oneRow),
+  JSON.stringify({ one: oneRow, full: sameInFull }))
+
 // 62) q：标题与 id 的不区分大小写子串匹配，空串 = 不过滤
 const qTitle = await call('/git-tree/sessions?q=name')
 ok('q 命中标题且大小写不敏感（name ↔ NAME）',
