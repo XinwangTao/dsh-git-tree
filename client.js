@@ -4293,8 +4293,17 @@
     '.gt-sessions-bar { flex:0 0 auto; display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:5px 10px; border-bottom:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.08)); container-type:inline-size; }',
     '.gt-sessions-head { font-weight:600; font-size:11.5px; }',
     '.gt-sessions-sort-label { color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; }',
-    '.gt-sessions-sort { flex:0 0 auto; max-width:144px; padding:1px 4px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); background: var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06)); color: inherit; font: inherit; font-size:11px; }',
-    '.gt-sessions-sort:disabled { opacity:.55; }',
+    /* 宽度上限别再写死像素（v1.55.1）。144px 是照中文文案量的，但英文最长选项
+       「Pressure ≈ Compactions」的自然宽是 158px —— headless Chromium / 1680 视口实测，
+       680 / 560 / 470 / 400 四档侧栏宽下都恒定截掉 14px（与侧栏宽无关 = 上限设小了，不是窄屏问题）。
+       改成「按内容取自然宽、用 100% 封顶」：<select> 的 width:auto 就是最长选项 + 内边距 + 边框 + 箭头，
+       实测中文 140px（Chromium 给 <select> 的默认下限）、英文 158px，两种语言都完整显示；
+       撑破工具栏的风险由 .gt-sessions-bar 的 flex-wrap（v1.40.0）+ 这里的 100% 封顶兜住。
+       test/logic.mjs 355 是这条的哨兵。 */
+    '.gt-sessions-sort { flex:0 0 auto; max-width:100%; padding:1px 4px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.1)); background: var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06)); color: inherit; font: inherit; font-size:11px; }',
+    /* 请求中的视觉态跟着 aria-disabled 走（不再是 :disabled）：下拉框不再真禁用，
+       但「这次请求还在跑」仍要看得出来。test/logic.mjs 358 是这条的哨兵。 */
+    '.gt-sessions-sort[aria-disabled="true"] { opacity:.55; }',
     '.gt-sessions-count { margin-left:auto; color: var(--dsw-alias-label-tertiary,#8b919c); font-size:10.5px; white-space:nowrap; }',
     /* container-type:inline-size：侧栏宽是用户拖的，不是视口宽 —— 降级规则必须按「本容器有多宽」判断，
        只有 @media 时把侧栏拖到 400px（视口还是 1680）不会有任何降级，整行溢出 143px（v1.27.0 没修完的那半）。
@@ -7122,10 +7131,19 @@
                 'aria-label': tt('sessionsSortLabel'),
                 title: tt('sessionsSortLabel'),
                 value: sessSort,
-                // 请求中禁用：防连点（一次点击只发一次请求）
-                disabled: sessLoading === true,
+                /* 请求中**不再用原生 disabled**（v1.55.1）：disabled 会把 select 移出 tab 序列并
+                 * 强制失焦 —— 实测按一次 ArrowDown 换键 → 请求发出 → disabled 变 true → 焦点没了，
+                 * 想按第二下必须重新点一次（键盘不可用）。这里只播报语义状态，事件在 onChange 里自己拦：
+                 * 「一次点击只发一次请求」的目的由下面的提前 return 保证，不靠夺焦。 */
+                'aria-disabled': sessLoading === true ? 'true' : 'false',
                 onChange: function (ev) {
                   const next = ev && ev.target ? ev.target.value : '';
+                  if (sessLoading === true) {
+                    /* aria-disabled 只是语义、不拦事件：原生 select 已经把这次按键的选项写进 DOM 了，
+                     * 直接 return 会让下拉框显示一个「没生效」的键 —— 拨回真实选择（不触发 change）。 */
+                    if (ev && ev.target) ev.target.value = sessSort;
+                    return;
+                  }
                   setSessSort(isSessionSortKey(next) ? next : 'burn');
                 },
               }, SESSION_SORT_KEYS.map(function (k) {

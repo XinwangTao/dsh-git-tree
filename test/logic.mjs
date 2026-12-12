@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 351;
+const EXTRA_TOTAL = 358;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6406,6 +6406,106 @@ testExtra('351 callGapCv：排序键/文案/值格/悬停说明四处齐备且�
   // 值格真的出格
   assert.strictEqual(X.sessionSortKeyValueText({ callGapCv: 0.408 }, 'callGapCv', 'zh'),
     '调用间隔波动 0.408');
+});
+
+/* ===== 352~358 会话排序下拉：英文选项不被截断 + 方向键不失焦（v1.55.1）=========
+ * 两个都是真实浏览器（headless Chromium / 1680 视口 / 受控 14 行数据）量出来的缺陷：
+ *  1) CSS max-width:144px 是照中文量的。英文最长选项「Pressure ≈ Compactions」自然宽 158px，
+ *     680 / 560 / 470 / 400 四档侧栏宽下**都**恒定截掉 14px —— 与侧栏宽无关 = 上限设小了。
+ *  2) <select> 用 disabled 防连点是拿错工具：disabled 会把元素移出 tab 序列并强制失焦，
+ *     按一次 ArrowDown 换键 → 请求发出 → 焦点消失 → 想按第二下必须重新点一次。
+ * 修法：宽度按内容自适应（100% 封顶，窄档交给工具栏的 flex-wrap）；禁用语义改用 aria-disabled，
+ * 请求在 onChange 里提前 return 拦掉 —— 「一次点击只发一次请求」仍然成立。只改 <select>，
+ * 同一工具栏里的刷新按钮**保持原生 disabled**（356 守这条）。
+ */
+
+/** 取出 <select data-gt="sessions-sort"> 的属性对象源码（到选项列表 .map 之前）。 */
+function sortSelectAttrs() {
+  const at = src.indexOf("'data-gt': 'sessions-sort'");
+  if (at < 0) throw new Error('找不到排序下拉的 data-gt 标记');
+  const start = src.lastIndexOf("h('select'", at);
+  const end = src.indexOf('}, SESSION_SORT_KEYS.map(', at);
+  if (start < 0 || end < 0) throw new Error('找不到排序下拉属性对象的边界');
+  return src.slice(start, end);
+}
+
+/** 取出 <select> 的 onChange 处理函数源码。 */
+function sortOnChangeBody() {
+  const at = src.indexOf("'data-gt': 'sessions-sort'");
+  const start = src.indexOf('onChange:', at);
+  const end = src.indexOf('}, SESSION_SORT_KEYS.map(', at);
+  if (start < 0 || end < 0) throw new Error('找不到排序下拉 onChange');
+  return src.slice(start, end);
+}
+
+/* 352 原生 disabled 必须从 select 上消失（照 295-300 / 319-324 的静态契约写法） */
+testExtra('352 排序下拉不再用原生 disabled（它会强制失焦，键盘按第二下要重新点）', () => {
+  const attrs = sortSelectAttrs();
+  assert.strictEqual(/[^-\w'"]disabled\s*:/.test(attrs), false,
+    '排序下拉还在用原生 disabled —— 它会夺焦：' + (attrs.match(/disabled\s*:[^\n]*/) || [''])[0]);
+  assert.strictEqual(/disabled:\s*sessLoading/.test(attrs), false, '仍然是 disabled: sessLoading');
+});
+
+/* 353 语义禁用走 aria-disabled */
+testExtra('353 排序下拉用 aria-disabled 表达「请求中」（播报状态、不夺焦）', () => {
+  const attrs = sortSelectAttrs();
+  assert.ok(attrs.indexOf("'aria-disabled': sessLoading === true ? 'true' : 'false'") >= 0,
+    '缺 aria-disabled（或取值不是布尔字符串三元）: ' + attrs.slice(0, 320));
+});
+
+/* 354 aria-disabled 不拦事件：防连点必须由 onChange 的提前 return 兜住 */
+testExtra('354 onChange 里请求中提前 return（防连点不靠夺焦，取值逻辑一字未改）', () => {
+  const body = sortOnChangeBody();
+  assert.ok(/if\s*\(\s*sessLoading === true\s*\)\s*\{/.test(body),
+    'onChange 里没有 sessLoading 的提前判断: ' + body);
+  assert.ok(/return;/.test(body), 'onChange 里没有提前 return（一次点击会发两次请求）');
+  assert.ok(/ev\.target\.value = sessSort/.test(body),
+    '被拦下的那次按键没有把控件拨回 sessSort —— 下拉框会显示一个没生效的键');
+  // 取值逻辑是唯一真源，不许跟着这次改动变
+  assert.ok(src.indexOf("setSessSort(isSessionSortKey(next) ? next : 'burn')") >= 0,
+    "取值逻辑被改了：setSessSort(isSessionSortKey(next) ? next : 'burn') 不见了");
+});
+
+/* 355 宽度上限：不再是 144px，改成按内容自适应 + 100% 封顶 */
+testExtra('355 排序下拉宽度上限不再是写死的 144px（英文最长选项自然宽 158px）', () => {
+  const bodies = cssRuleBodies('.gt-sessions-sort');
+  assert.ok(bodies.length >= 1, '找不到 .gt-sessions-sort 规则块');
+  const joined = bodies.join(' | ');
+  assert.strictEqual(/max-width\s*:\s*144px/.test(joined), false,
+    'max-width 仍是 144px —— 英文选项会被截掉 14px: ' + joined);
+  assert.ok(bodies.some((b) => /(?:^|;|\s)max-width\s*:\s*100%\s*(?:;|$)/.test(b)),
+    'max-width 不是 100%（按内容自适应）: ' + joined);
+  assert.ok(/(?:^|;|\s)flex\s*:\s*0 0 auto\s*(?:;|$)/.test(joined),
+    'flex:0 0 auto 被改成可收缩了 —— 窄档下会被压窄再截断: ' + joined);
+});
+
+/* 356 回归：只改了下拉，刷新按钮的原生 disabled 不许被动 */
+testExtra('356 回归：刷新按钮仍用原生 disabled（只改了下拉，不殃及按钮）', () => {
+  const at = src.indexOf("'data-gt': 'sessions-refresh'");
+  assert.ok(at > 0, '找不到刷新按钮');
+  const start = src.lastIndexOf("h('button'", at);
+  const end = src.indexOf("}, sessLoading ? tt('sessionsLoading')", at);
+  const region = src.slice(start, end > 0 ? end : at + 600);
+  assert.ok(/disabled:\s*sessLoading === true/.test(region),
+    '刷新按钮丢了 disabled: sessLoading（防连点在按钮上是对的，不该改）: ' + region);
+  assert.strictEqual(/aria-disabled/.test(region), false, '刷新按钮不该有 aria-disabled（它没被改）');
+});
+
+/* 357 回归：v1.38.0 的三条 @container 降级规则逐字仍在 */
+testExtra('357 回归：v1.38.0 的三条 @container 逐字仍在（放宽宽度没波及降级档）', () => {
+  [
+    '@container (max-width: 620px) { .gt-session-trend { display:none; } }',
+    '@container (max-width: 560px) { .gt-session-evenness { display:none; } }',
+    '@container (max-width: 500px) { .gt-session-meta, .gt-session-time { display:none; } }',
+  ].forEach((r) => assert.ok(src.includes(r), 'v1.38.0 的容器查询被删/被改写：' + r));
+});
+
+/* 358 请求中的视觉态跟着 aria-disabled 走，不再是 :disabled 的僵尸规则 */
+testExtra('358 请求中视觉态迁到 [aria-disabled="true"]（:disabled 规则已无意义）', () => {
+  assert.ok(src.includes('.gt-sessions-sort[aria-disabled="true"] { opacity:.55; }'),
+    '缺 aria-disabled 的暗化规则 —— 请求中看不出「正在跑」');
+  assert.strictEqual(src.includes('.gt-sessions-sort:disabled {'), false,
+    ':disabled 规则成了僵尸（select 不会再 disabled），留着会误导');
 });
 
 if (extraFailures.length) {
