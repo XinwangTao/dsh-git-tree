@@ -2,6 +2,37 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.56.0] - 2026-12-12
+
+这一版修一个**只在 1/14 的排序键上发作**的缺陷：会话列表的计数后缀 `sessNullCount` 只数 `s.burn` 是不是有限数，却摆在「当前排序」那句话的后面。用户按 `toolEvenness` 排序时，该键为 `null` 的行沉到末尾，**后缀一个字都没有** —— 它们就在列表最后，界面却什么也没说。
+
+### Added
+
+- **`client.js` 新增三个纯函数**：`sessSortValueMissing(session, key)`（该会话在这个排序键下有没有值）、`sessSortMissingCount(list, key)`（当前键下排不出来的行数）、`sessUncountedSuffix(nullCount, sortKey, lang)`（拼后缀，返回空串 = 整句不出现）。三者都从 `sessionSortValue` 出发，与 `sortSessions` 的沉底判据**同一个来源**。
+- **新文案 `sessionsUncountedSort`**：zh `{n} 个排不出来（这个指标对它们不适用）` / en `{n} not ranked (the metric does not apply to them)`。原来的 `sessionsUncountedNote`（zh `其中 {n} 个未统计` / en `{n} not measured`）逐字保留，继续只喂 `burn` 口径。
+- **新计数 `sessBurnNullCount = sessSortMissingCount(sessVisible, 'burn')`**：只服务「统计只覆盖最近 n 个会话」那条预算说明，与排序键无关。
+
+### Changed
+
+- **计数改为跟着当前排序键走**：`sessNullCount` 从「`filter` 里判 `s.burn` 为有限数」改成 `sessSortMissingCount(sessVisible, sessSort)`；后缀由 `sessUncountedSuffix` 一处决定，计数元素仍是 `data-gt="sessions-count"`，**DOM 层级未变**。
+- **两个计数并存，因为它们说的不是一件事**：「排不出来」= 这一维对这条会话不适用（行还在、`burn` 也有值）；「未统计」= Host 没算出统计。**把它们合成一个数，就是在重演原缺陷。**
+- **文案只描述，不评价**：`排不出来` 说的是「这一维无值」，不是「这个会话差」；`未统计` 说的是 Host 的覆盖范围，不是排序结果。
+- **只改客户端计数**：Host 侧 `publicSession` 的字段口径未变；`index.js` / `scripts/*` / `package.json` / `README.md` / `docs/APPS.md` 一行未动（无 API 变化）。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`（扫描 40 个文件，0 条命中），exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据全 PASS，`RESULT=passed`（失败 0 条 / 警告 0 条），exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 62 节后重跑仍全绿）。
+- 结构自检：`[1.56.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含「一个数字可以同时说两件事」（两条 `node -e`，各 exit 0）。
+- **只读核对实现，不改代码**：`sessSortValueMissing` / `sessSortMissingCount` / `sessUncountedSuffix` 的判空顺序、`key === 'burn'` 的兜底分支、`data-gt="sessions-count"` 都写在 `client.js`，本版只按它们改文档。
+- **不在本节验证范围内**：client 365（+7，断言编号 359–365）、四场景真浏览器实测、以及「回退后 361/362 变红」都是**实现方声明的数字**，本节不代为背书；**按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`**。
+
+### 已知限制
+
+- **两个计数并存**：`toolEvenness` 这类键可能同时出现「排不出来」与「未统计」两条后缀 —— 它们说的是两件事，不是文案重复。
+- **`mtime` / `bytes` 永不 null**，所以按它们排序时永远不显示后缀 —— 这是对的，不是遗漏。
+- **本版只修客户端计数**：Host 侧 `publicSession` 的字段口径未变，换别的客户端读同一份响应时仍要靠自己判空。
 ## [1.55.1] - 2026-12-12
 
 这一版修两个**只在真实浏览器里才看得见**的缺陷，都在排序控件（`<select>`）上：英文选项被 `max-width` 截掉 14px；按方向键换一次键，**焦点就丢了**，想按第二下必须重新点一次。
