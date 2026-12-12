@@ -2,6 +2,37 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.59.0] - 2026-12-12
+
+这一版把**一条早就算得出来、却始终没接上界面的数**接进列表：`callsPerTurn`（每轮调用几次工具）从 v1.22.0 起只在 `/stats` 的 handler 里现算 —— `/sessions` 清单没有这个字段，排序键里也没有它，**能看、不能排**。本版把它挪进 `measureSession` 那一趟已经存在的流式扫描，两个端点从此读同一个值，并成为第 15 个排序键。
+
+### Added
+
+- **`/sessions` 清单新增 `callsPerTurn`**（1 位小数）：由 `measureSession` 那一趟扫描顺手算出（`callsPerTurnOf(calls, turns.count)`），不额外解压、不额外读盘。
+- **`SESSION_SORT_KEYS` 14 → 15**：`callsPerTurn` **插在 `callGapCv` 之前**（不是追加到末尾 —— 末尾那一格是 373 号用例的历史锚点，追加会打红一条不相干的断言）。
+- **条件值格接入第 6 个键**：`sessionSortKeyValueText` 的 `callsPerTurn` 分支 + `callsPerTurnCellText`（`0` 是有效观测，必须显示 `0.0`）；`SESSION_SORT_VALUE_NOTES` 同步补一条悬停说明。
+- **文案**：排序项 zh `每轮调用次数` / en `calls per turn`；值格 zh `每轮 {value} 次调用` / en `{value} calls/turn`。
+
+### Changed
+
+- **`callsPerTurn` 的计算位置**：`/stats` handler 里现算 → `measureSession` 扫描内算好，`/stats` 改读同一份值（**不再现算** —— 两套口径会随 `turns` 的取法漂移）。
+- **排序下拉里的位置**：因为插在 `callGapCv` 之前（而不是追加到末尾），下拉框里的顺序与「新键在最后」的直觉不同 —— 这是刻意的，理由见 Added 第二条。
+- **本版只改文档**：`client.js` / `index.js` / `test/*` / `scripts/*` / `package.json` / `README.md` 一行未动，**API 形状以上游实现为准**。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据全 PASS、`RESULT=passed`，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空 0，exit 0（新增第 65 节后重跑仍全绿）。
+- 结构自检：`[1.59.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/APPS.md` 含 `callsPerTurn` 且不再出现「共 14 个」；`docs/ARCHITECTURE.md` 含「九个候选，只活下来一个」（三条 `node -e`，各 exit 0）。
+- **不在本节验证范围内**：host 368 ok / client 383 断言、20 个真实会话的跨端点逐字比对、两次回退验证，都是**实现方声明的数字**，本节不代为背书；**按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`**。
+
+### 已知限制
+
+- **可配对回合数为 0 时是 `null`，不是 0**：分母不存在就不给比值；有回合、但这几轮里一次工具都没调，才是真实的 `0.0`。
+- **它原来只在 `/stats` 有，现在两个端点都有**：老版本客户端读 `/sessions` 拿不到这个字段（缺失 → 整格不渲染，不显示「每轮 0 次」）。
+- **`callsPerTurn` 插在 `callGapCv` 之前**（不是末尾），排序下拉里的顺序因此变化 —— 只影响位置，不影响排序语义。
+
 ## [1.58.0] - 2026-12-12
 
 这一版修一个**唯一「选了就丢」的偏好**：会话列表的排序状态 `sessSortState` 初始值硬编码成 `'burn'`，不读 storage。真实浏览器实测选了第 10 个排序键 `callGapCv`，刷新后回到 `burn` —— 而**同一轮里的语言（`en`）刷新前后都还是 `en`**、切视图也保得住。**语言能持久化、排序不能，说明机制本身是好的，只是排序没接进去。** 14 个排序键，用户选了哪个都可能一刷新就丢。
