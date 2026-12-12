@@ -2,6 +2,36 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.60.0] - 2026-12-12
+
+这一版修一个**只错在数字上**的 bug：`mapRecords` 的十个分支各产出一个节点，九个写 `totalRecords += 1` 加 `push(node)`，**只有「扫描结束时仍未配对的 `tool/call`」那个兜底循环只写了 `nodes.push(node)`**。于是每有一个残留的未配对调用，`totalRecords` 就比真实节点数少 1 —— 实测一个 22751 条记录的会话翻完全部页拿到 5524 个节点，接口却报 5523。数据一条没丢，错的是那个用来告诉客户端「总共有多少」的数字。
+
+### Added
+
+- **一条自洽性断言**：`limit=1` 翻完全部页，累计节点数必须等于 `totalRecords`。它把「翻页能拿到的」与「声称有的」绑在一起，任一侧漏计都会红 —— 不需要人肉算出正确答案。
+- **回退验证**：去掉补的那一行，同一批断言里 4 条变红（`test exit=1`），说明这条不变量真的咬得住。
+- **5 个大会话的抽查**：改前 1/5 的会话两侧不等，改后 0/5 不等；其余 4 个本来精确一致，因为它们的 `tool/call` 全部配对成功，没走到兜底分支。
+
+### Changed
+
+- **`mapRecords` 的兜底循环**：补一行 `totalRecords += 1`，并把 `nodes.push` 改成 `push()` —— 与另外九处**同一形状**，计数不再有第二种写法。
+- **为什么用 `push()` 是安全的**：`push` 内部判 `typeof node.seq === 'number'`，而进入 `calls` 的唯一入口是上方 `typeof record.seq === 'number'` 的闸门（`seq` 为 `null` 就 `continue`），且 `JSON.parse` 产不出 `NaN` / `Infinity` —— 所以「计了数却没入数组」这条反向风险不成立。
+- **本版只改文档**：`client.js` / `index.js` / `test/*` / `scripts/*` / `package.json` / `README.md` / `docs/APPS.md` 一行未动；API 形状与字段名不变，变的只是那个数字更准。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据全 PASS、`RESULT=passed`，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → 悬空 0，exit 0（新增第 66 节后重跑仍全绿）。
+- 结构自检：`[1.60.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含「九处都对，第十处漏了」（三条 `node -e`，各 exit 0）。
+- **不在本节验证范围内**：host 375 ok / 0 FAIL（368 → +7）、5 个大会话的跨端点比对、两次回退验证，都是**实现方声明的数字**，本节不代为背书；**按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`**。
+
+### 已知限制
+
+- **修正的是计数，不是数据**：那个兜底节点一直存在（翻页能拿到），只是没被计入 `totalRecords` —— 升级不会补出任何新记录。
+- **只有「扫描结束时仍有未配对 `tool/call`」的会话受影响**：实测 5 个大会话里只有 1 个；其余会话的 `totalRecords` 本来就准。
+- **历史会话的 `totalRecords` 会因此变大**：这是修正，不是回归 —— 数字变了，返回的节点集合不变。
+
 ## [1.59.0] - 2026-12-12
 
 这一版把**一条早就算得出来、却始终没接上界面的数**接进列表：`callsPerTurn`（每轮调用几次工具）从 v1.22.0 起只在 `/stats` 的 handler 里现算 —— `/sessions` 清单没有这个字段，排序键里也没有它，**能看、不能排**。本版把它挪进 `measureSession` 那一趟已经存在的流式扫描，两个端点从此读同一个值，并成为第 15 个排序键。
