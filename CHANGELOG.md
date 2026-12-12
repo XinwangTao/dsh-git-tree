@@ -2,6 +2,40 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.73.0] - 2026-12-12
+
+**上一版的诊断是错的，这一版把它改回来。** v1.72.0 加了一条「前 10 名判据」，把 `toolEvenness`（`7 / 10 = 70%`）判成 `crowded`，并写了「处方是提高精度」。**这个诊断站不住：** 实测 `toolEvennessOf` 返回的是未取整的 `double`（`[99, 1]` → `0.0807931359`；2 位 / 3 位 / 4 位分别是 `0.08` / `0.081` / `0.0808`），**原始精度完全够**。真实原因在别处 —— 前 10 名的 `toolCalls` 是 `8, 27, 50, 46, 34, 28, 36, 34, 43, 45`，**这些会话总共只调用了 8~50 次工具**，工具种类分布在小样本下高度相似，**它们的原始 entropy 值本来就几乎相同**。`0.82` 与 `0.82` 之间没有差别是真的：差别不存在，不是刻度太粗；提高精度只会把连续值显示成 `0.8153` / `0.8201`，那是噪声，不是信息。本版因此把 `crowded` 降级为 **`dense`**：中性词，只说「前 N 名有重复取值」，不报警，措辞里删掉「要提精度」。
+
+### Added
+
+- **`--self-test` 从 11 条变 12 条**：⑫ 钉住「`dense` 只是观察」—— 复用 ⑨ 的 fixture（陪跑键换成打散后的 `1..20`，否则两个键会先判 `collinear`，`redundant` 里出现该键就不再是 `dense` 造成的了），断言它出现在 `summary.dense` 里、**不**进 `summary.redundant`（没有独立信息）的并集、且 `verdict` 仍是 `ok`。
+
+### Changed
+
+- **`crowded` 改名为 `dense`，语义从「缺陷」降为「中性观察」**：`topVerdict` 仍是三档 —— `ok`（`ratio >= 0.9`）/ `dense`（`ratio < 0.9`）/ `n/a`（有值样本 < 10），但 `dense` 不再暗示任何一种处方。
+- **汇总行改写**：独立汇总变成 `前 10 名判据：ok 14 / 重复 dense 1 / n/a 0`；明细行是 `前 10 名重复（dense，仅供参考，不是缺陷）：1 个 → toolEvenness（70.0%）` —— **「不是缺陷」四个字是这一段的核心，它必须出现在输出里**。
+- **`--help` 与表格下方的判据说明**：删掉「前几名挤在一起，排序读不出差别，要提精度」，改成「`ratio < 0.9` 记为 `dense`：前 10 名有重复取值」，并补上**为什么不能只靠本脚本下结论** —— 要区分「取整压平」与「本来就相同」，需要未取整的原始值，而本脚本只读 `/sessions`（已取整），拿不到；小样本下不同会话的原始值可能本来就相同，任何精度都分不开。所以 `dense` 只作参考，不报警。
+- **JSON 字段随语义改名**：`summary.crowded` → `summary.dense`，`criteria.topCrowdedRatio` → `criteria.topDenseRatio`，`criteria.topRule` 的措辞同步；`ok` / `n/a` 两档与 `topDistinct` / `topCap` / `topRatio` / `topWhy` 四个字段一个字没改。
+- **阈值常量 `TOP_CROWDED_RATIO` 改名 `TOP_DENSE_RATIO`**（值仍是 `0.9`）：本次真实数据里 `pressure` 是 `9 / 9 = 100%`，文件头与 `--help` 里原来写的 `8 / 8` 一并订正成本次实测值。
+- **不改任何指标精度**：`toolEvenness` 仍是 2 位小数；`index.js` / `client.js` / `test/*` / `docs/*` / `package.json` 一个字节都没动。
+
+### Verified
+
+- `node --check scripts/audit-sort-keys.mjs` → 无输出，exit 0。
+- `node scripts/audit-sort-keys.mjs --self-test` → `12/12 通过`，exit 0（⑨ 的期望值由 `crowded` 改成 `dense`；⑩ `cap` 生效与 ⑪ 样本不足 `n/a` 两条未动）。
+- `node scripts/audit-sort-keys.mjs` → exit 0；`toolEvenness` 的 `前10判定` 是 `dense`（`7 / 10 = 0.7000`）、`pressure` 是 `ok`（`9 / 9 = 1.0000`）；汇总明细为 `前 10 名重复（dense，仅供参考，不是缺陷）：1 个 → toolEvenness（70.0%）`。
+- `node scripts/audit-sort-keys.mjs --help` → exit 0，输出里含 `dense` 与「不一定是缺陷」。
+- `node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- `npm run changelog:pre-tag` → FAIL 层全过，exit 0。
+- **回退验证**：把 `topSpread` 里的 `'dense'` 改回旧的报警词后，`--self-test` 变 `10/12`、exit 1（⑨ 与 ⑫ 两条红）；用备份还原（**没有用 `git checkout`**）并核对 `sha256` 与备份一致，再跑回 `12/12`。
+- **没有跑 `npm test`、也没有跑 `test/*.mjs`**：本版只改 `scripts/audit-sort-keys.mjs` 与本文这一节。
+
+### 已知限制
+
+1. **`dense` 只是一个观察，脚本无法区分「取整压平」与「本来就相同」** —— 它只读已取整的 `/sessions`，要判断这一点必须看未取整的原始值（这正是 v1.72.0 判断出错的根因）。
+2. **`toolEvenness` 目前仍是 2 位小数** —— 本版**不改任何指标精度**，只改诊断措辞；「提高精度」这个处方在本版被明确撤销。
+3. **v1.72.0 的「提高精度」结论已在文档里更正**，但那版 Release 已发布，不会回改。
+
 ## [1.72.0] - 2026-12-12
 
 **判据对数据有假设，就会对不符合假设的数据失效。** v1.70.0 那条「旁边那个值还有没有人」依赖「步长 = 1」：众数不是整数就直接标 `n/a`，**完全不检查** —— 而 `toolEvenness` 的众数恰好是 `0.7`，于是它被这条判据漏掉了整整一版。本版加的第二条判据不做任何步长假设，只问「**按这个键降序排，前 10 行有几个不同的值**」，并且**把分子除以理论上限**（`cap = min(10, distinct)`），避免把「本来就没那么多档」误判成「挤在一起」。

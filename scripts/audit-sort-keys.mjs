@@ -60,23 +60,30 @@
  * 它不是塌缩也不是低频，是「前几名读不出差别」。所以另加一条**不做任何步长假设**的判据：
  * 按这个键降序排，只问前 10 行有几个不同的值。
  *
- *   cap   = min(10, distinct)    理论上限（pressure 全库只有 8 个取值 → cap 是 8，不是 10）
+ *   cap   = min(10, distinct)    理论上限（pressure 全库只有 9 个取值 → cap 是 9，不是 10）
  *   d10   = 前 10 行的不同取值数
  *   ratio = d10 / cap
  *
- * **必须用 ratio 而不是 d10**：pressure 的 d10 恰好是 8，但 8/8 = 100% 是满分 ——
+ * **必须用 ratio 而不是 d10**：pressure 的 d10 恰好是 9，但 9/9 = 100% 是满分 ——
  * 只看「d10 >= 9」会把一个干净的键误判成缺陷。有值样本不足 10 个时整条判据 n/a（不猜）。
  *
- * crowded **不替换** verdict（sparse / scale-collapse / degenerate / collinear /
- * low-coverage / ok），它是并排的第二列 topVerdict：一个键可以同时是 sparse 和 crowded。
- * 也**不进** redundant（没有独立信息）的并集：它说的是「排序体验差」，不是「这一维没信息」，
- * 处方是提高精度（像 v1.71.0 对 toolEvenness 做的那样），不是把这个键删掉。
+ * ratio < 0.9 记为 dense：前 10 名有重复取值。**dense 是中性观察，不报警。**
+ * 注意：这不一定是缺陷 —— 小样本下不同会话的原始值可能本来就相同，任何精度都分不开。
+ * 要判断「是取整压平还是本来就一样」，需要看未取整的原始值，而本脚本只读 /sessions
+ * （已取整），拿不到。所以 dense 只作参考，不报警。
+ * （v1.72.0 曾把它叫 crowded、并说「处方是提高精度」—— 那个诊断是错的；
+ *   实测 [99,1] 的原始 entropy 是 0.0807931359，精度完全够，见 CHANGELOG 1.73.0。）
+ *
+ * dense **不替换** verdict（sparse / scale-collapse / degenerate / collinear /
+ * low-coverage / ok），它是并排的第二列 topVerdict：一个键可以同时是 sparse 和 dense。
+ * 也**不进** redundant（没有独立信息）的并集：它说的是「前 N 名有重复取值」这个观察，
+ * 既不是「这一维没信息」，也不是「要改刻度 / 要提精度」。
  *
  * ## 用法
  *   node scripts/audit-sort-keys.mjs              终端表格（默认 200 个样本）
  *   node scripts/audit-sort-keys.mjs --limit 50   只看前 50 个
  *   node scripts/audit-sort-keys.mjs --json       机器可读（合法 JSON，不含表格）
- *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 11 条断言（不读磁盘、不连 Host）
+ *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 12 条断言（不读磁盘、不连 Host）
  *   node scripts/audit-sort-keys.mjs --help
  *
  * 退出码：0 = 正常（self-test 全过 / 普查跑完）；1 = self-test 有断言失败；
@@ -115,14 +122,16 @@ const MIN_PAIRED = 3               // 算相关系数至少要 3 对（与 check
 /* 「前 N 名分得开吗」—— 与上面所有判据**无关的独立维度**，理由见文件头。
  *
  * 阈值 0.9 = 前 10 行里至少 9 个不同取值才算分得开。真实数据校准（200 个会话）：
- *   toolEvenness   d10 7 / cap 10 = 70%  → crowded（真问题：39 个取值，前 10 挤在 0.78~0.88）
- *   burn           d10 9 / cap 10 = 90%  → ok（刚好过线，不报警）
+ *   toolEvenness   d10 7 / cap 10 = 70%  → dense（中性观察，不报警）
+ *   burn           d10 9 / cap 10 = 90%  → ok（刚好过线）
  *   callsPerTurn   d10 9 / cap 10 = 90%  → ok
- *   pressure       d10 8 / cap  8 = 100% → ok（cap 生效，不是缺陷）
- * 0.9 落在 0.8 与 1.0 之间：toolEvenness 那种「前 10 只有 7 个不同」已经明显读不出差别，
- * 而 9/10 是「只有一对并列」，排序体验仍然可用。 */
+ *   pressure       d10 9 / cap  9 = 100% → ok（cap 生效，不是缺陷）
+ * 0.9 落在 0.8 与 1.0 之间：前 10 只有 7 个不同，排队读不出差别；9/10 只是「一对并列」。
+ *
+ * 阈值只决定「记不记这个观察」，不决定「报不报警」：dense 永远不是缺陷标签，
+ * 因为脚本拿不到未取整的原始值，无法区分「取整压平」与「样本太小本来就相等」。 */
 const TOP_ROWS = 10
-const TOP_CROWDED_RATIO = 0.9
+const TOP_DENSE_RATIO = 0.9
 
 /** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 15 个键。 */
 const SORT_KEYS = [
@@ -306,7 +315,7 @@ function topSpread(values) {
     topDistinct,
     topCap,
     topRatio,
-    topVerdict: topRatio < TOP_CROWDED_RATIO ? 'crowded' : 'ok',
+    topVerdict: topRatio < TOP_DENSE_RATIO ? 'dense' : 'ok',
     topWhy: '前 ' + TOP_ROWS + ' 行（' + fmtVal(top[0]) + ' ~ ' + fmtVal(top[top.length - 1]) + '）只有 ' +
       topDistinct + ' 个不同取值，上限 ' + topCap + '，ratio ' + (topRatio * 100).toFixed(1) + '%',
   }
@@ -419,28 +428,29 @@ function analyze(samples, keys) {
 
 /** 汇总：各 verdict 计数 + 「没有独立信息」的键（scale-collapse / degenerate / collinear / low-coverage 的并集）。
  *  sparse **不算**没有独立信息：真实低频是健康的分布，把它列进去会让人去改一个没问题的键。
- *  crowded 也不算，理由同上（见文件头）：它是「排序体验差」，处方是提精度不是删键。
- *  前 N 名那一维单独汇总在 topCounts / crowded / topLine，不混进 counts —— 两列并排。 */
+ *  dense 也不算，理由同上（见文件头）：它只是一个中性观察（前 N 名有重复取值），
+ *  脚本拿不到原始值，分不清「取整压平」与「本来就相等」，所以既不报警也不进并集。
+ *  前 N 名那一维单独汇总在 topCounts / dense / topLine，不混进 counts —— 两列并排。 */
 function summarize(rows) {
   const counts = {
     ok: 0, collinear: 0, sparse: 0, 'scale-collapse': 0, degenerate: 0, 'low-coverage': 0,
   }
   for (const row of rows) counts[row.verdict] += 1
-  const topCounts = { ok: 0, crowded: 0, 'n/a': 0 }
+  const topCounts = { ok: 0, dense: 0, 'n/a': 0 }
   for (const row of rows) topCounts[row.topVerdict] += 1
   const redundant = rows.filter((row) => REDUNDANT_VERDICTS.has(row.verdict)).map((row) => row.key)
   const sparse = rows.filter((row) => row.verdict === 'sparse').map((row) => row.key)
-  const crowded = rows.filter((row) => row.topVerdict === 'crowded').map((row) => row.key)
+  const dense = rows.filter((row) => row.topVerdict === 'dense').map((row) => row.key)
   return {
     counts,
     topCounts,
     redundant,
     sparse,
-    crowded,
+    dense,
     line: rows.length + ' 个键：ok ' + counts.ok + ' / collinear ' + counts.collinear +
       ' / sparse ' + counts.sparse + ' / scale-collapse ' + counts['scale-collapse'] +
       ' / degenerate ' + counts.degenerate + ' / low-coverage ' + counts['low-coverage'],
-    topLine: '前 ' + TOP_ROWS + ' 名判据：ok ' + topCounts.ok + ' / 拥挤 crowded ' + topCounts.crowded +
+    topLine: '前 ' + TOP_ROWS + ' 名判据：ok ' + topCounts.ok + ' / 重复 dense ' + topCounts.dense +
       ' / n/a ' + topCounts['n/a'],
   }
 }
@@ -507,8 +517,8 @@ function printTable(rows, meta) {
   console.log('  优先级：degenerate > scale-collapse/sparse > low-coverage > collinear > ok' +
     '；众数不在整数刻度上时 M+1 判据 n/a（不判 sparse / scale-collapse）')
   console.log('  前 ' + TOP_ROWS + ' 名判据（独立维度，不替换上面的判定）：cap = min(' + TOP_ROWS +
-    ', 不同取值)，ratio = 前 ' + TOP_ROWS + ' 行不同取值数 / cap；ratio < ' + TOP_CROWDED_RATIO +
-    ' = crowded（前几名挤在一起，排序读不出差别，要提精度）' +
+    ', 不同取值)，ratio = 前 ' + TOP_ROWS + ' 行不同取值数 / cap；ratio < ' + TOP_DENSE_RATIO +
+    ' 记为 dense（前 ' + TOP_ROWS + ' 名有重复取值；中性观察，不是缺陷）' +
     '；有值样本 < ' + TOP_ROWS + ' 个时 n/a')
   console.log('')
   console.log('  ' + meta.summary.line)
@@ -516,16 +526,15 @@ function printTable(rows, meta) {
   if (meta.summary.sparse.length > 0) {
     console.log('  真实低频（sparse，不是刻度问题，什么都不用改）：' + meta.summary.sparse.join('、'))
   }
-  if (meta.summary.crowded.length > 0) {
-    const detail = meta.summary.crowded.map((key) => {
+  if (meta.summary.dense.length > 0) {
+    const detail = meta.summary.dense.map((key) => {
       const row = rows.find((r) => r.key === key)
-      return key + '（' + fmtPct(row.topRatio * 100) + '，前 ' + TOP_ROWS + ' 行 ' + row.topDistinct +
-        '/' + row.topCap + '）'
+      return key + '（' + fmtPct(row.topRatio * 100) + '）'
     })
-    console.log('  拥挤（crowded）: ' + meta.summary.crowded.length + ' 个 → ' + detail.join('、') +
-      ' —— 前 ' + TOP_ROWS + ' 名分不开，要提精度（不是删键，不进下面的并集）')
+    console.log('  前 ' + TOP_ROWS + ' 名重复（dense，仅供参考，不是缺陷）：' + meta.summary.dense.length +
+      ' 个 → ' + detail.join('、'))
   } else {
-    console.log('  拥挤（crowded）: 0 个（前 ' + TOP_ROWS + ' 名都分得开）')
+    console.log('  前 ' + TOP_ROWS + ' 名重复（dense，仅供参考，不是缺陷）：0 个（前 ' + TOP_ROWS + ' 名都分得开）')
   }
   if (meta.summary.redundant.length > 0) {
     console.log('  没有独立信息的键（' + meta.summary.redundant.length + ' 个，' +
@@ -601,7 +610,7 @@ async function fetchSessions(limit) {
   }
 }
 
-/* ---------- self-test：内联 fixture，11 条断言 ---------- */
+/* ---------- self-test：内联 fixture，12 条断言 ---------- */
 
 /** 用「键 -> 一列值」的列式 fixture 造样本行；行长 = 最长那一列（旧的 8 条断言用 10 行，新加的 3 条用 20 行）。 */
 function fixture(columns) {
@@ -619,7 +628,7 @@ function rowOf(result, key) {
   return result.rows.find((row) => row.key === key)
 }
 
-/** 11 条断言，全部只看 analyze() / summarize() 的输出 —— 不读磁盘、不连 Host。 */
+/** 12 条断言，全部只看 analyze() / summarize() 的输出 —— 不读磁盘、不连 Host。 */
 function runSelfTest() {
   let pass = 0
   let fail = 0
@@ -629,7 +638,7 @@ function runSelfTest() {
     console.log('  ' + (cond ? 'PASS' : 'FAIL') + '  ' + label + (detail ? '  ' + detail : ''))
   }
   console.log('')
-  console.log('  self-test：11 条断言（内联 fixture，不读磁盘、不连 Host）')
+  console.log('  self-test：12 条断言（内联 fixture，不读磁盘、不连 Host）')
 
   /* ① 刻度塌缩检出：10 个值里 6 个是 1、3 个是 2（比值 3/6 = 0.5 >= 0.05）→ scale-collapse。
    *    陪跑键取完全同序，顺带验证 scale-collapse 压过 collinear（|rho| 会是 1）。
@@ -747,8 +756,8 @@ function runSelfTest() {
       ' modeShare=' + row.modeShare.toFixed(1) + '% |rho|=' + fmtRho(row.maxAbsRho))
   }
 
-  /* ⑨ 前 N 名分不开检出：20 个值、15 种取值，降序前 10 行是 10 10 9 9 8 8 7 7 6 6
-   *    —— 只有 5 个不同取值，cap 仍是 10，ratio 5/10 = 0.5 < 0.9 → crowded。
+  /* ⑨ 前 N 名有重复取值：20 个值、15 种取值，降序前 10 行是 10 10 9 9 8 8 7 7 6 6
+   *    —— 只有 5 个不同取值，cap 仍是 10，ratio 5/10 = 0.5 < 0.9 → dense（中性观察，不报警）。
    *    这是「步长假设」测不到的那一类：众数占比只有 10%，M+1 判据根本进不去。 */
   {
     const crowdedTop = [10, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 4, 3, 2, 1, 0, -1, -2, -3, -4]
@@ -757,8 +766,8 @@ function runSelfTest() {
       filler: Array.from({ length: 20 }, (_, i) => i + 1),
     }), ['crowdedTop', 'filler'])
     const row = rowOf(r, 'crowdedTop')
-    check('⑨ 前 10 行只有 5 个不同取值（cap 10）→ ratio 0.5 → crowded',
-      row.topVerdict === 'crowded' && row.topDistinct === 5 && row.topCap === 10 &&
+    check('⑨ 前 10 行只有 5 个不同取值（cap 10）→ ratio 0.5 → dense（不报警）',
+      row.topVerdict === 'dense' && row.topDistinct === 5 && row.topCap === 10 &&
       Math.abs(row.topRatio - 0.5) < 1e-12,
       'topVerdict=' + row.topVerdict + ' d10=' + row.topDistinct + ' cap=' + row.topCap +
       ' ratio=' + fmtRatio(row.topRatio))
@@ -767,7 +776,7 @@ function runSelfTest() {
   /* ⑩ cap 生效，不是误报（**这条最重要**）：20 个值但总共只有 4 种取值
    *    （4×3 / 3×3 / 2×3 / 1×11），降序前 10 行恰好把 4 种都取到 → d10 = 4。
    *    此时 cap = min(10, 4) = 4，ratio = 4/4 = 1.0 → ok。
-   *    如果把 cap 写死成 10（忽略上限），ratio 会变成 4/10 = 0.4 → 误判 crowded。
+   *    如果把 cap 写死成 10（忽略上限），ratio 会变成 4/10 = 0.4 → 误判 dense。
    *    这正是真实数据里 pressure（全库只有 8 个取值、8/8 = 满分）会被误判的机制。 */
   {
     const fewDistinct = [
@@ -779,11 +788,11 @@ function runSelfTest() {
       filler: Array.from({ length: 20 }, (_, i) => i + 1),
     }), ['fewDistinct', 'filler'])
     const row = rowOf(r, 'fewDistinct')
-    check('⑩ 总共只有 4 种取值 → cap 4、ratio 4/4 = 1.0 → ok（cap 生效，不是 crowded）',
+    check('⑩ 总共只有 4 种取值 → cap 4、ratio 4/4 = 1.0 → ok（cap 生效，不是 dense）',
       row.topVerdict === 'ok' && row.topDistinct === 4 && row.topCap === 4 &&
       Math.abs(row.topRatio - 1) < 1e-12,
       'topVerdict=' + row.topVerdict + ' d10=' + row.topDistinct + ' cap=' + row.topCap +
-      ' ratio=' + fmtRatio(row.topRatio) + '（若 cap 恒 10 则会算出 0.4000 → 误报 crowded）')
+      ' ratio=' + fmtRatio(row.topRatio) + '（若 cap 恒 10 则会算出 0.4000 → 误报 dense）')
   }
 
   /* ⑪ 样本不足：只有 5 个非 null → 前 10 行判据 n/a，topRatio / topDistinct 都是 null。
@@ -799,6 +808,29 @@ function runSelfTest() {
       row.topCap === null,
       'topVerdict=' + row.topVerdict + ' topRatio=' + String(row.topRatio) +
       ' present=' + row.present)
+  }
+
+  /* ⑫ dense 只是观察，不是缺陷标签：复用 ⑨ 的 fixture，钉死两件事 ——
+   *    (a) 它出现在 summary.dense 里（能被看见）；
+   *    (b) 它**不**进 summary.redundant（没有独立信息）的并集，也不改写 verdict。
+   *    这条守的是「中性」二字：v1.72.0 的 crowded 会被读者当成缺陷，dense 不许有这个副作用。 */
+  {
+    const crowdedTop = [10, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 4, 3, 2, 1, 0, -1, -2, -3, -4]
+    /* 陪跑键用「打散后的 1..20」而不是等差数列：等差数列与 crowdedTop 的 |rho| 会接近 1，
+     * 两个键都会先判 collinear，redundant 里出现 crowdedTop 就不再是 dense 造成的了 ——
+     * 这条断言必须让 verdict 落在 ok 上，才能单独钉住「dense 不往 redundant 里加东西」。 */
+    const shuffled = [3, 17, 5, 19, 7, 1, 9, 13, 11, 15, 2, 18, 4, 20, 6, 14, 8, 12, 10, 16]
+    const r = analyze(fixture({
+      crowdedTop,
+      filler: shuffled,
+    }), ['crowdedTop', 'filler'])
+    const row = rowOf(r, 'crowdedTop')
+    const summary = summarize(r.rows)
+    check('⑫ dense 只是观察：进 summary.dense、不进 redundant 并集、不改写 verdict',
+      row.topVerdict === 'dense' && summary.dense.includes('crowdedTop') &&
+      !summary.redundant.includes('crowdedTop') && summary.topCounts.dense === 1,
+      'topVerdict=' + row.topVerdict + ' verdict=' + row.verdict +
+      ' dense=' + JSON.stringify(summary.dense) + ' redundant=' + JSON.stringify(summary.redundant))
   }
 
   console.log('')
@@ -818,7 +850,7 @@ function usage() {
 选项：
   --limit <n>    样本数上限（默认 ${DEFAULT_LIMIT}，与 Host 的 SESSIONS_LIMIT 一致；上限 ${DEFAULT_LIMIT}）
   --json         输出 JSON（合法 JSON，不含表格）
-  --self-test    用内联 fixture 跑 11 条断言（不读磁盘、不连 Host）
+  --self-test    用内联 fixture 跑 12 条断言（不读磁盘、不连 Host）
   --help         显示本说明
 
 判据（改动等于改判据）：
@@ -835,12 +867,15 @@ function usage() {
 
   —— 另有一条**独立维度**（不替换上面的 verdict，两列并排）：
 
-  crowded         按该键降序排的前 ${TOP_ROWS} 行分不开：
-                  topRatio = 前 ${TOP_ROWS} 行不同取值数 / min(${TOP_ROWS}, 全部不同取值数) < ${TOP_CROWDED_RATIO}
-                  —— 前几名挤在一起，排序读不出差别，要提精度（不是删键，也**不算**「没有独立信息」）
-  ok（topVerdict） topRatio >= ${TOP_CROWDED_RATIO}：前 ${TOP_ROWS} 行至少 ${Math.ceil(TOP_ROWS * TOP_CROWDED_RATIO)} 个不同取值
+  dense           按该键降序排的前 ${TOP_ROWS} 行有重复取值：
+                  topRatio = 前 ${TOP_ROWS} 行不同取值数 / min(${TOP_ROWS}, 全部不同取值数) < ${TOP_DENSE_RATIO}
+                  —— 中性词，只说「前 ${TOP_ROWS} 名有重复取值」，**不报警**。
+                  注意：**这不一定是缺陷** —— 小样本下不同会话的原始值可能本来就相同，
+                  任何精度都分不开。要判断「是取整压平还是本来就一样」，需要看未取整的原始值，
+                  而本脚本只读 /sessions（已取整），拿不到。所以 dense 只作参考，不报警。
+  ok（topVerdict） topRatio >= ${TOP_DENSE_RATIO}：前 ${TOP_ROWS} 行至少 ${Math.ceil(TOP_ROWS * TOP_DENSE_RATIO)} 个不同取值
   n/a（topVerdict）有值样本 < ${TOP_ROWS} 个，判不了（topRatio 为 null）
-                  为什么要除 cap 而不是固定 ${TOP_ROWS}：pressure 全库只有 8 个取值，8/8 = 100% 是满分。
+                  为什么要除 cap 而不是固定 ${TOP_ROWS}：pressure 全库只有 9 个取值，9/9 = 100% 是满分。
 
 被普查的 ${SORT_KEYS.length} 个键：
   ${SORT_KEYS.join(' ')}
@@ -930,11 +965,11 @@ async function main() {
         collinearMaxRho: COLLINEAR_MAX_RHO,
         priority: VERDICT_ORDER,
         topRows: TOP_ROWS,
-        topCrowdedRatio: TOP_CROWDED_RATIO,
+        topDenseRatio: TOP_DENSE_RATIO,
         topRule: 'topDistinct = 按该键降序前 ' + TOP_ROWS + ' 行的不同取值数；topCap = min(' + TOP_ROWS +
-          ', 全部不同取值数)；topRatio = topDistinct/topCap；topRatio < ' + TOP_CROWDED_RATIO +
-          ' = crowded（独立维度，不替换 verdict，不进 redundant 并集）；有值样本 < ' + TOP_ROWS +
-          ' 个时 topVerdict = n/a。每个键另带 topWhy（一句话说明这个判定怎么来的）',
+          ', 全部不同取值数)；topRatio = topDistinct/topCap；topRatio < ' + TOP_DENSE_RATIO +
+          ' = dense（中性观察，不是缺陷；独立维度，不替换 verdict，不进 redundant 并集）；有值样本 < ' +
+          TOP_ROWS + ' 个时 topVerdict = n/a。每个键另带 topWhy（一句话说明这个判定怎么来的）',
       },
       keys: ordered,
       summary,
