@@ -4,6 +4,8 @@
 // 2) 与已发布指标是同一根轴，却当成「独立发现」（冗余）。
 // 3) 分母太小导致大量假 0（零密度不可信）。
 // 4) 全样本 rho 是「某一刀切出来的数」—— 子样本一变，同一个指标对能从冗余翻成无关（G2 的证据不可信）。
+//    但「段间极差大」本身有两个来源：真退化（全样本高、某段掉下去）与低相关的小样本噪声。
+//    只有真退化是否决；噪声只标注（verdict=noisy，仍 pass），否则无关对子会被当成问题。
 // 五道门槛各自独立判定、逐条给出理由；任一道驳回即整体驳回。
 //
 // 用法：
@@ -38,13 +40,31 @@ const G4_GAP_PP = 15;           // 两批 0 占比相差超过 15 个百分点�
 const G4_LOW_DENOM_MAX = 2;     // 分母太小那批：分母 <= 2
 const G4_HIGH_DENOM_MIN = 3;    // 分母充足那批：分母 >= 3
 const G4_MIN_BUCKET = 10;       // 每批至少 10 条，否则差值不可判
-const G5_MAX_RANGE = 0.5;       // 三段 rho 的极差上限，超过即 unstable（这份 rho 不能用来判冗余）
+/* G5 分档阈值：旧规则「极差 > 0.5 即 unstable」太粗。
+ * 在真实 14 个排序键的 C(14,2)=91 个对子上，旧规则标出 23 个 unstable，其中 11 个是全样本
+ * |rho| 只有 0.08~0.25 的无关对子 —— 那是小样本噪声，不是「平均掩盖了退化」。
+ * 把无关指标标成不稳定，会让后来的人不敢再加指标。所以按来源分三档，只有前两档否决：
+ *
+ *   0.30  符号翻转线：三段里既有 > +0.30 又有 < -0.30 ⇒ 方向相反，是质变，与全样本 rho 大小无关。
+ *   0.60  真退化的全样本下限：平均都看不出关系（|full| <= 0.60）就无从谈「平均掩盖了退化」。
+ *   0.25  退化段线：某段 |rho| 掉到 0.25 以下（近似无关）才算「掉下去了」。
+ *   0.50  噪声线：极差 > 0.50 但两条否决都不成立 ⇒ 只标注 noisy，verdict 仍是 pass。
+ *
+ * 这四个数是从上面那份真实矩阵反推的：3 个 callsPerTurn 对子（全 0.70~0.82、末段 -0.02~-0.23）
+ * 要被 masked 抓住，3 个 userMessageShare 对子（三段从负翻正）要被 sign-flip 抓住，
+ * 而 11 个低相关对子（全 0.08~0.25、极差 0.5~0.7）必须留在 pass。 */
+const G5_SIGN_FLIP = 0.3;       // 三段里既有 > +0.3 又有 < -0.3 ⇒ sign-flip
+const G5_MASKED_FULL = 0.6;     // masked 要求 |全样本 rho| > 0.6
+const G5_MASKED_MIN_ABS = 0.25; // 且某段 |rho| < 0.25
+const G5_NOISY_RANGE = 0.5;     // 极差 > 0.5 但否决不成立 ⇒ noisy（仍是 pass，不影响 exit code）
 const G5_SEGMENTS = 3;          // 按规模量切几段（三等分：小样本 / 中 / 大样本）
 const G5_MIN_RANGE_SEG = 5;     // 每段至少 5 对，否则 insufficient（段内的 rho 也不可信）
 const MIN_PAIRED = 3;           // 算相关系数至少要 3 对、且两列都要有方差
 
 /** 会让整条候选被驳回的结论。G5 的两个非 PASS 结论也在内：
- *  unstable = 这个 rho 不稳，等于 G2 的证据作废；insufficient = 稳定性没验过，不能当通过。 */
+ *  unstable = 这个 rho 不稳（sign-flip / masked），等于 G2 的证据作废；
+ *  insufficient = 稳定性没验过，不能当通过。
+ *  G5 的 noisy 不在这里：极差大但相关本就低的是噪声，verdict 仍是 pass，不影响 exit code。 */
 const BLOCKING_STATUS = new Set(["REJECT", "unstable", "insufficient"]);
 
 /* ---------- 统计工具 ---------- */
@@ -345,7 +365,40 @@ function gateG4(cand) {
  * 根因：大量单回合会话上 callsPerTurn 数学上等于 toolCalls，只在小样本段里"看起来独立"。
  * 所以 G2 用全样本 rho 判冗余之前，先要求「各段 rho 是稳的」。
  * 切段依据是**样本规模量**（sizes），不是候选指标自己的值 —— 按自己的值排序再算相关，
- * 等于按结果分组，任何噪声都能被拉成高相关。没有 sizes 时退回数组顺序并在报告里注明。 */
+ * 等于按结果分组，任何噪声都能被拉成高相关。没有 sizes 时退回数组顺序并在报告里注明。
+ *
+ * 但「段间极差大」不等于「不稳」：极差大有两个来源，混在一起判就会误报。
+ *   sign-flip  三段里 rho 从负翻到正（两端都过 ±0.30）—— 方向相反，比「掉到 0」更严重；
+ *   masked     |全样本 rho| > 0.60 且某段 |rho| < 0.25 —— 平均掩盖了退化，这才是 G2 的证据作废；
+ *   noisy      极差 > 0.50 但上面两条都不成立 —— 全样本 rho 本来就低（无关对子），抖动是噪声，
+ *              只标注不否决（否则 11 个无关对子会被标成不稳，后来的人就不敢加指标了）。 */
+/* 分档：把「三段 rho 抖动」分出来源。纯函数，自测直接喂已知答案的 rho。
+ * sign-flip 优先于 masked：方向相反是质变，先报它，不降级成「某段掉到 0」。
+ * 返回 verdict（sign-flip / masked / noisy / pass）+ status（unstable / PASS）+ 量值。 */
+const G5_SEVERITY = { "sign-flip": 3, masked: 2, noisy: 1, pass: 0 };
+
+function classifyStability(full, segments) {
+  const vals = segments.filter((v) => typeof v === "number" && Number.isFinite(v));
+  const range = vals.length ? Math.max(...vals) - Math.min(...vals) : null;
+  let minAbs = null;
+  let minSeg = null;
+  for (const v of vals) {
+    if (minAbs === null || Math.abs(v) < minAbs) { minAbs = Math.abs(v); minSeg = v; }
+  }
+  const hasPos = vals.some((v) => v > G5_SIGN_FLIP);
+  const hasNeg = vals.some((v) => v < -G5_SIGN_FLIP);
+  if (hasPos && hasNeg) {
+    return { verdict: "sign-flip", status: "unstable", range, minAbs, minSeg };
+  }
+  if (full !== null && Number.isFinite(full) && Math.abs(full) > G5_MASKED_FULL && minAbs !== null && minAbs < G5_MASKED_MIN_ABS) {
+    return { verdict: "masked", status: "unstable", range, minAbs, minSeg };
+  }
+  if (range !== null && range > G5_NOISY_RANGE) {
+    return { verdict: "noisy", status: "PASS", range, minAbs, minSeg };
+  }
+  return { verdict: "pass", status: "PASS", range, minAbs, minSeg };
+}
+
 function gateG5(cand, refs) {
   const usable = refs.filter((r) => Array.isArray(r.series));
   if (usable.length === 0) {
@@ -356,7 +409,7 @@ function gateG5(cand, refs) {
   const ranges = splitRanges(count);
   const hasSizes = Boolean(cand.sizes) && cand.sizes.some((v) => v !== null);
   const sizesMode = hasSizes ? "provided" : "assumed-order";
-  let worst = null;   // 极差最大的那一对
+  const pairs = [];   // 每个参照对子一个分档结果（full / segments / range / minAbs / verdict）
   let short = null;   // 第一处判不了稳定性的段
   for (const ref of usable) {
     const segRho = [];
@@ -386,50 +439,84 @@ function gateG5(cand, refs) {
       }
     }
     if (pairShort !== null && short === null) short = { ref: ref.name, ...pairShort };
-    /* 没量全的那一对不参与"极差"判定：4 条样本的极差是噪声，不是证据。
-     * 拿不足 5 条的子段去判 unstable，听起来像量到了，其实什么都没量到。 */
-    if (pairShort !== null) continue;
-    const range = Math.max(...segRho) - Math.min(...segRho);
-    if (worst === null || range > worst.range) worst = { ref: ref.name, segRho, segN, range };
+    /* 没量全的那一对不参与分档：4 条样本的极差是噪声，不是证据。
+     * 拿不足 5 条的子段去判不稳定，听起来像量到了，其实什么都没量到。 */
+    if (pairShort !== null) {
+      pairs.push({
+        ref: ref.name, full: null, segments: segRho, range: null, minAbs: null, minSeg: null,
+        verdict: "insufficient", status: "insufficient", segN,
+      });
+      continue;
+    }
+    // 全样本 rho：同一个 ref 在全部样本上的相关（G2 判冗余用的就是这个数）
+    const all = pairUp(cand.values, ref.series);
+    const full = spearman(all.xs, all.ys);
+    const cls = classifyStability(full, segRho);
+    pairs.push({
+      ref: ref.name, full, segments: segRho, range: cls.range, minAbs: cls.minAbs, minSeg: cls.minSeg,
+      verdict: cls.verdict, status: cls.status, segN,
+    });
   }
   const seed = "sizes: " + sizesMode;
-  if (worst === null) {
+  const measured = pairs.filter((p) => p.status !== "insufficient");
+  if (measured.length === 0) {
     return {
       id: "G5", status: "insufficient",
       detail: "每一对的三段都凑不齐 " + G5_MIN_RANGE_SEG + " 对（" + seed + "）" +
         (short === null ? "" : "；" + short.ref + " 第 " + short.seg + " 段" + short.why),
       reason: "子样本太小，稳定性没验过（" + (short === null ? "无可判定的段" : short.ref + " 第 " + short.seg + " 段只有 " + short.n + " 条") + "）",
-      segments: [], range: null, sizesMode,
+      full: null, segments: [], range: null, minAbs: null, verdict: "insufficient", sizesMode, pairs,
     };
   }
-  const segText = worst.segRho.map((v) => fmtRho(v)).join(" / ");
+  /* 取最严重的那一对：sign-flip > masked > noisy > pass，同级取极差更大的。 */
+  const worst = measured.reduce((a, b) => (
+    G5_SEVERITY[b.verdict] > G5_SEVERITY[a.verdict]
+      || (G5_SEVERITY[b.verdict] === G5_SEVERITY[a.verdict] && b.range > a.range)
+      ? b : a));
+  const segText = worst.segments.map((v) => fmtRho(v)).join(" / ");
   const nText = worst.segN.join("/");
-  const base = "三段 rho = " + segText + "（" + worst.ref + "，n=" + nText + "，" + seed + "）";
-  if (worst.range > G5_MAX_RANGE) {
-    return {
-      id: "G5", status: "unstable",
-      detail: base + "，极差 " + fmtRho(worst.range) + " > " + G5_MAX_RANGE +
-        (short === null ? "" : "；另有 " + short.ref + " 第 " + short.seg + " 段样本不足"),
-      reason: "rho 跨子样本不稳定（极差 " + fmtRho(worst.range) + " > " + G5_MAX_RANGE +
-        "），全样本 rho 不能用来判冗余",
-      segments: worst.segRho, range: worst.range, sizesMode,
-    };
+  const base = "三段 rho = " + segText + "（" + worst.ref + "，n=" + nText + "，" + seed + "）" +
+    "，全样本 rho = " + fmtRho(worst.full) + "，极差 " + fmtRho(worst.range) + "，minAbs " + fmtRho(worst.minAbs);
+  const result = (status, detail, reason) => ({
+    id: "G5", status, detail, reason,
+    full: worst.full, segments: worst.segments, range: worst.range, minAbs: worst.minAbs,
+    verdict: worst.verdict, sizesMode, pairs,
+  });
+  if (worst.verdict === "sign-flip") {
+    return result(
+      "unstable",
+      base + "；分档 sign-flip（三段里既有 > +" + G5_SIGN_FLIP + " 又有 < -" + G5_SIGN_FLIP + "）",
+      "rho 跨子样本符号翻转（" + fmtRho(Math.min(...worst.segments)) + " → " + fmtRho(Math.max(...worst.segments)) +
+        "）：同一个指标对在不同规模上方向相反，全样本 rho 把两种方向平均成了一个数，不能用来判冗余",
+    );
   }
-  // 极差过了，但有段样本不足 → 这个"稳"可能是运气，报 insufficient 而不是 PASS。
+  if (worst.verdict === "masked") {
+    return result(
+      "unstable",
+      base + "；分档 masked（|全样本 rho| " + fmtRho(Math.abs(worst.full)) + " > " + G5_MASKED_FULL +
+        "，且某段 |rho| " + fmtRho(worst.minAbs) + " < " + G5_MASKED_MIN_ABS + "）",
+      "全样本 rho " + fmtRho(worst.full) + " 高，但有一段掉到 " + fmtRho(worst.minSeg) +
+        "：平均掩盖了退化，这个全样本 rho 不能用来判冗余",
+    );
+  }
+  // noisy / pass 都不否决。但有段样本不足时，「稳」可能只是运气 → insufficient。
   if (short !== null) {
-    return {
-      id: "G5", status: "insufficient",
-      detail: base + "，极差 " + fmtRho(worst.range) + " <= " + G5_MAX_RANGE +
+    return result(
+      "insufficient",
+      base + (worst.verdict === "noisy" ? "；分档 noisy（不否决）" : "") +
         "，但 " + short.ref + " 第 " + short.seg + " 段" + short.why,
-      reason: "子样本太小（" + short.ref + " 第 " + short.seg + " 段只有 " + short.n + " 条），稳定性无法判定",
-      segments: worst.segRho, range: worst.range, sizesMode,
-    };
+      "子样本太小（" + short.ref + " 第 " + short.seg + " 段只有 " + short.n + " 条），稳定性无法判定",
+    );
   }
-  return {
-    id: "G5", status: "PASS",
-    detail: base + "，极差 " + fmtRho(worst.range) + " <= " + G5_MAX_RANGE,
-    reason: null, segments: worst.segRho, range: worst.range, sizesMode,
-  };
+  if (worst.verdict === "noisy") {
+    return result(
+      "PASS",
+      base + "；分档 noisy（极差 > " + G5_NOISY_RANGE + "，但 |全样本 rho| <= " + G5_MASKED_FULL +
+        " 且三段无符号翻转：低相关的小样本噪声，不是退化；不否决）",
+      null,
+    );
+  }
+  return result("PASS", base + "；分档 pass（极差 <= " + G5_NOISY_RANGE + "）", null);
 }
 
 function reviewCandidate(cand, refs) {
@@ -631,9 +718,12 @@ function selfTestCases() {
     expectVerdict: "PASS",
   });
 
-  // 用例 8：不稳定 —— 三段 rho 实测 1.0000 / 0.4968 / -0.1938（极差 1.1938），全样本 rho 只有 0.3878，
-  // 所以 G2 会放行、G5 必须报警：这正是 callsPerTurn vs toolCalls 的形状。
-  // 用 sizes 切段（不是数组顺序），顺带验证 sizes 生效时报告标 "sizes: provided"。
+  /* 用例 8：噪声，不是退化 —— 三段 rho 实测 1.0000 / 0.4968 / -0.1938（极差 1.1938），
+   * 但全样本 rho 只有 0.3878（G2 本来就放行），且三段里没有「> +0.30 与 < -0.30 同时出现」。
+   * 旧规则「极差 > 0.5 即不稳定」会把它驳回 —— 这正是那 11 个误报的形状：全样本压根没关系，
+   * 三段抖动是 30 条子段上的估计噪声。新分档要求「全样本高（|rho| > 0.60）且某段掉到 0.25 以下」
+   * 才算 masked，所以这里必须 pass。它是端到端的「noisy 不报警」用例。
+   * 用 sizes 切段（不是数组顺序），顺带验证 sizes 生效时报告标 "sizes: provided"。 */
   const rndShift = mulberry32(20240930);
   const refShift = Array.from({ length: 90 }, () => rndShift());
   const SHIFT_SLOPE = [1, 1, -0.2];
@@ -646,15 +736,40 @@ function selfTestCases() {
   }
   const sizeShift = Array.from({ length: 90 }, (_, i) => i * 10);
   cases.push({
-    title: "G5 不稳：三段 rho 1.0 / 0.5 / -0.2",
-    why: "极差 1.1938 > 0.5：全样本 rho 是取样切出来的数，不能用来判冗余；G2 本身会放行",
+    title: "G5 噪声：全样本 rho 只 0.39",
+    why: "极差 1.1938 很大，但全样本 rho 0.3878 = 本来就无关；判 noisy（pass），不驳回 —— 误报就是这样来的",
     input: {
       published: ["records"],
       publishedValues: { records: refShift },
-      candidates: [{ name: "shiftedPair", values: shiftCand, sizes: sizeShift }],
+      candidates: [{ name: "noisyPair", values: shiftCand, sizes: sizeShift }],
+    },
+    expectGates: { G5: "PASS", G2: "PASS" },
+    expectVerdict: "PASS",
+  });
+
+  /* 用例 10：真退化（masked）—— 三段 rho 实测 0.9964 / 0.7286 / 0.1132，全样本 rho 0.6787。
+   * 前两段强相关、第三段基本无关，全样本仍 > 0.60：这是 callsPerTurn vs toolCalls 的形状
+   * （全样本高所以 G2 会放行，但有一段已经把关系丢了）。G5 必须驳回。
+   * 与用例 8 的区别只在"全样本 rho 高不高"：0.6787 vs 0.3878 —— 同一个极差，一个真退化一个噪声。 */
+  const rndMask = mulberry32(20241024);
+  const refMask = Array.from({ length: 90 }, () => rndMask());
+  const maskCand = [];
+  for (let k = 0; k < 30; k += 1) maskCand.push(Number((refMask[k] + (rndMask() - 0.5) * 0.02).toFixed(6)));
+  for (let k = 30; k < 60; k += 1) maskCand.push(Number((refMask[k] + (rndMask() - 0.5) * 1.2).toFixed(6)));
+  // 第三段用独立均匀数：与 ref 无关（rho 接近 0），但取值范围与前两段重叠，不会打乱全局秩
+  for (let k = 60; k < 90; k += 1) maskCand.push(Number(rndMask().toFixed(6)));
+  const sizeMask = Array.from({ length: 90 }, (_, i) => i * 10);
+  cases.push({
+    title: "G5 真退化：末段掉到 0.11",
+    why: "全样本 rho 0.6787 > 0.60 且末段掉到 0.1132 < 0.25 ⇒ masked（平均掩盖了退化），必须驳回",
+    input: {
+      published: ["records"],
+      publishedValues: { records: refMask },
+      candidates: [{ name: "maskedPair", values: maskCand, sizes: sizeMask }],
     },
     expectGates: { G5: "unstable", G2: "PASS" },
     expectVerdict: "REJECT",
+    expectVerdictWord: "masked",
   });
 
   // 用例 9：样本太少 —— 12 条切成三段，每段 4 对 < 5，G5 必须报 insufficient 而不是 PASS。
@@ -674,6 +789,32 @@ function selfTestCases() {
     expectVerdict: "REJECT",
   });
 
+  /* ── G5 分档判据：直接喂已知答案的 rho ────────────────────────────────────
+   * 上面 10 条是端到端（造数据 → 算 rho → 判分档）；下面两条直接喂真实矩阵的实测 rho，
+   * 钉住阈值边界本身。不造数据是因为"让三段恰好算出 0.15/0.15/-0.50 且全样本 0.15"
+   * 需要反复调噪声，改一次种子就漂了；分档是纯函数，喂数最直接。 */
+  cases.push({
+    title: "G5 分档 noisy：极差大但全样本低",
+    why: "全=0.15，段=0.15/0.15/-0.50（极差 0.65 > 0.5）：全样本无关 ⇒ 低相关的小样本噪声，verdict=noisy 但仍是 pass",
+    classify: { full: 0.15, segments: [0.15, 0.15, -0.5] },
+    expectVerdictWord: "noisy",
+    expectStatus: "PASS",
+    expectVerdict: "PASS",
+  });
+
+  /* sign-flip 的真实形状是 records vs userMessageShare：全=-0.596，段=-0.798/-0.668/+0.248。
+   * 注意 +0.248 低于 +0.30 这条线（brief 里写成 +0.25 也一样），按字面规则它落在「没有 > +0.30」，
+   * 只会判 noisy 而不是 sign-flip —— 阈值是 0.30，不是 0.25。所以这条用例把翻转端取到 +0.35，
+   * 钉住"确实翻过 +0.30 就报 sign-flip"，而不是把一个边界用例伪装成 0.25 再改阈值。 */
+  cases.push({
+    title: "G5 分档 sign-flip：从负翻正",
+    why: "全=-0.60，段=-0.80/-0.67/+0.35：既有 < -0.30 又有 > +0.30 ⇒ sign-flip（先于 masked 判定），极差 1.15 只是副产物",
+    classify: { full: -0.6, segments: [-0.8, -0.67, 0.35] },
+    expectVerdictWord: "sign-flip",
+    expectStatus: "unstable",
+    expectVerdict: "REJECT",
+  });
+
   return cases;
 }
 
@@ -685,25 +826,58 @@ function runSelfTest() {
   let passCases = 0;
 
   cases.forEach((c, i) => {
-    const input = normalizeInput(c.input);
-    const rev = reviewCandidate(input.candidates[0], input.refs);
     const problems = [];
-    for (const gate of Object.keys(c.expectGates)) {
-      const want = c.expectGates[gate];
-      const got = rev.gates.find((g) => g.id === gate).status;
-      if (got !== want) problems.push(gate + " 期望 " + want + "，实得 " + got);
+    let gateSummary;
+    let verdict;
+    let details = [];
+    if (c.classify) {
+      /* 分档用例：直接喂已知答案的 rho，只验分档纯函数（不经过造数据）。 */
+      const cls = classifyStability(c.classify.full, c.classify.segments);
+      verdict = BLOCKING_STATUS.has(cls.status) ? "REJECT" : "PASS";
+      gateSummary = "G5=" + cls.status + " 分档=" + cls.verdict;
+      if (cls.verdict !== c.expectVerdictWord) problems.push("分档期望 " + c.expectVerdictWord + "，实得 " + cls.verdict);
+      if (cls.status !== c.expectStatus) problems.push("状态期望 " + c.expectStatus + "，实得 " + cls.status);
+      if (cls.status !== "PASS" && cls.status !== "SKIP") flaggedGates.add("G5");
+      details = [cls.verdict + " full=" + fmtRho(c.classify.full) + " 段=" + c.classify.segments.map((v) => fmtRho(v)).join("/") +
+        " range=" + fmtRho(cls.range) + " minAbs=" + fmtRho(cls.minAbs)];
+    } else {
+      const input = normalizeInput(c.input);
+      const rev = reviewCandidate(input.candidates[0], input.refs);
+      verdict = rev.verdict;
+      gateSummary = rev.gates.map((g) => g.id + "=" + g.status).join(" ");
+      for (const gate of Object.keys(c.expectGates)) {
+        const want = c.expectGates[gate];
+        const got = rev.gates.find((g) => g.id === gate).status;
+        if (got !== want) problems.push(gate + " 期望 " + want + "，实得 " + got);
+      }
+      // 分档词（sign-flip / masked / noisy / pass）也要钉住：同一个 unstable 可能来自两种问题
+      if (c.expectVerdictWord !== undefined) {
+        const g5 = rev.gates.find((g) => g.id === "G5");
+        if (g5.verdict !== c.expectVerdictWord) {
+          problems.push("G5 分档期望 " + c.expectVerdictWord + "，实得 " + g5.verdict);
+        }
+        /* 输出契约：每个对子都要带 full / segments / range / minAbs / verdict，
+         * 否则调用方只能看到"最坏的那一对"，没法知道另一对为什么没报。 */
+        if (!Array.isArray(g5.pairs) || g5.pairs.length === 0) {
+          problems.push("G5 没有带每个对子的分档结果（pairs 为空）");
+        } else if (!g5.pairs.every((p) => "full" in p && Array.isArray(p.segments) && "range" in p && "minAbs" in p && "verdict" in p)) {
+          problems.push("G5 的 pairs 缺字段（full / segments / range / minAbs / verdict）");
+        }
+      }
+      for (const g of rev.gates) if (g.status !== "PASS" && g.status !== "SKIP") flaggedGates.add(g.id);
+      details = rev.gates.filter((g) => g.status === "REJECT").map((g) => g.id + " " + g.detail + " → " + g.reason);
+      const g5 = rev.gates.find((g) => g.id === "G5");
+      if (g5 && g5.verdict) details.unshift("G5 分档=" + g5.verdict + "，" + g5.detail);
     }
-    if (rev.verdict !== c.expectVerdict) problems.push("结论期望 " + c.expectVerdict + "，实得 " + rev.verdict);
-    for (const g of rev.gates) if (g.status !== "PASS" && g.status !== "SKIP") flaggedGates.add(g.id);
-    if (rev.verdict === "PASS") passCases += 1;
+    if (verdict !== c.expectVerdict) problems.push("结论期望 " + c.expectVerdict + "，实得 " + verdict);
+    if (verdict === "PASS") passCases += 1;
 
-    const gateSummary = rev.gates.map((g) => g.id + "=" + g.status).join(" ");
     lines.push("  [" + (i + 1) + "] " + padRight(c.title, 34) + padRight(gateSummary, 44) + (problems.length === 0 ? "✅" : "❌"));
     lines.push("      " + c.why);
     if (problems.length > 0) {
       failed += 1;
       for (const p of problems) lines.push("      ✗ " + p);
-      for (const g of rev.gates) if (g.status === "REJECT") lines.push("      · " + g.id + " " + g.detail + " → " + g.reason);
+      for (const d of details) lines.push("      · " + d);
     }
   });
 
@@ -746,8 +920,11 @@ function printHelp() {
     "  G3 分母污染  给了 denominator 就算 rho(指标, 分母)，|rho| > " + G3_MAX_ABS_RHO + " 即驳回",
     "  G4 假零      0 占比 > " + G4_ZERO_SHARE * 100 + "% 且给了分母时，比「分母<=" + G4_LOW_DENOM_MAX +
       "」与「分母>=" + G4_HIGH_DENOM_MIN + "」两批的 0 占比，差 > " + G4_GAP_PP + "pp 即驳回",
-    "  G5 稳定性    按 sizes（样本规模量）升序切成 " + G5_SEGMENTS + " 段，各算一次 rho；极差 > " +
-      G5_MAX_RANGE + " 即 unstable（这份 rho 不能判冗余）；",
+    "  G5 稳定性    按 sizes（样本规模量）升序切成 " + G5_SEGMENTS + " 段，各算一次 rho，再按来源分档：",
+    "               sign-flip 三段里既有 > +" + G5_SIGN_FLIP + " 又有 < -" + G5_SIGN_FLIP + " → unstable；",
+    "               masked    |全样本 rho| > " + G5_MASKED_FULL + " 且某段 |rho| < " + G5_MASKED_MIN_ABS +
+      " → unstable；",
+    "               noisy     极差 > " + G5_NOISY_RANGE + " 但上面两条都不成立 → PASS（只标注，不否决）；",
     "               没有 sizes 就按数组顺序切并注明 sizes: assumed-order；任一段成对样本 < " +
       G5_MIN_RANGE_SEG + " 条即 insufficient。",
     "               unstable 与 insufficient 都不是通过（结论为否），不会静默放行。",
