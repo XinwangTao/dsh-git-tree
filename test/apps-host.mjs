@@ -2306,6 +2306,65 @@ ok('POST history → 405 且 allow 含 GET',
   histPost.status === 405 && String(histPost.headers.allow || '').includes('GET'),
   JSON.stringify({ status: histPost.status, allow: histPost.headers.allow }))
 
+/* ===== /history 节点缓存必须是 LRU，不是 FIFO =====
+ * 缺陷实录（三个大会话，同一台机器）：A1 1784ms / B1 1099 / A2 12（命中）/ C1 915 / A3 1804（重算）。
+ * 根因两条：
+ *   ① 命中时不「触碰」—— Map.get 不改变插入顺序，淘汰的是「最早插入」而不是「最久未用」，
+ *      A 明明刚用过，却被后插入的 C 挤掉，再点回 A 又要重算 1~2 秒；
+ *   ② 淘汰逻辑写了两遍（set 前一段 + set 后一段）。
+ * 为什么不用「第二次调用的毫秒数」断言：CI 上耗时会抖，而缓存里留了谁不会抖。
+ * index.js 为此导出一个只读的 historyCacheInfo()（只回 { max, size, keys } 副本），
+ * 键是「会话文件 path:mtime:size」拼起来的串 —— 按文件路径前缀就能判断某个会话在不在缓存里。
+ * fixture 专门放一个独立根：SESS_ROOT 的目录数被「列出 4 个会话」等断言钉着，不能加料。 */
+const LRU_ROOT = join(FIXTURE_DIR, 'sessions-lru')
+const LRU_PROJECT = join(LRU_ROOT, '--lru-project--')
+const LRU_IDS = ['a', 'b', 'c', 'd', 'e'].map(k => 'sess-lru-' + k)
+LRU_IDS.forEach((id, i) => writePlainSession(join(LRU_PROJECT, id), [
+  { type: 'session', version: 1 },
+  { type: 'user/message', seq: 1, time: 1000, data: { content: [{ type: 'text', text: 'LRU 用例 ' + id }] } },
+], new Date(NOW - 10000 - i * 1000)))
+process.env.GITTREE_SESSIONS_ROOT = LRU_ROOT
+mod.resetSessionsCache()
+
+/** 缓存键 = 会话文件 path:mtime:size；用「文件路径 + 冒号」精确判断这个会话在不在缓存里。 */
+const lruKeyHead = (id) => join(LRU_PROJECT, id, 'session.v1.jsonl') + ':'
+const cacheHas = (id) => mod.historyCacheInfo().keys.some(k => k.startsWith(lruKeyHead(id)))
+
+// 序列 A → B → A（命中，应被触碰）→ C（应淘汰最久未用的 B，而不是刚用过的 A）
+await call('/git-tree/history?sessionId=' + LRU_IDS[0])
+await call('/git-tree/history?sessionId=' + LRU_IDS[1])
+const lruAhit = await call('/git-tree/history?sessionId=' + LRU_IDS[0])
+const lruCfirst = await call('/git-tree/history?sessionId=' + LRU_IDS[2])
+ok('LRU 保护：A→B→A→C 之后 A 仍在缓存里（命中会「触碰」，不是 FIFO 的「最早插入」）',
+  cacheHas(LRU_IDS[0]) && cacheHas(LRU_IDS[2])
+  && lruAhit.status === 200 && lruAhit.body.totalRecords === 1 && lruCfirst.status === 200,
+  JSON.stringify({ keys: mod.historyCacheInfo().keys.map(k => k.split(/[\\/]/).slice(-2).join('/')) }))
+ok('LRU 淘汰：被挤掉的是最久未用的 B（不是刚用过的 A）',
+  !cacheHas(LRU_IDS[1]) && !cacheHas(LRU_IDS[3]),
+  JSON.stringify({ hasA: cacheHas(LRU_IDS[0]), hasB: cacheHas(LRU_IDS[1]), hasC: cacheHas(LRU_IDS[2]), size: mod.historyCacheInfo().size }))
+
+// 容量：连访问 5 个会话，缓存条目数任何时刻都不超过 HISTORY_CACHE_MAX(2)
+let lruMaxSeen = 0
+for (const id of LRU_IDS) {
+  await call('/git-tree/history?sessionId=' + id)
+  lruMaxSeen = Math.max(lruMaxSeen, mod.historyCacheInfo().size)
+}
+ok('LRU 容量：连访问 5 个会话后缓存条目数 ≤ 2（HISTORY_CACHE_MAX 仍然约束得住）',
+  lruMaxSeen <= 2 && mod.historyCacheInfo().size <= 2,
+  JSON.stringify({ maxSeen: lruMaxSeen, size: mod.historyCacheInfo().size }))
+
+// 只读性：historyCacheInfo() 回的是副本，改它不能动到真缓存
+const lruInfo = mod.historyCacheInfo()
+const lruBefore = lruInfo.keys.length
+lruInfo.keys.push('tampered')
+ok('LRU 只读：historyCacheInfo() 返回副本（改返回值不影响真缓存）',
+  lruBefore === mod.historyCacheInfo().keys.length,
+  JSON.stringify({ before: lruBefore, after: mod.historyCacheInfo().keys.length }))
+
+// 切回 SESS_ROOT：后面「真实落盘形状」那一组 fixture 都在 SESS_ROOT 下
+process.env.GITTREE_SESSIONS_ROOT = SESS_ROOT
+mod.resetSessionsCache()
+
 /* ===== 真实落盘形状：按 DSH 真写出来的样子再钉一遍 =====
  * 上面 sess-hist 是**简化形状**（tool/result 自带 data.callId、参数叫 argsRaw）——
  * 那种形状下映射永远绿，但真实文件不是这样：
@@ -4644,6 +4703,113 @@ ok('X3 超长行（200KB）仍然计 records；空行 / 纯空白行不计数（
   && (pxById['px-long'] || {}).statsReady === true
   && (pxById['px-long'] || {}).toolFailRatio === 0,
   JSON.stringify({ records: (pxById['px-long'] || {}).records, ready: (pxById['px-long'] || {}).statsReady, toolFailRatio: (pxById['px-long'] || {}).toolFailRatio }))
+
+/* ===== /sessions 扫盘单飞：**按 root 认领** + finally 的所有权检查 =====
+ * 这三条都是**时序**性质（谁在飞、谁的 finally 何时落地），拿耗时断言在 CI / 慢盘上会抖，
+ * 所以 index.js 给了一个只读探针 sessionsScanInfo() = { scans, inflightRoot }，只数次数与归属：
+ *   · scans：scanSessions 真跑了几次（30 秒缓存命中、同 root 单飞复用都不 +1）；
+ *   · inflightRoot：当前 inflight 认领的 root（没有在飞的 = null）。
+ * 修复前的两个缺陷（都实测过）：
+ *   ① inflight 是全局单变量、不带 root → A 扫盘在飞时把 GITTREE_SESSIONS_ROOT 切到 B，
+ *      B 的请求直接返回 A 的清单（连 root 字段都是 A），B 一次都没扫；
+ *   ② finally 没有所有权检查 → resetSessionsCache() 之后，被取代的旧 promise 落地时
+ *      会把新的 inflight 抹掉，后面的请求于是重复扫盘（实测 rootB_scans=2 / totalScans=3）。
+ * 下面三个 fixture 各用独立根，不动上面任何计数。 */
+
+// ① 同 root 并发 5 个：只允许扫一次盘
+const SF_ROOT = join(FIXTURE_DIR, 'sessions-single-flight')
+const SF_PROJECT = join(SF_ROOT, '--sf-project--')
+const SF_IDS = ['sf-a', 'sf-b']
+SF_IDS.forEach((id, i) => writePlainSession(join(SF_PROJECT, id), [...PLAIN_RECORDS], new Date(NOW - 40000 - i * 1000)))
+process.env.GITTREE_SESSIONS_ROOT = SF_ROOT
+mod.resetSessionsCache()
+const sfBase = mod.sessionsScanInfo().scans
+/* 5 个请求在同一个 tick 里全部发出：第 1 个同步认领 inflight，后 4 个必须复用它。 */
+const sfRes = await Promise.all([0, 1, 2, 3, 4].map(() => call('/git-tree/sessions?sort=mtime&order=desc')))
+const sfScans = mod.sessionsScanInfo().scans - sfBase
+const sfIdLists = sfRes.map(r => ((r.body || {}).sessions || []).map(s => s.id).join(','))
+ok('单飞：同 root 并发 5 个请求只扫一次盘（扫描计数 +1，不是 +5）',
+  sfScans === 1 && sfRes.every(r => r.status === 200 && r.body.root === SF_ROOT),
+  JSON.stringify({ scans: sfScans, roots: [...new Set(sfRes.map(r => (r.body || {}).root))] }))
+ok('单飞：5 个并发请求拿到的是同一份清单（id 顺序逐条相同）',
+  sfIdLists.length === 5 && sfIdLists.every(ids => ids === 'sf-a,sf-b'), JSON.stringify(sfIdLists))
+
+// ② 跨 root 不串数据：A 在飞时切到 B，B 必须自己扫
+const XR_A_ROOT = join(FIXTURE_DIR, 'sessions-cross-a')
+mkdirSync(join(XR_A_ROOT, '--cross-a--', 'xr-a-only'), { recursive: true }) // 空会话目录：清单恰好 1 行
+const XR_B_ROOT = join(FIXTURE_DIR, 'sessions-cross-b')
+const XR_B_PROJECT = join(XR_B_ROOT, '--cross-b--')
+;['xr-b-1', 'xr-b-2'].forEach((id, i) => writePlainSession(join(XR_B_PROJECT, id), [...PLAIN_RECORDS], new Date(NOW - 50000 - i * 1000)))
+process.env.GITTREE_SESSIONS_ROOT = XR_A_ROOT
+mod.resetSessionsCache()
+const xrBase = mod.sessionsScanInfo().scans
+/* 两行之间没有 await：A 的扫盘此刻必然还在飞（空会话 → 只有微任务），切根是真的「扫盘在飞时切」。 */
+const xrPendingA = call('/git-tree/sessions?sort=mtime&order=desc')
+process.env.GITTREE_SESSIONS_ROOT = XR_B_ROOT
+const xrResB = await call('/git-tree/sessions?sort=mtime&order=desc')
+const xrResA = await xrPendingA
+const xrScans = mod.sessionsScanInfo().scans - xrBase
+const xrIdsB = ((xrResB.body || {}).sessions || []).map(s => s.id).join(',')
+ok('跨 root：A 扫盘在飞时切到 B，B 的请求必须扫 B 并返回 B 的清单（root/total/ids 全对）',
+  xrResB.status === 200 && xrResB.body.root === XR_B_ROOT
+  && xrResB.body.total === 2 && xrIdsB === 'xr-b-1,xr-b-2',
+  JSON.stringify({ root: xrResB.body.root, total: xrResB.body.total, ids: xrIdsB }))
+ok('跨 root：A、B 各扫一次（扫描计数 +2；错发 A 的 promise 只会 +1）',
+  xrScans === 2, JSON.stringify({ scans: xrScans }))
+ok('跨 root：A 自己的请求仍然拿到 A 的清单（root=A、恰好 1 行空会话）',
+  xrResA.status === 200 && xrResA.body.root === XR_A_ROOT
+  && ((xrResA.body || {}).sessions || []).length === 1
+  && ((xrResA.body || {}).sessions || [])[0].id === 'xr-a-only',
+  JSON.stringify({ root: (xrResA.body || {}).root, ids: ((xrResA.body || {}).sessions || []).map(s => s.id) }))
+
+/* ③ 所有权检查：reset 之后，被取代的旧 promise 落地时不能清掉新的 inflight。
+ * 构造「A 先落地、B 还在飞」的窗口靠**工作量结构**，不靠耗时赌博：
+ *   · A 根只有一个空会话目录 —— measureSession 对无文件会话直接返回，整条扫盘链只有微任务，
+ *     所以 A 的 promise 一定在下一轮微任务里落地；
+ *   · B 根有 200 个会话、每个 60 行约 9KB —— 必须真读 200 个文件（libuv 回调），
+ *     不可能在微任务里跑完，B 那时必然还在飞。 */
+const OW_A_ROOT = join(FIXTURE_DIR, 'sessions-owner-a')
+mkdirSync(join(OW_A_ROOT, '--owner-a--', 'ow-a-only'), { recursive: true })
+const OW_B_ROOT = join(FIXTURE_DIR, 'sessions-owner-b')
+const OW_B_PROJECT = join(OW_B_ROOT, '--owner-b--')
+const owBody = Array.from({ length: 60 }, (_, i) => JSON.stringify({
+  type: 'step/start', seq: i, time: 1000, data: { pad: 'x'.repeat(120) },
+})).join('\n') + '\n'
+mkdirSync(OW_B_PROJECT, { recursive: true })
+for (let i = 0; i < 200; i += 1) {
+  const dir = join(OW_B_PROJECT, 'ow-' + String(i).padStart(3, '0'))
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'session.v1.jsonl'), owBody)
+}
+process.env.GITTREE_SESSIONS_ROOT = OW_A_ROOT
+mod.resetSessionsCache()
+const owBase = mod.sessionsScanInfo().scans
+const owPendingA = call('/git-tree/sessions')
+mod.resetSessionsCache() // 旧 promise 被「取代」：inflight 清空
+process.env.GITTREE_SESSIONS_ROOT = OW_B_ROOT
+const owPendingB = call('/git-tree/sessions') // B 同步认领新的 inflight
+const owResA = await owPendingA // 旧 promise 在这里落地 —— 它的 finally 就在这里跑
+const owInflightRoot = mod.sessionsScanInfo().inflightRoot
+ok('所有权检查：旧 promise 落地后不清新 inflight（当前认领的仍是 B 的根）',
+  owInflightRoot === OW_B_ROOT,
+  JSON.stringify({ inflightRoot: owInflightRoot, expected: OW_B_ROOT }))
+const owThird = await call('/git-tree/sessions') // 第三个请求：必须复用 B，而不是重扫
+const owResB = await owPendingB
+const owScans = mod.sessionsScanInfo().scans - owBase
+ok('所有权检查：第三个请求复用 B 的 inflight，不再重复扫盘（扫描计数 = 2；修前 = 3）',
+  owScans === 2, JSON.stringify({ scans: owScans }))
+ok('所有权检查：A / B / 第三个请求的清单都对（A 1 行、B 200 行，第三个与 B 同一份结果）',
+  ((owResA.body || {}).sessions || []).length === 1 && (owResA.body || {}).root === OW_A_ROOT
+  && ((owResB.body || {}).sessions || []).length === 200 && (owResB.body || {}).root === OW_B_ROOT
+  && ((owThird.body || {}).sessions || []).length === 200 && (owThird.body || {}).root === OW_B_ROOT,
+  JSON.stringify({
+    a: ((owResA.body || {}).sessions || []).length,
+    b: ((owResB.body || {}).sessions || []).length,
+    third: ((owThird.body || {}).sessions || []).length,
+  }))
+
+delete process.env.GITTREE_SESSIONS_ROOT
+mod.resetSessionsCache()
 
 // 收尾：还原真配置（幂等）
 restoreConfig()

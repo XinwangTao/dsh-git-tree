@@ -475,9 +475,15 @@ const HISTORY_MAX_LIMIT = 2000                       // 上限：再多浏览器
 const HISTORY_BUDGET_MS = 6 * 1000                   // 解压+映射的总预算；超时返回已收集的部分
 /* 节点缓存：解压 + 映射一个大会话要 4~6 秒（实测 15k 条记录 / 17k 个 zstd 帧），
  * 而翻页是用户会连续点的动作 —— 每次都重算等于每点一次卡 5 秒。
- * 键带文件 mtime+size，会话一追加就自动失效；只留最近 2 个会话，防止内存无限涨。 */
+ * 键带文件 mtime+size，会话一追加就自动失效；只留最近 2 个**用过**的会话（LRU），防止内存无限涨。 */
 const HISTORY_CACHE_MAX = 2
-const historyCache = new Map() // key -> { nodes, totalRecords, timedOut, degraded, bytes, at }
+const historyCache = new Map() // key -> { nodes, totalRecords, timedOut, degraded, bytes, at }，队头 = 最久未用
+
+/* 只读诊断（单测用）：缓存里现在留了谁。返回的是新数组副本，改它影响不到缓存本身。
+ * 键 = 会话文件的 path:mtime:size 拼接串（见 /history 的 fingerprint），测试按路径前缀判断在不在。 */
+export function historyCacheInfo() {
+  return { max: HISTORY_CACHE_MAX, size: historyCache.size, keys: [...historyCache.keys()] }
+}
 /** Node < 22.15 没有 zstd 就只统计不解压（字段全体 null + partial），绝不伪造成 0。 */
 const zstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? zlib.zstdDecompressSync : null
 
@@ -2206,16 +2212,36 @@ export function toolFailRatioOf(failCount, totalCount, readFiles) {
 
 /** 30 秒缓存（键是 root）：/health 与 /stats 都读它，只有 /sessions 会触发扫盘。 */
 let sessionsCache = { root: null, at: 0, value: null }
-/** 正在跑的扫盘。并发请求共用一次，不要把 8 秒预算乘成 N 份。 */
+/** 正在跑的扫盘：**{ root, promise }，必须带 root**。并发请求共用一次，不要把 8 秒预算乘成 N 份。
+ *  为什么不能是一个裸 promise：那样「同 root 单飞」就退化成「任何 root 单飞」——
+ *  扫 A 的时候把 GITTREE_SESSIONS_ROOT 切到 B，B 的请求会拿到 A 的结果（root 字段都是 A 的），
+ *  B 一次都没扫过。生产上 sessionsRoot() 恒定（homedir 下的固定路径）所以走不到，
+ *  但那是「恰好不会发生」，不是「不会发生」：单飞必须按 root 认领。
+ *  为什么不是 Map<root, promise>：生产上 root 恒定，Map 只会多一份永远不被回收的状态。 */
 let sessionsInflight = null
+/** 扫盘真跑了几次（只增不减）。时序性质（单飞 / 跨 root / 所有权）靠计数断言，不靠耗时。 */
+let sessionsScanCount = 0
 
-/** 测试用：换 fixture 根之后必须清缓存，否则会读到上一个根的 30 秒旧结果。 */
+/** 测试用：换 fixture 根之后必须清缓存，否则会读到上一个根的 30 秒旧结果。
+ *  清 inflight 也是对的 —— 它只代表「当前这一次」。在飞的旧 promise 落地时走所有权检查
+ *  （此时 sessionsInflight === own 已经为 false），**不会**误清之后新建的那一个。 */
 export function resetSessionsCache() {
   sessionsCache = { root: null, at: 0, value: null }
   sessionsInflight = null
 }
 
+/** 测试用只读探针：扫盘次数 + 当前 inflight 认领的 root（生产代码不读它）。
+ *  「跨 root 不串数据」「旧 promise 不清新 inflight」都是**时序**性质，
+ *  用耗时断言会随机器抖；这里只暴露计数与归属，断言是确定性的。 */
+export function sessionsScanInfo() {
+  return {
+    scans: sessionsScanCount,
+    inflightRoot: sessionsInflight === null ? null : sessionsInflight.root,
+  }
+}
+
 async function scanSessions(root) {
+  sessionsScanCount += 1 // 只给 sessionsScanInfo() 看：这趟真的扫了盘（缓存命中/单飞复用都不算）
   const { list, missing, rootAbsent } = listSessionDirs(root)
   list.sort((a, b) => (b.mtime - a.mtime) || a.id.localeCompare(b.id))
   const total = list.length
@@ -2247,14 +2273,32 @@ async function sessionsSnapshot() {
     && sessionsCache.root === root
     && Date.now() - sessionsCache.at < SESSIONS_CACHE_MS
   if (fresh) return sessionsCache.value
-  if (sessionsInflight) return sessionsInflight
-  sessionsInflight = scanSessions(root).then((value) => {
+  /* 单飞**按 root 认领**：只复用「同一个 root」的那一次。
+   * 不认 root 会把扫 A 的 promise 发给 B 的请求 —— B 拿到 A 的清单（连 root 字段都是 A），
+   * 且 B 从头到尾没扫过盘。生产上 root 恒定，所以这一支恒为命中；它是正确性防线，不是优化。 */
+  if (sessionsInflight && sessionsInflight.root === root) return sessionsInflight.promise
+  /* 时序（改这段之前先读完）：
+   *   ① 先建 own 对象并把 promise 占位成 null；
+   *   ② 再把 promise 链建出来赋回 own.promise；
+   *   ③ 最后才 sessionsInflight = own。
+   * promise 回调（.then / .finally）**永远不会同步执行**（最早在下一个微任务），所以 ③ 一定
+   * 先于 finally 跑到；这个顺序保证 finally 里读到的 sessionsInflight 已经是「写完之后」的状态，
+   * 不会出现「对象还没登记，finally 就拿它去比所有权」的窗口。
+   * 反过来写（先登记再去建链）在当前实现下也能跑，但它把不变式押在「scanSessions 一定异步」上，
+   * 将来谁把 scanSessions 改成同步返回或提前 resolve 就会静默失守。 */
+  const own = { root, promise: null }
+  own.promise = scanSessions(root).then((value) => {
     sessionsCache = { root, at: Date.now(), value }
     return value
   }).finally(() => {
-    sessionsInflight = null
+    /* 所有权检查：只有「当前 inflight 仍然是我」时才清。
+     * 被 resetSessionsCache() 取代、或被另一个 root 认领之后，sessionsInflight !== own，
+     * 这时绝不能置 null —— 否则会把别人正在跑的单飞抹掉，后面每个请求都重新扫一遍盘
+     * （数据不错，但白烧一次 8 秒预算的扫盘）。 */
+    if (sessionsInflight === own) sessionsInflight = null
   })
-  return sessionsInflight
+  sessionsInflight = own
+  return own.promise
 }
 
 /**
@@ -2719,6 +2763,11 @@ export function apply(ctx) {
       if (cachedEntry) {
         mapped = { nodes: cachedEntry.nodes, totalRecords: cachedEntry.totalRecords }
         timedOut = cachedEntry.timedOut === true
+        /* LRU 触碰：Map.get 不改插入顺序，只看不挪就等于 FIFO —— A/B/C 三个大会话来回点时，
+         * 刚用过的 A 也会被后插入的 C 挤掉，再点回 A 又要重算（实测 1784ms）。
+         * delete + set 把这条挪到队尾，淘汰时队头才是真正的「最久未用」。 */
+        historyCache.delete(fingerprint)
+        historyCache.set(fingerprint, cachedEntry)
       } else {
         const deadline = Date.now() + HISTORY_BUDGET_MS
         let read
@@ -2737,14 +2786,16 @@ export function apply(ctx) {
         mapped = mapRecords(read.lines)
         timedOut = read.timedOut === true
         // 写缓存（只留最近 N 个会话）
-        if (historyCache.size >= HISTORY_CACHE_MAX) {
-          const oldest = historyCache.keys().next().value
-          if (oldest !== undefined) historyCache.delete(oldest)
-        }
         historyCache.set(fingerprint, {
           nodes: mapped.nodes, totalRecords: mapped.totalRecords, timedOut : timedOut, at: Date.now(),
         })
-        if (historyCache.size > HISTORY_CACHE_MAX) historyCache.delete(historyCache.keys().next().value)
+        /* 淘汰只有这一段，且放在 set 之后：set 后最多超出 1 条，用 while 是收口而不是必需 ——
+         * 将来 MAX 变小或一次写多条都不会留下「只删一条不够」。死循环不可能：循环条件是
+         * size > MAX（MAX 是正常数 2），size >= 1 时 keys() 必非空，delete 必让 size 减 1，
+         * 所以 size 单调递减到 <= MAX，最多转 size - MAX 次。 */
+        while (historyCache.size > HISTORY_CACHE_MAX) {
+          historyCache.delete(historyCache.keys().next().value)
+        }
       }
       const all = mapped.nodes
       // before 省略 = 最新一页；否则取 seq < before 的
