@@ -343,6 +343,10 @@
       // burn=null = Host 三项统计都没算出来（不是 0 分），必须显式说「未统计」
       sessionsUncounted: '未统计',
       sessionsUncountedNote: '其中 {n} 个未统计',
+      /* 排序维度的「排不出来」是另一件事：行都在、burn 也有值，只是**当前这个排序键**
+       * 对这个会话没有值（如 toolEvenness 要求至少两种工具），于是它沉到末尾。
+       * 说成「未统计」会把用户引去查 Host 预算，查错方向。{n} 是本次实际沉底的行数。 */
+      sessionsUncountedSort: '{n} 个排不出来（这个指标对它们不适用）',
       /* 翻页（Host 契约：请求参数 offset + 响应字段 hasMore）。老 Host 没有这两个键 →
        * 按钮不出现，行为与改动前完全一致（判据见 sessionsHasMore）。 */
       sessionsLoadMore: '加载更早的会话',
@@ -647,6 +651,7 @@
       sessionsNoTitle: '(untitled)',
       sessionsUncounted: 'not measured',
       sessionsUncountedNote: '{n} not measured',
+      sessionsUncountedSort: '{n} not ranked (the metric does not apply to them)',
       sessionsLoadMore: 'Load earlier sessions',
       sessionsLoadMoreFailed: 'Could not load earlier sessions ({error})',
       sessionsLoadMoreStuck: 'That page added no new sessions (the host said there were more)',
@@ -913,6 +918,51 @@
       return va < vb ? -dir : dir;
     });
     return arr;
+  }
+
+  /* ===== 「排不出来」的计数（v1.56.0）=====
+   * 缺陷（真浏览器受控实验，4 场景）：「显示 N / 共 M 个」后面那句「其中 n 个未统计」
+   * 原来只数 s.burn 为 null 的行，**与当前排序键无关**。于是：
+   *   · 按 toolEvenness 排序、6 行该键为 null（实测本机 63% 的会话都是 null）→ 文本一字不提，
+   *     6 行默默沉到末尾，用户看不出为什么；
+   *   · 同一份数据换成 burn 排序 → 文本里的数字一个都不变（决定性证据）。
+   * 计数必须跟着**当前排序键**走：文本说的「n」就是本次真的排不出来的行数。
+   * 两个口径都从 sessionSortValue 出发 —— 与 sortSessions 的沉底判据同一个来源，
+   * 不许出现「计数说没有、行却排在最后」这种自相矛盾。 */
+
+  /** 某个会话在**这个排序键**下有没有值。false = 有值（含 0：0 是有效观测，不是缺）。
+   * mtime / bytes 来自扫盘，正常数据永远有值；这里**不特判**它们：
+   * 真丢了就如实算「排不出来」（排序时它也真的沉底），不替它编一个 0。 */
+  function sessSortValueMissing(session, key) {
+    return sessionSortValue(session, key) === null;
+  }
+
+  /** 当前排序键下排不出来的行数（计数文案的唯一判据）。只管**排序这一维**，
+   * 与「Host 有没有算统计」是两件事：burn 全有值、只有 toolEvenness 缺的行也算在里。 */
+  function sessSortMissingCount(list, key) {
+    const arr = Array.isArray(list) ? list : EMPTY;
+    let n = 0;
+    for (let i = 0; i < arr.length; i += 1) {
+      if (sessSortValueMissing(arr[i], key)) n += 1;
+    }
+    return n;
+  }
+
+  /** 计数后缀（空串 = 整句不出现，n<=0 时不渲染）。两种缺失必须说成两件事：
+   *  · burn 缺值 = Host 没算出统计 → 保留原有「其中 n 个未统计」逐字不变；
+   *  · 其它指标缺值 = 这个指标对该会话不适用（行还在、burn 也有值）→ 说「排不出来」。
+   * 排序键未知时按 burn 兜（与 sortSessions / sessionsListUrl 的兜底一致），
+   * 不让一个非法 key 悄悄走「排不出来」的说法。 */
+  function sessUncountedSuffix(nullCount, sortKey, lang) {
+    const n = typeof nullCount === 'number' && isFinite(nullCount) && nullCount > 0
+      ? Math.floor(nullCount) : 0;
+    if (n <= 0) return '';
+    const lg = isLang(lang) ? lang : 'zh';
+    const key = isSessionSortKey(sortKey) ? sortKey : 'burn';
+    const note = key === 'burn'
+      ? t(lg, 'sessionsUncountedNote', { n: n })
+      : t(lg, 'sessionsUncountedSort', { n: n });
+    return ' · ' + note;
   }
 
   /** 会话过滤（前端兜底）：title / id 大小写不敏感子串；空 query 返回全部。 */
@@ -6783,11 +6833,16 @@
             'desc'
           );
           const sessTotal = sessInfo ? num(sessInfo.total, sessVisible.length) : sessVisible.length;
-          /* 未统计行数：只在「显示 N / 共 N 个」后面补一句「其中 n 个未统计」，
-           * 不动布局结构。全为 null 时用户才不会把 455 行灰条误读成「这些会话都很轻」。 */
-          const sessNullCount = sessVisible.filter(function (s) {
-            return !(s && typeof s.burn === 'number' && isFinite(s.burn));
-          }).length;
+          /* 两个计数，说两件事（v1.56.0）：
+           *  · sessNullCount = **当前排序键**下排不出来的行数（计数后缀的判据）。
+           *    原来这里只数 s.burn —— 按 toolEvenness 排序时 63% 的行该键为 null（实测本机 200
+           *    个会话 126 个），计数却显示 0，等于告诉用户「这些行没有沉底」，而它们就在末尾。
+           *  · sessBurnNullCount = burn 为 null 的行数（统计没算出来的行）。
+           *    它只喂下面那条「统计只覆盖最近 n 个会话」的预算说明 —— 那句讲的是**统计覆盖**，
+           *    不是排序，混进排序键的计数会把「这个指标不适用」误说成「Host 没算」。
+           * 两个都用 sessionSortValue 的同一套判据，与 sortSessions 的沉底规则同源。 */
+          const sessNullCount = sessSortMissingCount(sessVisible, sessSort);
+          const sessBurnNullCount = sessSortMissingCount(sessVisible, 'burn');
 
           /* 「加载更早的会话」：带 offset = 当前已加载条数再请求一页，**追加**到列表末尾。
            * 三条硬约束：① 只有 Host 说 hasMore === true 时这行才存在（见 sessionsMoreRow）；
@@ -6845,7 +6900,7 @@
           const sessNotice = sessionsEmptyNotice(sessInfo, lang);
           const sessEmptyRowShown = !sessLoading && !sessError && sessVisible.length === 0;
           /* 「这些没有统计」的解释条：只有真的存在未统计行、且 Host 报了预算数才出现 */
-          const sessBudgetText = sessionBudgetNote(sessInfo, sessNullCount, lang);
+          const sessBudgetText = sessionBudgetNote(sessInfo, sessBurnNullCount, lang);
           const sessMoreEl = sessionsMoreRow(h, {
             hasMore: sessHasMore,
             loading: sessMoreLoading === true,
@@ -7155,9 +7210,12 @@
                 disabled: sessLoading === true,
                 onClick: function () { setSessNonce(sessNonce + 1); },
               }, sessLoading ? tt('sessionsLoading') : tt('sessionsRefresh')),
+              /* 计数后缀由 sessUncountedSuffix 一处决定（空串 = 整句不出现）：
+               * burn 键缺值仍是「其中 n 个未统计」，其它键缺值说「n 个排不出来（这个指标对它们不适用）」
+               * —— 行都在、burn 也有值，只是这一维排不了，说成「没统计」会让人去查错的环节。 */
               h('span', { className: 'gt-sessions-count', 'data-gt': 'sessions-count' },
                 tt('sessionsShown', { shown: sessVisible.length, total: sessTotal })
-                + (sessNullCount ? ' · ' + tt('sessionsUncountedNote', { n: sessNullCount }) : ''))),
+                + sessUncountedSuffix(sessNullCount, sessSort, lang))),
             sessLoading
               ? h('div', {
                 className: 'gt-sessions-state', 'data-gt': 'sessions-loading', role: 'status',
@@ -8199,6 +8257,10 @@
       // 会话总览（GET /git-tree/sessions）的纯函数与本地记忆
       sortSessions: sortSessions,
       filterSessions: filterSessions,
+      // 「排不出来」的计数（v1.56.0）：判据跟着当前排序键走，三个纯函数给自测直接打
+      sessSortValueMissing: sessSortValueMissing,
+      sessSortMissingCount: sessSortMissingCount,
+      sessUncountedSuffix: sessUncountedSuffix,
       // 会话列表翻页（Host：offset / hasMore）：纯函数给自测直接打
       sessionsHasMore: sessionsHasMore,
       mergeSessionPages: mergeSessionPages,

@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 358;
+const EXTRA_TOTAL = 365;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6506,6 +6506,151 @@ testExtra('358 请求中视觉态迁到 [aria-disabled="true"]（:disabled 规�
     '缺 aria-disabled 的暗化规则 —— 请求中看不出「正在跑」');
   assert.strictEqual(src.includes('.gt-sessions-sort:disabled {'), false,
     ':disabled 规则成了僵尸（select 不会再 disabled），留着会误导');
+});
+
+
+/* ===== 359~365 「排不出来」的计数跟着当前排序键走（v1.56.0）=====
+ * 缺陷（真浏览器受控实验，四场景）：计数 n 只数 s.burn 为 null 的行，与当前排序键无关。
+ * A  toolEvenness 排序 + 6 行该键为 null → 文本一个字不提（6 行默默沉底）；
+ * B  burn 排序 + 同一份数据 → 文本正确（该键 0 行缺值）；
+ * C1 burn 排序 + 3 行 burn=null → 「其中 3 个未统计」正确；
+ * C2 同一份数据换 toolEvenness 排序 → 文本还是「3 个未统计」，而该键一行 null 都没有（决定性证据）。
+ * 实测本机 200 个会话：toolEvenness null 率 63.0%（126 个），其余 13 个键 0%，burn 0 个。
+ * 修法：判据换成**当前排序键**的值；文案分两种（burn = 没算统计 / 其它 = 该指标不适用）。
+ */
+
+/* 359 判据只看当前排序键：同一行在两个键下判定相反 */
+testExtra('359 排不出来的判据只看当前排序键（toolEvenness 缺 / burn 有值 判定相反）', () => {
+  const s = { id: 's-1', burn: 42, toolEvenness: null };
+  assert.strictEqual(X.sessSortValueMissing(s, 'toolEvenness'), true, 'toolEvenness=null 应算排不出来');
+  assert.strictEqual(X.sessSortValueMissing(s, 'burn'), false, 'burn 有值时不该算缺（证明判据不是看 burn）');
+  const t2 = { id: 's-2', burn: null, toolEvenness: 0.5 };
+  assert.strictEqual(X.sessSortValueMissing(t2, 'burn'), true, 'burn=null 应算排不出来');
+  assert.strictEqual(X.sessSortValueMissing(t2, 'toolEvenness'), false, 'toolEvenness 有值时不该算缺');
+});
+
+/* 360 0 是有效观测；缺键 / 坏形状 / 坏行如实算缺 */
+testExtra('360 0 是有效观测；缺键/坏形状/坏行如实算「排不出来」', () => {
+  assert.strictEqual(X.sessSortValueMissing({ id: 'a', toolEvenness: 0 }, 'toolEvenness'), false,
+    '均匀度 0 是有效观测，不能算缺');
+  assert.strictEqual(X.sessSortValueMissing({ id: 'a', bytes: 0 }, 'bytes'), false, '0 字节是有效观测');
+  assert.strictEqual(X.sessSortValueMissing({ id: 'a' }, 'toolEvenness'), true, '缺键应算排不出来');
+  assert.strictEqual(X.sessSortValueMissing({ id: 'a', toolEvenness: '0.5' }, 'toolEvenness'), true,
+    '字符串不算有值');
+  assert.strictEqual(X.sessSortValueMissing({ id: 'a', toolEvenness: NaN }, 'toolEvenness'), true);
+  assert.strictEqual(X.sessSortValueMissing({ id: 'a', burn: Infinity }, 'burn'), true);
+  assert.strictEqual(X.sessSortValueMissing(null, 'burn'), true, '坏行没有值，它确实会沉到底');
+});
+
+/* 361 决定性数字：10 行 / 6 个 toolEvenness=null → 6（改前是 0），同一数据 burn 键 → 0 */
+testExtra('361 计数函数对 10 行 6 个 null 返回 6 而不是 0（同一数据 burn 键返回 0）', () => {
+  const rows = [];
+  for (let i = 0; i < 10; i += 1) {
+    rows.push({
+      id: 'nc-' + i, burn: 10 + i, toolEvenness: i < 6 ? null : 0.5,
+      mtime: 1700000000000 + i, bytes: 100 + i,
+    });
+  }
+  assert.strictEqual(X.sessSortMissingCount(rows, 'toolEvenness'), 6, 'A 场景应为 6（旧实现是 0）');
+  assert.strictEqual(X.sessSortMissingCount(rows, 'burn'), 0, '同一份数据按 burn 应为 0（B 场景）');
+  const cRows = [];
+  for (let i = 0; i < 10; i += 1) {
+    cRows.push({
+      id: 'nc-c' + i, burn: i < 3 ? null : 30 + i, toolEvenness: 0.3 + i * 0.05,
+      mtime: 1700000000000, bytes: 1,
+    });
+  }
+  assert.strictEqual(X.sessSortMissingCount(cRows, 'burn'), 3, 'C1 应为 3（原有语义不能丢）');
+  assert.strictEqual(X.sessSortMissingCount(cRows, 'toolEvenness'), 0, 'C2 必须为 0（该键没有 null）');
+  assert.strictEqual(X.sessSortMissingCount(null, 'burn'), 0, '坏输入不抛错，按 0 算');
+});
+
+/* 362 计数就是「排序时真的会被沉底的行数」：与 sortSessions 同源，不是另起一套口径 */
+testExtra('362 计数与 sortSessions 的沉底行为逐键一致（同一判据，不是另一套口径）', () => {
+  const rows = [];
+  for (let i = 0; i < 12; i += 1) {
+    rows.push({
+      id: 'k' + i,
+      burn: i === 4 || i === 9 ? null : i * 5,
+      toolEvenness: i % 3 === 0 ? null : 0.5,
+      mtime: 1700000000000 + i,
+      bytes: 10 * i,
+      records: i % 4 === 0 ? null : i,
+    });
+  }
+  ['burn', 'toolEvenness', 'mtime', 'bytes', 'records'].forEach((key) => {
+    const sorted = X.sortSessions(rows, key, 'desc');
+    let tail = 0;
+    for (let i = sorted.length - 1; i >= 0; i -= 1) {
+      if (X.sessSortValueMissing(sorted[i], key)) tail += 1;
+      else break;
+    }
+    assert.strictEqual(X.sessSortMissingCount(rows, key), tail,
+      key + ' 的计数与末尾连续缺值行数不一致（计数说了假话）');
+  });
+  // mtime / bytes 永不为 null：即使其它字段全空，这两个键的计数也是 0
+  const bare = [{ id: 'b1', mtime: 1, bytes: 2 }, { id: 'b2', mtime: 3, bytes: 4 }];
+  assert.strictEqual(X.sessSortMissingCount(bare, 'mtime'), 0, 'mtime 来自扫盘，不该算缺');
+  assert.strictEqual(X.sessSortMissingCount(bare, 'bytes'), 0, 'bytes 来自扫盘，不该算缺');
+});
+
+/* 363 文案：burn 键照旧「其中 n 个未统计」，其它键说「排不出来」，n=0 整句不出现 */
+testExtra('363 计数后缀：burn 保留「其中 n 个未统计」，其它键说「排不出来」，n<=0 整句不出现', () => {
+  assert.strictEqual(X.sessUncountedSuffix(3, 'burn', 'zh'), ' · 其中 3 个未统计',
+    'C1 的原有文案被改坏了');
+  const sortSuffix = X.sessUncountedSuffix(6, 'toolEvenness', 'zh');
+  assert.ok(sortSuffix.indexOf('6') >= 0, '数字没进文案：' + sortSuffix);
+  assert.ok(sortSuffix.indexOf('排不出来') >= 0, '没说「排不出来」：' + sortSuffix);
+  assert.strictEqual(sortSuffix.indexOf('未统计'), -1, '把「这一维排不了」说成了「没统计」：' + sortSuffix);
+  assert.strictEqual(X.sessUncountedSuffix(0, 'toolEvenness', 'zh'), '', 'n=0 时整句不出现');
+  assert.strictEqual(X.sessUncountedSuffix(0, 'burn', 'zh'), '');
+  assert.strictEqual(X.sessUncountedSuffix(-1, 'toolEvenness', 'zh'), '');
+  assert.strictEqual(X.sessUncountedSuffix(NaN, 'toolEvenness', 'zh'), '');
+  assert.strictEqual(X.sessUncountedSuffix(2, 'no-such-key', 'zh'), ' · 其中 2 个未统计',
+    '未知排序键按 burn 兜底（与 sortSessions / sessionsListUrl 一致）');
+  assert.strictEqual(X.sessUncountedSuffix(6, 'toolEvenness', 'en'),
+    ' · 6 not ranked (the metric does not apply to them)');
+  assert.strictEqual(X.sessUncountedSuffix(3, 'burn', 'en'), ' · 3 not measured');
+  assert.strictEqual(X.sessUncountedSuffix(4, 'toolEvenness'), ' · 4 个排不出来（这个指标对它们不适用）',
+    'lang 缺省应回落 zh');
+});
+
+/* 364 新文案两条齐备，且口径是「排不出来」不是「没统计」 */
+testExtra('364 新文案 zh/en 齐备、带 {n}，且说的是「排不出来」不是「没统计」', () => {
+  ['zh', 'en'].forEach((lg) => {
+    const s = X.STRINGS[lg].sessionsUncountedSort;
+    assert.ok(typeof s === 'string' && s.length > 0, lg + ' 缺 sessionsUncountedSort');
+    assert.ok(s.indexOf('{n}') >= 0, lg + ' 的文案没有 {n}: ' + s);
+  });
+  assert.ok(/排不出来/.test(X.STRINGS.zh.sessionsUncountedSort), 'zh 文案没说「排不出来」');
+  assert.strictEqual(/未统计|没统计/.test(X.STRINGS.zh.sessionsUncountedSort), false,
+    'zh 新文案仍是「未统计」口径: ' + X.STRINGS.zh.sessionsUncountedSort);
+  assert.ok(/not ranked/i.test(X.STRINGS.en.sessionsUncountedSort), 'en 文案没说「not ranked」');
+  assert.strictEqual(/not measured/i.test(X.STRINGS.en.sessionsUncountedSort), false,
+    'en 新文案仍是「not measured」口径');
+  // 原有 burn 文案一个字都不许动
+  assert.strictEqual(X.STRINGS.zh.sessionsUncountedNote, '其中 {n} 个未统计');
+  assert.strictEqual(X.STRINGS.en.sessionsUncountedNote, '{n} not measured');
+});
+
+/* 365 回归：仍是单个 [data-gt=sessions-count] 的 span，文案经 suffix 函数拼；
+ *      「统计只覆盖最近 n 个会话」的预算说明仍按 burn 口径（不许被排序键的计数污染）。 */
+testExtra('365 回归：计数仍是单个 data-gt="sessions-count" 的 span，预算说明仍按 burn 口径', () => {
+  const hits = (src.match(/'data-gt': 'sessions-count'/g) || []).length;
+  assert.strictEqual(hits, 1, '计数元素的 data-gt 被改 / 被拆成多个: ' + hits);
+  const at = src.indexOf("'data-gt': 'sessions-count'");
+  const end = src.indexOf('+ sessUncountedSuffix(', at);
+  assert.ok(end > at, '计数文案没有走 sessUncountedSuffix（数字仍与排序键脱钩）');
+  const region = src.slice(at, end);
+  assert.strictEqual(region.indexOf('h('), -1, '不新增 DOM 层级：计数 span 里又冒出一个元素: ' + region);
+  assert.ok(src.indexOf('+ sessUncountedSuffix(sessNullCount, sessSort, lang)') >= 0,
+    '计数的判据不是当前排序键（传进去的不是 sessSort）');
+  assert.ok(/const sessNullCount = sessSortMissingCount\(sessVisible, sessSort\);/.test(src),
+    'sessNullCount 没有按当前排序键计算');
+  assert.ok(/const sessBurnNullCount = sessSortMissingCount\(sessVisible, 'burn'\);/.test(src),
+    'sessBurnNullCount 缺失：预算说明会跟着排序键变');
+  assert.ok(src.indexOf('sessionBudgetNote(sessInfo, sessBurnNullCount, lang)') >= 0,
+    '预算说明的判据不是 burn 口径（会把「这个指标不适用」误说成「Host 没算」）');
 });
 
 if (extraFailures.length) {
