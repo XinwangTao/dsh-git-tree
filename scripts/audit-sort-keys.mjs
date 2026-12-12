@@ -188,6 +188,7 @@ const SORT_KEYS = [
   'userMessageShare',
   'callsPerTurn',
   'llmRetries',
+  'jobDurationMs',
   'callGapCv',
 ]
 

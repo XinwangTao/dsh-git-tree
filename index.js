@@ -429,8 +429,9 @@ const SESSIONS_MAX_OFFSET = 100000
  * 现场锚点（缺陷里用户选的正是「列表最后一个键」= callGapCv），追加会把那个历史锚点挪走。
  * 键的顺序不影响排序语义，只影响下拉框里的位置。
  * llmRetries（v1.80.0）同样插在 callGapCv 之前，理由与 callsPerTurn 相同：
- * 373 号用例断言「列表最后一个键是 callGapCv」，追加到末尾会把那个历史锚点挪走。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'callGapCv']
+ * 373 号用例断言「列表最后一个键是 callGapCv」，追加到末尾会把那个历史锚点挪走。
+ * jobDurationMs（v1.81.0，第 17 个键）照样插在 callGapCv 之前，理由不变。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'jobDurationMs', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -519,6 +520,11 @@ function makeSession(id, project, dir, files) {
      * **0 是有效观测**（文件读到了、里面一条 llm/retry 都没有），与「没量到」不是一回事 ——
      * 这里初始值只能是 null，量到之后才可能是 0。 */
     llmRetries: null,
+    /* 后台任务总耗时（整数毫秒，v1.81.0）：该会话所有 job/settled 的 finishedAt - startedAt 之和。
+     * null = 没量到（文件读不到 / 解压失败 / 超预算 / 有事件但一条合法时间戳都没有）；
+     * **0 是有效观测**（量到了、这个会话一条 job/settled 都没有 = 真的没跑过后台任务），
+     * 与「没量到」不是一回事 —— 这里初始值只能是 null，量到之后才可能是 0。 */
+    jobDurationMs: null,
   }
 }
 
@@ -892,6 +898,11 @@ function publicSession(session, burn) {
      * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）；**0 会原样发出去** ——
      * 那是「文件读到了、一条重试都没有」这个有效观测，不是「没量到」。绝不把 null 折成 0。 */
     llmRetries: typeof session.llmRetries === 'number' ? session.llmRetries : null,
+    /* 后台任务总耗时（整数毫秒，v1.81.0）：同一个 measureSession 在同一趟扫描里累加的
+     * job/settled 耗时之和。null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算 /
+     * 有事件但时间戳全不可用）；**0 会原样发出去** —— 那是「量到了、一条 job/settled 都没有」
+     * 这个有效观测（真的没跑过后台任务），不是「没量到」。绝不把 null 折成 0。 */
+    jobDurationMs: typeof session.jobDurationMs === 'number' ? session.jobDurationMs : null,
   }
 }
 
@@ -1140,6 +1151,13 @@ function makeCounter() {
      * llmRetries（v1.80.0）直接用这个数组的长度：**同一趟扫描**已经解析过每一条 llm/retry，
      * 不再为此读第二遍盘（大会话 30MB / 3 万行，第二遍是纯白烧）。 */
     retryCodes: [],
+    /* 后台任务耗时的原料（jobDurationMs，v1.81.0）：同一趟扫描里把每条 job/settled 的
+     * finishedAt - startedAt 就地累加，不存事件正文、也不为此再读一遍盘。
+     * settled = 见过多少条 job/settled（用来区分「真的没跑过后台任务」与「跑了但时间戳不可用」）；
+     * timed   = 其中时间戳合法、真的计入求和的有几条；ms = 合法耗时之和（整数毫秒）。 */
+    jobSettled: 0,
+    jobTimed: 0,
+    jobMs: 0,
     carry: '',
     line(line) {
       const trimmed = line.trim()
@@ -1220,6 +1238,28 @@ function makeCounter() {
             const failure = record.data && record.data.failure
             const code = failure && typeof failure.code === 'string' && failure.code ? failure.code : null
             acc.retryCodes.push(code)
+          }
+        } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
+      }
+      /* 后台任务耗时（jobDurationMs，v1.81.0）：每条 job/settled 的 finishedAt - startedAt
+       * 就地累加 —— 与 llm/retry 同一次流式扫描、同一趟解析，不为这一个数再读一遍 30MB 的会话。
+       * startedAt / finishedAt 是 **epoch 毫秒数字**：任一个不是有限数字就跳过这一条
+       * （缺字段 / 字符串 / null 一律跳过，绝不当 0 记账）；finishedAt < startedAt 是时钟回拨，
+       * 同样跳过 —— 否则求和会被一条负值悄悄拉小。 */
+      if (trimmed.includes('job/settled')) {
+        try {
+          const record = JSON.parse(trimmed)
+          if (record && record.type === 'job/settled') {
+            const data = record.data && typeof record.data === 'object' ? record.data : null
+            const startedAt = data ? data.startedAt : undefined
+            const finishedAt = data ? data.finishedAt : undefined
+            acc.jobSettled += 1
+            if (typeof startedAt === 'number' && Number.isFinite(startedAt)
+              && typeof finishedAt === 'number' && Number.isFinite(finishedAt)
+              && finishedAt >= startedAt) {
+              acc.jobMs += finishedAt - startedAt
+              acc.jobTimed += 1
+            }
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
@@ -1832,6 +1872,9 @@ const NO_STATS = {
   // 重试次数同理：没量到（空目录 / 解压失败 / 超预算）只能是 null；
   // 文件读到了、里面没有 llm/retry 才是真实的 0（由 measureSession 给）
   llmRetries: null,
+  // 后台任务总耗时同理：没量到只能是 null；量到了、一条 job/settled 都没有才是真实的 0
+  // （由 measureSession 给）。拿 0 顶替会在升序里排最前，冒充「零耗时」。
+  jobDurationMs: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1923,6 +1966,11 @@ async function measureSession(session, deadline) {
      * ⚠️ readFiles === 0（所有文件都读不到）→ null：那是「没量到」，不是「0 次重试」。
      * 只要有一个文件真读到了、里面没有 llm/retry，就是量出来的 0。 */
     llmRetries: llmRetriesOf(counter.retryCodes, readFiles),
+    /* 后台任务总耗时（v1.81.0）：同一条扫描里累加好的 job/settled 耗时之和。
+     * ⚠️ readFiles === 0（一个文件都没读到）→ null：那是「没量到」，不是「0 毫秒」。
+     * 量到了、一条 job/settled 都没有 → 0（真的没跑过后台任务）；
+     * 有 job/settled 但时间戳全不可用 → null（跑了多久不可知，绝不留一个假的 0）。 */
+    jobDurationMs: jobDurationMsOf(counter.jobSettled, counter.jobTimed, counter.jobMs, readFiles),
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
@@ -1970,6 +2018,24 @@ export function llmRetriesOf(codes, readFiles) {
   if (!Array.isArray(codes)) return null
   if (!(typeof readFiles === 'number' && readFiles > 0)) return null
   return codes.length
+}
+
+/**
+ * 后台任务总耗时：该会话所有 job/settled 的 finishedAt - startedAt 之和（整数毫秒，v1.81.0）。
+ * 口径极简：只数 job/settled（后台 bash / pwsh 这类异步任务），**不含**同步工具调用的耗时。
+ *   · readFiles === 0（一个文件都没读到 / 解压失败 / 空目录）→ null：没量到，绝不伪造 0；
+ *   · settled === 0：量到了、这个会话一条 job/settled 都没有 → **0**（真的没跑过后台任务）；
+ *   · settled > 0 但 timed === 0：有事件、却一条合法时间戳都没有 → null（跑了多久不可知，
+ *     给 0 等于谎报「零耗时」）；时间戳合法性由 makeCounter 在扫描时就近过滤。
+ * 导出给自测：真实盘上「所有文件都读不到」与「事件时间戳全坏」都难构造，函数契约可以直接钉死。
+ */
+export function jobDurationMsOf(settled, timed, sumMs, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof settled === 'number' && Number.isFinite(settled) && settled >= 0)) return null
+  if (settled === 0) return 0
+  if (!(typeof timed === 'number' && Number.isFinite(timed) && timed > 0)) return null
+  if (!(typeof sumMs === 'number' && Number.isFinite(sumMs) && sumMs >= 0)) return null
+  return sumMs
 }
 
 /** 30 秒缓存（键是 root）：/health 与 /stats 都读它，只有 /sessions 会触发扫盘。 */
@@ -2134,6 +2200,10 @@ function sortValue(session, key, scores) {
    * 拿 0 顶替会在降序里排到「零重试」那一头，冒充「一次都没重试过」。
    * 真实的 0（读到文件、里面没有 llm/retry）在这里是普通数字 0，照常参与排序。 */
   if (key === 'llmRetries') return typeof session.llmRetries === 'number' ? session.llmRetries : null
+  /* 后台任务总耗时（整数毫秒，v1.81.0）：与 publicSession 同一个字段。null（没量到）交给末尾
+   * 规则 —— 拿 0 顶替会在升序里排最前，冒充「零耗时」。真实的 0（一条 job/settled 都没有）
+   * 在这里是普通数字 0，照常参与排序。 */
+  if (key === 'jobDurationMs') return typeof session.jobDurationMs === 'number' ? session.jobDurationMs : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }

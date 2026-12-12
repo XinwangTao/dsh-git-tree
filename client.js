@@ -292,6 +292,10 @@
       /* 调用间隔变异系数（3 位小数）：也只描述、不评价 —— 波动大不代表坏
        * （先想很久再连着做，是正常的阵发式工作方式），所以绝不用「规律性」「节奏感」
        * 「稳定性」这类词。与「工具密度趋势（方向）」区分：那个问方向，这个问波动大小。 */
+      /* 后台任务总耗时（该会话全部 job/settled 的墙钟时间之和，毫秒）：只描述时长，
+       * 不判好坏 —— 跑得久可能正是在跑长任务，绝不用「慢 / 拖沓 / 低效 / 性能」。
+       * 7 个字；同 395 那条尺子（按实测最长 en 25 / zh 11 钉住，不再按像素折算）。 */
+      sessionsSortJobDurationMs: '后台任务总耗时',
       sessionsSortCallGapCv: '调用间隔波动',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
@@ -669,6 +673,8 @@
       // Count of llm/retry events only: no verdict (retries can be jitter, not a bad session).
       sessionsSortLlmRetries: 'LLM retries',
       // Same caliber as zh: spread only, no verdict (bursty calls can be exactly right).
+      // Total wall time of background jobs (every job/settled), ms. Duration only, no verdict.
+      sessionsSortJobDurationMs: 'Total job duration',
       sessionsSortCallGapCv: 'call gap variability',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
@@ -970,7 +976,7 @@
    * 界面却不给入口（v1.19.0 的反面缺陷，本仓库已记过多次）。
    * 位置与 Host 逐字一致：插在 callsPerTurn 之后、callGapCv 之前（列表最后一个键仍是
    * callGapCv，373 号用例的现场锚点不动）。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'callGapCv'];
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'jobDurationMs', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -1008,6 +1014,11 @@
      * 重试多可能是网络抖动，也可能是超长任务被迫重来，不代表这个会话「差」，
      * 所以绝不用「稳定性 / 可靠性 / 失败率」这类词。 */
     llmRetries: 'sessionsSortLlmRetries',
+    /* 该会话里后台任务（bash / pwsh）settled 事件的 startedAt→finishedAt 总耗时，毫秒。
+     * 只描述「一共跑了多久」，**不评价** —— 跑得久可能正是在跑一个长任务，
+     * 所以绝不用「慢 / 拖沓 / 低效 / 性能」这类词。
+     * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
+    jobDurationMs: 'sessionsSortJobDurationMs',
     /* 调用间隔变异系数：也只描述、不评价 —— 波动大可能正是「先想很久再连着做」，
      * 那是正常的工作方式，所以绝不用「规律性 / 节奏感 / 稳定性」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
@@ -1784,9 +1795,10 @@
    *
    * 只有六个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
    * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn）。
-   * 其余 10 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
-   * toolEvenness / callDensityTrend / llmRetries）在行上都不额外渲染（前九个各有固定格，
-   * llmRetries 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
+   * 其余 11 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
+   * toolEvenness / callDensityTrend / llmRetries / jobDurationMs）在行上都不额外渲染
+   * （前九个各有固定格，llmRetries / jobDurationMs 没有常驻格）：返回空串，
+   * 行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
    * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
    * ⚠️ 但上面「也不画 0」有**三个例外**——它们都是「量出来的 0」（有效观测），必须上屏，

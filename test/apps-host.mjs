@@ -3604,6 +3604,138 @@ ok('llmRetriesOf 边界：读到文件 0 条=0；读到 3 条=3；**没读到文
   && rcPure[4] === null && rcPure[5] === null,
   JSON.stringify(rcPure))
 
+
+/* ===== 第 17 个排序键 jobDurationMs（v1.81.0）：每会话后台任务总耗时 =====
+ * 准入条件（真实盘 200 个会话普查）：200/200 取值互不相同，p10 = 10.4s / p50 = 109s
+ * / p90 = 513s，与 toolCalls 的 max|rho| 只有 0.7440（低于 0.8 冗余阈值），是独立维度。
+ * 口径极简：**该会话所有 job/settled 的 finishedAt - startedAt 之和**，只算后台任务
+ * （bash / pwsh 这类异步 job），不含同步工具调用的耗时。
+ * 这里钉四件事（第 2 条最重要）：
+ *   ① 真的是**求和**（3 条 100/200/300 → 600，不是条数、不是最大值）
+ *   ② 非法时间戳**逐条跳过**（缺 finishedAt / 时钟回拨都不进求和，绝不当 0 记账）
+ *   ③ **0 与 null 严格分开**：量到了、一条 job/settled 都没有 = 0；读不到 / 解压失败 / 空目录 /
+ *      有事件但时间戳全坏 = null（绝不伪造 0）
+ *   ④ 排序可用：sort=jobDurationMs 升降序都按值排，null 一律末尾
+ * fixture 故意混入 jd-broken（魔数在、帧坏 → 解压失败）—— 这是「读不到」的真实形状之一。 */
+const JOB_ROOT = join(FIXTURE_DIR, 'sessions-jobduration')
+const JOB_PROJECT = join(JOB_ROOT, '--jobduration-project--')
+/** 一条 job/settled（字段形状按真实落盘：startedAt / finishedAt 是 epoch 毫秒数字）。
+ *  dropFinish = true 时整个不写 finishedAt（模拟「settle 了但没记完成时间」）。 */
+const jdSettled = (startedAt, finishedAt, dropFinish = false) => {
+  const data = { jobId: 'bash-2958bd04c7324f4a', owner: 'main', kind: 'bash', label: 'run', startedAt }
+  if (!dropFinish) data.finishedAt = finishedAt
+  return { type: 'job/settled', seq: 1, time: 1000, data }
+}
+const jdPlain = (n) => Array.from({ length: n }, (_, i) => ({ type: 'step/start', seq: 100 + i, time: 2000 + i }))
+mkdirSync(JOB_PROJECT, { recursive: true })
+// 3 条 job/settled：100 / 200 / 300 ms → 求和必须是 600
+writePlainSession(join(JOB_PROJECT, 'jd-sum'), [
+  { type: 'session', version: 4 },
+  jdSettled(1000, 1100), jdSettled(2000, 2200), jdSettled(3000, 3300),
+], new Date(NOW - 7000))
+// 非法时间戳逐条跳过：缺 finishedAt 与 finishedAt < startedAt（时钟回拨）都不进求和，
+// 只算最后那条合法的 500 —— 回拨那条若被算进去，和会被拉小成 400（甚至负数）
+writePlainSession(join(JOB_PROJECT, 'jd-skip'), [
+  { type: 'session', version: 4 },
+  jdSettled(1000, 2000, true), // 缺 finishedAt → 跳过
+  jdSettled(5000, 4000),       // finishedAt < startedAt → 跳过
+  jdSettled(7000, 7500),       // 合法 → 500
+], new Date(NOW - 6000))
+// 有 job/settled、但一条合法时间戳都没有（两条缺 finishedAt）→ 跑了多久**不可知** = null，
+// 绝不谎报 0（0 的意思是「一条后台任务都没跑过」，与这个会话不是一回事）
+writePlainSession(join(JOB_PROJECT, 'jd-allbad'), [
+  { type: 'session', version: 4 },
+  jdSettled(1000, 2000, true), jdSettled(3000, 4000, true),
+], new Date(NOW - 5000))
+// 量到了、但一条 job/settled 都没有 → **真实的 0**（这个会话真的没跑过后台任务），不是 null
+writePlainSession(join(JOB_PROJECT, 'jd-zero'), [
+  { type: 'session', version: 4 },
+  { type: 'tool/call', seq: 1, data: { name: 'grep' } },
+  ...jdPlain(6),
+], new Date(NOW - 4000))
+// 空目录 → 没有可读文件 → null（没量到 ≠ 0 毫秒）
+mkdirSync(join(JOB_PROJECT, 'jd-empty'), { recursive: true })
+utimesSync(join(JOB_PROJECT, 'jd-empty'), new Date(NOW - 3000), new Date(NOW - 3000))
+// 魔数在、帧坏 → feedZstd 解不出来 → null（**不许**因为「扫过这个目录」就报 0）
+mkdirSync(join(JOB_PROJECT, 'jd-broken'), { recursive: true })
+writeFileSync(join(JOB_PROJECT, 'jd-broken', 'session.v4.jsonl.zstd'),
+  Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('not-a-frame-at-all')]))
+utimesSync(join(JOB_PROJECT, 'jd-broken'), new Date(NOW - 2000), new Date(NOW - 2000))
+process.env.GITTREE_SESSIONS_ROOT = JOB_ROOT
+mod.resetSessionsCache()
+
+const jdRes = await call('/git-tree/sessions?sort=jobDurationMs&order=desc')
+const jdRows = (jdRes.body || {}).sessions || []
+const jdById = Object.fromEntries(jdRows.map(s => [s.id, s]))
+const jdDescIds = jdRows.map(s => s.id)
+
+// J1) 字段契约：每一行都**有**这个键（不是 undefined），类型只允许 number|null；
+//     数字必须是有限、非负的整数（毫秒求和，不该出现小数或负数）
+ok('每行都有 jobDurationMs(number|null) 键，且数字都是 >= 0 的整数毫秒',
+  jdRows.length === 6
+  && jdRows.every(s => Object.prototype.hasOwnProperty.call(s, 'jobDurationMs')
+    && (s.jobDurationMs === null
+      || (typeof s.jobDurationMs === 'number' && Number.isFinite(s.jobDurationMs)
+        && Number.isInteger(s.jobDurationMs) && s.jobDurationMs >= 0))),
+  JSON.stringify(jdRows.map(s => s.id + ':' + s.jobDurationMs)))
+
+// J2) 真的是**求和**：100+200+300 = 600（条数 3 / 最大值 300 都不对）；
+//     非法时间戳那条 fixture 只算合法的一条 = 500
+ok('jobDurationMs 是求和：jd-sum === 600（100+200+300，不是条数 3 也不是最大值 300）、jd-skip === 500',
+  (jdById['jd-sum'] || {}).jobDurationMs === 600
+  && (jdById['jd-skip'] || {}).jobDurationMs === 500,
+  JSON.stringify({ sum: (jdById['jd-sum'] || {}).jobDurationMs, skip: (jdById['jd-skip'] || {}).jobDurationMs }))
+
+// J3) ⚠️ 0 与 null 严格分开（这条钉的是「绝不伪造 0」）：
+//     量到 0 条 job/settled → 0（Object.is 排除 -0）；空目录 / 坏 zstd 帧 / 时间戳全坏 → null
+ok('0 与 null 分开：jd-zero === 0（真实零）；jd-empty / jd-broken / jd-allbad 都是 null',
+  Object.is((jdById['jd-zero'] || {}).jobDurationMs, 0)
+  && (jdById['jd-zero'] || {}).jobDurationMs !== null
+  && (jdById['jd-empty'] || {}).jobDurationMs === null
+  && (jdById['jd-broken'] || {}).jobDurationMs === null
+  && (jdById['jd-allbad'] || {}).jobDurationMs === null,
+  JSON.stringify({ zero: (jdById['jd-zero'] || {}).jobDurationMs, empty: (jdById['jd-empty'] || {}).jobDurationMs, broken: (jdById['jd-broken'] || {}).jobDurationMs, allbad: (jdById['jd-allbad'] || {}).jobDurationMs }))
+
+// J4) 排序可用（降序）：600 → 500 → 0，三个 null 在末尾 —— 且没有被回落成默认 burn 排序
+ok('sort=jobDurationMs&order=desc：600 → 500 → 0 → null → null → null（真按这个键排，null 末尾）',
+  jdRes.status === 200
+  && jdDescIds.slice(0, 3).join(',') === 'jd-sum,jd-skip,jd-zero'
+  && jdDescIds.slice(3).every(id => (jdById[id] || {}).jobDurationMs === null)
+  && jdDescIds.length === 6,
+  jdDescIds.join(','))
+
+// J5) 升序时 null 仍在末尾（不能被当成 0 排到最前冒充「零耗时」）
+const jdAsc = await call('/git-tree/sessions?sort=jobDurationMs&order=asc')
+const jdAscIds = ((jdAsc.body || {}).sessions || []).map(s => s.id)
+ok('sort=jobDurationMs&order=asc：0 → 500 → 600，null 仍在末尾',
+  jdAscIds.slice(0, 3).join(',') === 'jd-zero,jd-skip,jd-sum'
+  && jdAscIds.slice(3).every(id => (jdById[id] || {}).jobDurationMs === null),
+  jdAscIds.join(','))
+
+// J6) /stats 与清单走同一份投影：jobDurationMs 不是只在清单里出现
+const jdStats = await call('/git-tree/stats?sessionId=jd-sum')
+ok('stats 的 session 里也有 jobDurationMs=600（与清单同一份 publicSession 投影）',
+  jdStats.status === 200 && (jdStats.body.session || {}).jobDurationMs === 600,
+  JSON.stringify({ status: jdStats.status, jobDurationMs: (jdStats.body.session || {}).jobDurationMs }))
+
+/* J7) 纯函数边界：**「一个文件都没读到」与「事件时间戳全坏」都必须是 null，不是 0**。
+ * 真实盘上很难同时构造这两条路径，所以直接钉函数契约 —— 有人把 readFiles 那支删掉
+ * （永远返回求和）、或把 timed===0 当成 0 放出去时，这条会红，而那正是「把失败伪装成
+ * 真实零耗时」这个缺陷的唯一入口。参数顺序：jobDurationMsOf(settled, timed, sumMs, readFiles)。 */
+const jdPure = [
+  mod.jobDurationMsOf(3, 3, 600, 1),  // 3 条全合法 → 600
+  mod.jobDurationMsOf(0, 0, 0, 1),    // 量到了、0 条 job/settled → 0
+  mod.jobDurationMsOf(0, 0, 0, 0),    // 一个文件都没读到 → null
+  mod.jobDurationMsOf(2, 0, 0, 1),    // 有事件但一条合法时间戳都没有 → null
+  mod.jobDurationMsOf(1, 1, 0, 1),    // 合法但耗时恰好 0 → 0（真实零，不是 null）
+  mod.jobDurationMsOf(2, 1, 250, 0),  // 有求和但没读到文件 → 仍是 null（没量到）
+  mod.jobDurationMsOf(NaN, 1, 250, 1), // 条数非数字 → null
+]
+ok('jobDurationMsOf 边界：0 条=0；3 条求和=600；**没读到文件 / 时间戳全坏一律 null**；耗时恰好 0 仍是 0',
+  jdPure[0] === 600 && Object.is(jdPure[1], 0) && jdPure[2] === null && jdPure[3] === null
+  && Object.is(jdPure[4], 0) && jdPure[5] === null && jdPure[6] === null,
+  JSON.stringify(jdPure))
+
 // 还原给后续 health 断言（它要的是 MANY_ROOT 的 201 个会话，且要求缓存是热的）
 process.env.GITTREE_SESSIONS_ROOT = MANY_ROOT
 mod.resetSessionsCache()

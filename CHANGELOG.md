@@ -2,6 +2,45 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.81.0] - 2026-12-12
+
+**会话列表有 16 个排序键，没有一个回答「这个会话的后台任务一共跑了多久」—— 而耗时正是「这个会话为什么看起来忙了十个小时」最直接的答案。** 本版加第 17 个键 `jobDurationMs`（每会话所有 `job/settled` 的 `finishedAt - startedAt` 之和）。准入先做数据、后写代码：本机 200 个真实会话里这个量 **200/200 取值互不相同**，p10 ≈ 10.4 s / p50 ≈ 109 s / p90 ≈ 513 s，与工具调用次数的 `max|rho|` 只有 **0.7440**（低于 0.8 冗余阈值）—— 它不是「toolCalls 的另一种写法」，是真的独立维度。口径刻意做到最简：**只数 `job/settled`（后台 bash / pwsh 这类异步任务），只把两条时间戳都合法的事件计入求和**。真正要守的是那条老线：**0 与 null 必须分开** —— 量到了、一条 `job/settled` 都没有是 **0**（真的没跑过后台任务）；一个文件都没读到（空目录 / 解压失败 / 超预算）是 **null**（没量到）；有事件但时间戳全坏也是 **null**（跑了多久不可知），绝不伪造 0。
+
+### Added
+
+- **`index.js`：`SESSION_SORT_KEYS` 16 → 17**，`jobDurationMs` 插在 `callGapCv` **之前**（与 `callsPerTurn` / `llmRetries` 同一处理由：`callGapCv` 是 373 号用例的「列表最后一个键」现场锚点，追加到末尾会把那个历史锚点挪走）。
+- **统计复用同一趟扫描**：`measureSession` 里 `makeCounter` 每行已经过一遍 `includes` 子串闸门，本版在其后加一条 `job/settled` 闸门，命中才 `JSON.parse`，就地累加 `jobSettled` / `jobTimed` / `jobMs` 三个标量 —— **不新增读盘、不新增按条内存**。大会话 3 万行 / 30MB，第二遍扫是纯白烧。
+- **`jobDurationMsOf(settled, timed, sumMs, readFiles)` 纯函数并导出**：`readFiles === 0` → `null`；`settled === 0` → `0`；`settled > 0 && timed === 0` → `null`；否则返回求和。真实盘上「所有文件都读不到」与「事件时间戳全坏」几乎构造不出来（空目录与坏帧都走 `NO_STATS`），所以把这两条契约做成可直接测的纯函数 —— 谁删掉那一支，`test/apps-host.mjs` 立刻红。
+- **`publicSession` / `sortValue` 显式分支**：`typeof === 'number' ? 值 : null`；`NO_STATS` 与 `makeSession` 的初值都是 `null`。`null` 交给既有的「升/降序都在末尾」规则，真实的 `0` 照常参与排序。
+- **`test/apps-host.mjs` 新增 7 条断言**（399 → **406 ok**）：字段契约（每行都有键、只可能是 >= 0 的整数或 `null`）、**真的是求和**（3 条 100/200/300 → `600`，不是条数 3 也不是最大值 300；混入坏时间戳的 fixture 只算合法那条 `500`）、**0 与 null 分开**（`jd-zero === 0`；空目录 / 坏 zstd 帧 / 时间戳全坏都是 `null`）、降序 `600→500→0→null×3`、升序 `0→500→600` 且 `null` 仍在末尾、`/stats` 与清单同投影、`jobDurationMsOf` 边界（`readFiles=0` 与 `timed=0` 一律 `null`，耗时恰好 0 仍是 `0`）。
+
+### Changed
+
+- **非法时间戳逐条跳过，不是整体降级**：`startedAt` / `finishedAt` 任一个不是有限数字（缺字段 / 字符串 / null）就跳过这一条；`finishedAt < startedAt`（时钟回拨）同样跳过 —— 否则求和会被一条负值悄悄拉小。同一会话里其它合法事件照旧计入。
+- **一个会话内两种「0」被拆开**：`0` 只表示「量到了、一条后台任务都没跑过」，与 `null`（没量到 / 时间戳全坏）在出口与排序里都不是一回事。这条正是本项目铁律「算不出来给 null，绝不伪造 0」在本键上的落地。
+- **不含同步工具调用耗时**：这是刻意的口径取舍 —— 同步调用没有 `job/settled`，把它折进来需要另一份配对逻辑（并且会和 `turns` 的口径打架），本键不承担。
+
+### Verified
+
+- `node --check index.js` → exit 0。
+- `node test/apps-host.mjs` → **406 ok / 0 FAIL**（本版新增 7 条，原 399 条一条没删没改），exit 0。
+- `node test/logic.mjs` → `PASS 7/7` + **`FAIL extras 395/396`，唯一失败是 278「客户端 SESSION_SORT_KEYS 与 Host 逐字一致」** —— 预期内的红：`client.js` 不在本版改动范围，它仍是 16 键，Host 已是 17 键。这条必须由同步 `client.js` 的另一片转绿，不是本键的统计错。
+- `node scripts/audit-sort-keys.mjs --self-test` → **18/18 通过**，exit 0（自测用内联 fixture 自带键表，与本键无关）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，失败 **0** / 警告 **4**（原 1）：`README.md:292`、`docs/APPS.md:425`、`docs/APPS.md:461` 写「16 个排序键」，`docs/ARCHITECTURE.md:1229` 写「12 个」—— 实际 17。本版**不改文档**（不在写入范围），计数对齐留给文档同步那一片；这类只 WARN 不 FAIL。
+- `node scripts/pii-scan.mjs` → `PII clean`（扫描 41 个文件，0 条命中）。
+- **真实会话盘实测**（`limit=200&sort=jobDurationMs&order=desc`，取 `partial=false` 的完整一遍）：非 null **200**、为 0 **1**、为 null **0**、**200 个取值互不相同**；前 10 名 **37041 / 20732 / 20422 / 18032 / 12397 / 6807 / 2135 / 1013 / 935 / 917 秒**（降序单调，`null` 全在末尾）。唯一的 0 是 `5593b1fa…`（21 条记录 / 0 次工具调用），确实没跑过后台任务 —— 那是量出来的 0，不是没量到。
+- **独立复算**：对第一名的会话单独解压、逐条求和 `job/settled` → **1694 条事件 / 36,425,244 ms**，与插件同一时刻的输出**逐毫秒一致**（之后该会话仍在跑，复测值继续增长，属实时数据）。
+- **扫描耗时没变**：同一台机、同一批 200 个会话，`/sessions` 改前 6 跑中位数 **8258 ms**（8091 / 8247 / 8252 / 8264 / 8291 / 8309），改后 6 跑中位数 **8245 ms**（8143 / 8154 / 8243 / 8246 / 8269 / 8278）。两者都贴着 `SESSIONS_BUDGET_MS = 8000` 的预算边界，`partial` 在改前改后都会随机为 `true`（改前 6 跑里 3 次、改后 6 跑里 3 次）—— 那是既有的预算边界抖动，不是本版引入的回归。
+- **回退验证 ①**：把 `measureSession` 的 `jobDurationMs` 改成恒 `0` → `test/apps-host.mjs` 变红 **5 条**（求和、0/null 分离、降序、升序、`/stats` 投影），exit 1。
+- **回退验证 ②**：删掉 `jobDurationMsOf` 里的 `readFiles > 0` 判据（「读不到也返回求和/0」）→ 变红 **1 条**（纯函数边界：`readFiles=0` 本应 `null`），exit 1。两条一起钉住「绝不伪造 0」：改值会红，改语义也会红。
+- 还原后 `sha256sum` 与回退前的快照一致（`index.js` = `991fae0f…fcddd2`），未使用 `git checkout`。
+
+### 已知限制
+
+1. **`jobDurationMs` 只算 `job/settled`，不含同步工具调用的耗时**：同一个「跑了 10 分钟」的观感，可能一半来自同步 `bash` 调用而不是后台 job，本键只回答后者。要总耗时得看 `turns.spanMs` 或 `turnDuration`，两者口径不同、不能相加。
+2. **耗时受机器负载影响，不能跨机器/跨时段比**：同一个 job 在空闲机与满载机上可能差几倍；本键适合**同一台机、同一时期**内横向排「谁的后台任务最重」，不适合当性能基准。
+3. **客户端待同步**：`client.js` 仍是 16 键，`node test/logic.mjs` 的 278 号断言暂时红，排序键在界面上还没有入口；`docs` 里三处「16 个键」与一处「12 个」也因此落到 `docs-check` 的 WARN 里。两件事都由后续的客户端 / 文档同步片收口，不是本键的统计错。
+
 ## [1.80.0] - 2026-12-12
 
 **会话列表有 15 个排序键，没有一个回答「这个会话被 LLM 重试了几次」—— 而重试正是「这一轮为什么这么慢」最常见的原因。** 本版加第 16 个键 `llmRetries`（每会话 `llm/retry` 事件条数）。准入条件先做数据、后写代码：60 个真实会话里每会话重试次数有 **7 种取值**（0/1/2/4/6/14/26），非零会话占 **38.3%**，不是「全 0 的伪指标」。口径刻意做到最简 —— **只数事件条数，不看失败严重性、不设阈值、不认 code 白名单**：`failure.code` 缺失的那条照样计入（它确实重试了），未来新增的 code 也不需要改代码。真正要守的是另一条线：**0 与 null 必须分开** —— 读到文件、里面一条重试都没有是 **0**（有效观测）；一个文件都没读到（空目录 / 解压失败 / 超预算）是 **null**（没量到），绝不伪造 0。
