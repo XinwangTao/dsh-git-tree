@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 392; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽） */
+const EXTRA_TOTAL = 394; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6973,15 +6973,17 @@ testExtra('381 值格 callsPerTurn：null / 缺失 / 负数 / 非有限 / 非数
     '事件/调用 3.42');
 });
 
-/* 382 排序键在表里 + 文案严格（每轮调用次数 / calls per turn），且不出现评价词 */
+/* 382 排序键在表里 + 文案严格（每轮调用（部分同序）/ Calls/turn (partly same)），且不出现评价词
+ * v1.77.0 把标签从「每轮调用次数」改成带「（部分同序）」的写法（与 burn 前 20 名重叠 12/20），
+ * 这里的逐字断言跟着更新 —— 它守的是「文案就是这句、没被悄悄改回裸指标名」，不是旧措辞本身。 */
 testExtra('382 callsPerTurn 是排序键：中英文案严格、无「效率/积极度」类评价词', () => {
   assert.ok(X.SESSION_SORT_KEYS.indexOf('callsPerTurn') >= 0,
     '客户端缺 callsPerTurn: ' + X.SESSION_SORT_KEYS.join(','));
   assert.strictEqual(X.isSessionSortKey('callsPerTurn'), true,
     'isSessionSortKey 拒了 callsPerTurn（onChange 会把用户的选项打回 burn）');
   assert.strictEqual(X.SESSION_SORT_LABELS.callsPerTurn, 'sessionsSortCallsPerTurn');
-  assert.strictEqual(X.STRINGS.zh.sessionsSortCallsPerTurn, '每轮调用次数');
-  assert.strictEqual(X.STRINGS.en.sessionsSortCallsPerTurn, 'calls per turn');
+  assert.strictEqual(X.STRINGS.zh.sessionsSortCallsPerTurn, '每轮调用（部分同序）');
+  assert.strictEqual(X.STRINGS.en.sessionsSortCallsPerTurn, 'Calls/turn (partly same)');
   // 值格与悬停说明的双语文案都要有（漏一条 = 出现空白格 / title="undefined"）
   ['zh', 'en'].forEach((lang) => {
     ['sessionsValueCallsPerTurn', 'sessionsValueCallsPerTurnNote'].forEach((key) => {
@@ -7211,6 +7213,113 @@ testExtra('390 渲染 smoke burn=100 显示 100.0（5 个字符：3 位整数 + 
     '.gt-session-score 的定宽不再是 3.1em（"100.0" 会放不下）');
   assert.ok(/\.gt-session-score \{[^}]*white-space:nowrap/.test(src),
     '.gt-session-score 丢了 white-space:nowrap（"100.0" 会被折行）');
+});
+
+/* ── 393~394 下拉框文案里的「哪些键没有独立信息」（v1.77.0）────────────────────
+ * 背景：15 个排序键里 6 个被 scripts/audit-sort-keys.mjs 判成「没有独立信息」
+ * （burn / records / toolCalls 共线，bytes 共线，callsPerTurn 共线，toolEvenness 覆盖低），
+ * 但下拉框里 15 个选项长得一样重要 —— 用户切来切去，其实在看同一份列表。
+ * pressure 的「压力（≈压缩次数）」是 v1.25.0 立的先例：**在文案里说明两个键同序**，
+ * 不改渲染、不删选项（排序偏好存在 localStorage，删键是破坏性变更）。
+ *
+ * 这两条守的是「文案与实测结论一致」，依据是本机 200 个会话的「前 20 名 id 重叠」：
+ *   burn       17/20 与 records      → 同序
+ *   records    17/20 与 burn         → 同序
+ *   toolCalls  16/20 与 burn         → 同序
+ *   callsPerTurn 12/20 与 burn       → 过半数，但不是同一份列表 → 「部分同序」
+ *   toolEvenness 8/20 与 userMessageShare → 没有同序对象；覆盖率 38% → 「六成空」
+ *   bytes       4/20 与 burn         → **排行完全不同**。它与 records 的 ρ = 0.92 是
+ *               「值共线」，不是「列表相同」：写「同序 X」会被上面这份实测直接推翻。
+ *
+ * 393 为什么既断语义记号又断逐字：只断记号（同序 / 独立 / 空）的话，把文案改回
+ * 『燃烧分』仍可能被别的地方凑巧满足；只断逐字的话，换成另一个同样正确的措辞也会
+ * 变红、逼人事后改测试。所以两层都断：逐字钉住当前这句，记号说明它凭什么这么写。
+ */
+
+/* 393 六个「没有独立信息」的键，下拉文案必须把这件事说出来 */
+testExtra('393 六个无独立信息的键：下拉文案与审计结论一致（同序 / 独立 / 空）', () => {
+  const zhOf = (k) => {
+    const labelKey = X.SESSION_SORT_LABELS[k];
+    assert.ok(labelKey, k + ' 缺少文案键');
+    return X.STRINGS.zh[labelKey];
+  };
+  const enOf = (k) => X.STRINGS.en[X.SESSION_SORT_LABELS[k]];
+
+  // ① 三个真同序的键：文案里要有「≈」，并逐字钉住。
+  //    用「≈」而不是「同序」：实测前 20 名重叠是 18/20、18/20、15/20 —— 高度重合但不是一字不差，
+  //    「同序」会说过头。三条里只有 records 的对象变过（原写「同序体积」= 与 bytes，
+  //    实测 records~bytes 只有 4/20，撑不住；改成与 burn 18/20）。
+  [
+    { key: 'burn', zh: '燃烧分（≈记录数）', en: 'Burn score ≈ Records', ov: 18 },
+    { key: 'records', zh: '记录数（≈燃烧分）', en: 'Records ≈ Burn score', ov: 18 },
+    { key: 'toolCalls', zh: '工具调用（≈记录数）', en: 'Tool calls ≈ Records', ov: 15 },
+  ].forEach(({ key, zh, en, ov }) => {
+    assert.strictEqual(zhOf(key), zh, key + ' 的 zh 文案被改了（应为「' + zh + '」）: ' + zhOf(key));
+    assert.strictEqual(enOf(key), en, key + ' 的 en 文案被改了（应为「' + en + '」）: ' + enOf(key));
+    assert.ok(zhOf(key).indexOf('≈') >= 0, key + ' 的 zh 文案没说「≈」: ' + zhOf(key));
+    assert.ok(enOf(key).indexOf('≈') >= 0 || /same/i.test(enOf(key)),
+      key + ' 的 en 文案没提示同一份列表: ' + enOf(key));
+    /* 只许写「≈」或「部分」，不许写「同序」—— 没有一个键的前 20 名是完全相同的
+     * （最高的 burn~records 是 18/20）。这条防的是把「高度重合」写成「一样」。 */
+    assert.strictEqual(zhOf(key).indexOf('同序'), -1,
+      key + ' 的前 20 名并非完全相同（best ' + ov + '/20），不该写「同序」: ' + zhOf(key));
+  });
+
+  // ② bytes：排行独立 —— 只许说「独立 / own」，**绝不许说「同序 / same」**（实测 4/20）
+  assert.strictEqual(zhOf('bytes'), '体积（排行独立）', 'bytes 的 zh 文案: ' + zhOf('bytes'));
+  assert.strictEqual(enOf('bytes'), 'Size (own order)', 'bytes 的 en 文案: ' + enOf('bytes'));
+  assert.ok(zhOf('bytes').indexOf('独立') >= 0, 'bytes 的 zh 文案没写「独立」: ' + zhOf('bytes'));
+  assert.ok(/own/i.test(enOf('bytes')), 'bytes 的 en 文案没写 own: ' + enOf('bytes'));
+  assert.strictEqual(zhOf('bytes').indexOf('同序'), -1,
+    'bytes 与所有键的前 20 名重叠最高只有 4/20，绝不能写「同序」: ' + zhOf('bytes'));
+  assert.strictEqual(/≈|\bsame\b/i.test(enOf('bytes')), false,
+    'bytes 的 en 文案不许暗示同一份列表（ρ 0.92 是值共线，不是排行相同）: ' + enOf('bytes'));
+
+  // ③ callsPerTurn：12/20 —— 过半数但不是同一份列表，只能写「部分」
+  assert.strictEqual(zhOf('callsPerTurn'), '每轮调用（部分同序）', 'callsPerTurn 的 zh 文案: ' + zhOf('callsPerTurn'));
+  assert.strictEqual(enOf('callsPerTurn'), 'Calls/turn (partly same)', 'callsPerTurn 的 en 文案: ' + enOf('callsPerTurn'));
+  assert.ok(zhOf('callsPerTurn').indexOf('部分') >= 0, 'callsPerTurn 只重叠 12/20，必须写「部分」: ' + zhOf('callsPerTurn'));
+  assert.ok(/partly/i.test(enOf('callsPerTurn')), 'callsPerTurn 的 en 文案没写 partly: ' + enOf('callsPerTurn'));
+
+  // ④ toolEvenness：覆盖率 38% → 六成多是 null。描述事实，**不许写成「没用」**
+  assert.strictEqual(zhOf('toolEvenness'), '工具均匀度（六成空）', 'toolEvenness 的 zh 文案: ' + zhOf('toolEvenness'));
+  assert.strictEqual(enOf('toolEvenness'), 'Tool evenness (60% null)', 'toolEvenness 的 en 文案: ' + enOf('toolEvenness'));
+  assert.ok(zhOf('toolEvenness').indexOf('空') >= 0, 'toolEvenness 的 zh 文案没写「空」: ' + zhOf('toolEvenness'));
+  assert.ok(/null|sparse/i.test(enOf('toolEvenness')), 'toolEvenness 的 en 文案没写 null/sparse: ' + enOf('toolEvenness'));
+  ['没用', '无用', '无意义', 'useless'].forEach((w) => {
+    assert.strictEqual(String(zhOf('toolEvenness')).toLowerCase().indexOf(w), -1,
+      'toolEvenness 不是「没用」，只是很多会话量不到 —— 文案出现「' + w + '」: ' + zhOf('toolEvenness'));
+    assert.strictEqual(String(enOf('toolEvenness')).toLowerCase().indexOf(w), -1,
+      'toolEvenness 的 en 文案出现「' + w + '」: ' + enOf('toolEvenness'));
+  });
+
+  // ⑤ 只改了文案：选项数、键名、文案键映射都不许动（删选项 = 破坏 localStorage 里的排序偏好）
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 15, '排序键数变了: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(X.SESSION_SORT_LABELS.burn, 'sessionsSortBurn');
+  assert.strictEqual(X.SESSION_SORT_LABELS.records, 'sessionsSortRecords');
+  assert.strictEqual(X.SESSION_SORT_LABELS.toolCalls, 'sessionsSortToolCalls');
+  assert.strictEqual(X.SESSION_SORT_LABELS.bytes, 'sessionsSortBytes');
+  assert.strictEqual(X.SESSION_SORT_LABELS.callsPerTurn, 'sessionsSortCallsPerTurn');
+  assert.strictEqual(X.SESSION_SORT_LABELS.toolEvenness, 'sessionsSortToolEvenness');
+});
+
+/* 394 通用尺子：**所有 15 个键**的文案都要放进 144px 下拉框（zh <= 12 / en <= 32）。
+ * 228 / 283 / 291 只各盯一个键；v1.77.0 一次改了 6 个键的文案，如果只有个别键有尺子，
+ * 剩下 9 个键谁超长也没人管。这条把 228 的尺子套到全表上 —— 只会更严，不会放松任何一条。 */
+testExtra('394 全部 15 个排序键的文案都能放进 144px 下拉框（zh<=12 / en<=32）', () => {
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 15, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
+  X.SESSION_SORT_KEYS.forEach((k) => {
+    const labelKey = X.SESSION_SORT_LABELS[k];
+    assert.ok(labelKey, k + ' 缺少文案键（下拉里会出现一行空白）');
+    const zh = X.STRINGS.zh[labelKey];
+    const en = X.STRINGS.en[labelKey];
+    assert.strictEqual(typeof zh, 'string', 'zh 的 ' + labelKey + ' 不是字符串');
+    assert.strictEqual(typeof en, 'string', 'en 的 ' + labelKey + ' 不是字符串');
+    assert.ok(zh.trim().length > 0, 'zh 的 ' + labelKey + ' 是空串');
+    assert.ok(en.trim().length > 0, 'en 的 ' + labelKey + ' 是空串');
+    assert.ok(zh.length <= 12, k + ' 的 zh 文案超过 12 字（144px 放不下）: ' + zh.length + ' 字 ' + zh);
+    assert.ok(en.length <= 32, k + ' 的 en 文案超过 32 字符（144px 放不下）: ' + en.length + ' 字符 ' + en);
+  });
 });
 
 if (extraFailures.length) {

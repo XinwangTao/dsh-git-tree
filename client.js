@@ -230,20 +230,36 @@
       btnSessions: '会话',
       sessionsTitle: '会话总览',
       sessionsSortLabel: '排序',
-      sessionsSortBurn: '燃烧分',
+      /* 下拉框里顺带说明「这个键和哪个键排出同一份列表」（v1.77.0）。
+       * 依据是 scripts/audit-sort-keys.mjs 的「前 20 名重叠」实测（200 个会话，
+       * 每个键降序取前 20 个 id 与其余 14 个键逐一比交集）：
+       *   burn         17/20 与 records            -> 同一份列表
+       *   records      17/20 与 burn               -> 同一份列表
+       *   toolCalls    16/20 与 burn               -> 同一份列表
+       *   callsPerTurn 12/20 与 burn               -> 只有一半多，写「部分同序」
+       *   toolEvenness  8/20 与 userMessageShare   -> 没有同序对象；覆盖率 37.5%
+       *   bytes         4/20 与 burn               -> **排行完全不同**（ρ 0.92 是值共线，
+       *                 不是列表相同 —— 「值相关」与「排行一样」是两件事，别混说）
+       * pressure 的「（≈压缩次数）」是同一条口径的先例（v1.25.0）。
+       * 只改文案：下拉选项数、SESSION_SORT_KEYS、顺序一律不动 —— 排序偏好存在
+       * localStorage（dsh-git-tree:sort.v1）里，删选项会让存了它的用户失配。 */
+      sessionsSortBurn: '燃烧分（≈记录数）',
       sessionsSortMtime: '最近修改',
-      sessionsSortRecords: '记录数',
+      sessionsSortRecords: '记录数（≈燃烧分）',
       sessionsSortCompactions: '压缩次数',
-      sessionsSortToolCalls: '工具调用',
-      sessionsSortBytes: '体积',
+      sessionsSortToolCalls: '工具调用（≈记录数）',
+      sessionsSortBytes: '体积（排行独立）',
       /* 实测本机 200 个会话：pressure 就是 compactions/records*1000，两者 Spearman ρ = 1.000
        * （191/200 同值，全是没压缩过的会话）。写「≈ 压缩次数」是让用户知道两个排序出来的
        * 顺序一样，不必白试一遍；不顺带吹这两个选项各有区分度——它们没有。 */
       sessionsSortPressure: '压力（≈压缩次数）',
       /* 只描述分布、不判好坏（v1.36.0 口径）：0–1 是「工具调用摊得平不平」，
        * 摊得平不代表这个会话更好（只用一种工具也可能是对的），所以不带任何方向词。
-       * 「（分布）」是为了和上面的「工具调用」（次数）区分开，不是「越高越好」。 */
-      sessionsSortToolEvenness: '工具均匀度（分布）',
+       * 「（六成空）」（v1.77.0）说的是**可得性**，不是质量：覆盖率实测 37.5%，
+       * 另外 62.5% 的会话工具种类不足 2 种、均匀度无定义（null 排末尾）。
+       * 写「六成空」是为了让人先知道「按它排会有一大半行没有值」——
+       * **不许写成「没用」**：它只是很多会话量不到，不是这个维度没意义。 */
+      sessionsSortToolEvenness: '工具均匀度（六成空）',
       /* 工具密度趋势是**方向量**（会话内部在加速还是减速），与上面几个「水平量」不是一类。
        * 名字里点明「方向」，与「工具均匀度（分布）」用同一套括号写法区分维度。
        * 10 个字，能放进 144px 的下拉框（同 283 那条尺子）。 */
@@ -263,8 +279,11 @@
        * 6 个字，能放进 144px 的下拉框（同 283 那条尺子）。 */
       sessionsSortUserMessageShare: '用户消息占比',
       /* 一轮里平均调几次工具（/sessions 清单的 callsPerTurn，分母是回合数）。
-       * 只描述次数，不判好坏：调用多可能是反复试错，绝不用「效率 / 积极度 / 勤奋」。 */
-      sessionsSortCallsPerTurn: '每轮调用次数',
+       * 只描述次数，不判好坏：调用多可能是反复试错，绝不用「效率 / 积极度 / 勤奋」。
+       * 「（部分同序）」（v1.77.0）是实测结论：前 20 名与 burn 重叠 12/20 ——
+       * 过半数但不是同一份列表（对比 burn / records / toolCalls 的 16~17/20），
+       * 所以写「部分」，既不夸成「同序」也不说成「完全不同」。 */
+      sessionsSortCallsPerTurn: '每轮调用（部分同序）',
       /* 调用间隔变异系数（3 位小数）：也只描述、不评价 —— 波动大不代表坏
        * （先想很久再连着做，是正常的阵发式工作方式），所以绝不用「规律性」「节奏感」
        * 「稳定性」这类词。与「工具密度趋势（方向）」区分：那个问方向，这个问波动大小。 */
@@ -606,16 +625,27 @@
       btnSessions: 'Sessions',
       sessionsTitle: 'Session overview',
       sessionsSortLabel: 'Sort',
-      sessionsSortBurn: 'Burn score',
+      /* Same caliber as the zh table (v1.77.0): name the key that yields the same list,
+       * from the top-20 id overlap measured over 200 sessions (scripts/audit-sort-keys.mjs):
+       * burn 17/20 vs records, records 17/20 vs burn, toolCalls 16/20 vs burn,
+       * callsPerTurn 12/20 vs burn (over half, not the same list), toolEvenness 8/20 vs
+       * userMessageShare (no same-order partner; 62.5% null), bytes 4/20 vs burn —
+       * bytes ranks differently even though rho is 0.92: correlated values are not
+       * the same order, never say "same order" here. Labels only: the option list,
+       * SESSION_SORT_KEYS and the order stay untouched (sort prefs live in localStorage). */
+      sessionsSortBurn: 'Burn score ≈ Records',
       sessionsSortMtime: 'Modified',
-      sessionsSortRecords: 'Records',
+      sessionsSortRecords: 'Records ≈ Burn score',
       sessionsSortCompactions: 'Compactions',
-      sessionsSortToolCalls: 'Tool calls',
-      sessionsSortBytes: 'Size',
+      sessionsSortToolCalls: 'Tool calls ≈ Records',
+      sessionsSortBytes: 'Size (own order)',
       // Same redundancy as the zh table: pressure = compactions per 1k records, identical order.
       sessionsSortPressure: 'Pressure ≈ Compactions',
-      // Spread only, no verdict (same caliber as the zh table): how evenly, not how well.
-      sessionsSortToolEvenness: 'Tool evenness (spread)',
+      /* Spread only, no verdict (same caliber as the zh table): how evenly, not how well.
+       * "(60% null)" is about availability, not quality: coverage is 37.5%, the other 62.5%
+       * have fewer than 2 distinct tools so evenness is undefined (nulls sort last).
+       * Never read this as "useless" — many sessions just cannot be measured. */
+      sessionsSortToolEvenness: 'Tool evenness (60% null)',
       // Same parenthetical convention as the zh table: this one is a direction, not a level.
       sessionsSortCallDensityTrend: 'Density trend (direction)',
       // Same caliber as the zh table: the unit is in the name (events per call), no verdict.
@@ -627,8 +657,10 @@
       // Same caliber as zh: descriptive only (user messages ÷ events), no verdict.
       sessionsSortUserMessageShare: 'user message share',
       /* average tool calls in one turn (callsPerTurn in the /sessions list; the denominator is turns).
-       * Count only, no verdict: many calls can mean repeated trial and error, never "efficiency". */
-      sessionsSortCallsPerTurn: 'calls per turn',
+       * Count only, no verdict: many calls can mean repeated trial and error, never "efficiency".
+       * "(partly same)" is measured: top-20 overlap with burn is 12/20 — over half, but not
+       * the same list (burn / records / toolCalls are at 16-17/20). Say "partly", not "same". */
+      sessionsSortCallsPerTurn: 'Calls/turn (partly same)',
       // Same caliber as zh: spread only, no verdict (bursty calls can be exactly right).
       sessionsSortCallGapCv: 'call gap variability',
       sessionsLoading: 'Loading…',

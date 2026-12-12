@@ -2,6 +2,42 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.77.0] - 2026-12-12
+
+**下拉框里 15 个排序选项长得一样重要，其中 6 个其实没有独立信息 —— 用户切来切去是在看同一份列表。** v1.75.0 的「前 20 名重叠」审计已经量出 `burn` / `records` / `toolCalls` / `bytes` / `callsPerTurn`（共线）与 `toolEvenness`（覆盖率 37.5%）这 6 个键给不出新的排序，但那条结论只落在文档与 `scripts/audit-sort-keys.mjs` 的输出里，**界面一个字都没说**。本版把实测结论写进下拉文案，照 `pressure`（「压力（≈压缩次数）」，v1.25.0）立下的先例：**只说「和谁排出同一份列表」，不删选项、不改顺序、不动渲染。**
+
+### Added
+
+- **下拉文案标注 6 个键**（`STRINGS.zh` / `STRINGS.en` 共 12 条）：`burn` → 燃烧分（同序记录数）/ `Burn score ≈ Records`（前 20 名与 `records` 重叠 **17/20**）；`records` → 记录数（同序体积）/ `Records ≈ Size`（**17/20** 与 `burn`）；`toolCalls` → 工具调用（同序记录数）/ `Tool calls ≈ Records`（**16/20**）；`bytes` → 体积（排行独立）/ `Size (own order)`（**最高只有 4/20**）；`callsPerTurn` → 每轮调用（部分同序）/ `Calls/turn (partly same)`（**12/20**，过半数但不是同一份列表）；`toolEvenness` → 工具均匀度（六成空）/ `Tool evenness (60% null)`（覆盖率 **37.5%**，即 62.5% 是 null）。
+- **`test/logic.mjs` 新增 393 / 394 两条断言**（392 → 394）。393 断 6 个键的文案与审计结论一致 —— 既断语义记号（同序 / ≈ / 独立 / own / 部分 / 空 / null），也断逐字，所以「把文案改回裸指标名」必红；它还**反向**不许 `bytes` 出现「同序 / same」（ρ 0.92 只是值共线，排行最高只重叠 4/20），也不许 `toolEvenness` 出现「没用 / useless」。394 把 228 的尺子（`zh <= 12` 字、`en <= 32` 字符）套到**全部 15 个键** —— 此前只有 228 / 283 / 291 各盯一个键，剩下 9 个键谁超长也没人管。
+- **`docs/APPS.md`「哪些排序键真的有信息」一节补一段**：6 个键的文案对照表 + 各自的重叠 / 覆盖率依据，并写明 `bytes` 为什么不能写「同序」、`toolEvenness` 的「六成空」为什么不是「没用」。
+
+### Changed
+
+- **只改文案（含随文案一起更新的注释）** —— `SESSION_SORT_KEYS` / `SESSION_SORT_LABELS` / 渲染代码 / 选项顺序一律未动：279 号断言要求每个选项的 `children` 严格等于 `STRINGS.zh.*` 且列表逐项等于 `SESSION_SORT_KEYS`，改渲染会被它拦住；排序偏好存在 `localStorage`（`dsh-git-tree:sort.v1`），删选项是破坏性变更。
+- **382 号断言里 `callsPerTurn` 的逐字期望跟着更新**（`每轮调用次数` → `每轮调用（部分同序）`、`calls per turn` → `Calls/turn (partly same)`）：它守的是「文案就是这一句、没被悄悄改回裸指标名」，不是旧措辞；不同步会留下一处假红。
+- **`client.js` 注释同步（中英各三处）**：`toolEvenness` 原来的「（分布）」、`callsPerTurn` 原来的裸指标名，以及新加的一段「6 个键的测量来源」—— 免得下次有人「顺手」把 `bytes` 写成同序。
+
+### Verified
+
+- `node --check client.js` → 通过，exit 0。
+- `node test/logic.mjs` → **PASS extras 394/394**，0 FAIL，exit 0。
+- `node test/apps-host.mjs` → 全部通过（本版没碰 `index.js`）。
+- `node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（2 条警告是既有的「已有 min-width 或 overflow」跳过项）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`（失败 0 / 警告 2）。
+- `node scripts/pii-scan.mjs` → `PII clean`（扫描 41 个文件，0 条命中）。
+- `npm run changelog:pre-tag` → `PRE-TAG=PASS`，exit 0。
+- **回退验证 ①**：把 `burn` 的文案改回「燃烧分」→ 393 变红（`FAIL extras 393/394`，报「burn 的 zh 文案被改了（应为「燃烧分（同序记录数）」）」）；还原后 `sha256sum -c` 一致、394/394 复绿。
+- **回退验证 ②**：把 `bytes` 改成「体积（同序记录数）」（即误导成同序）→ 393 也变红（报「bytes 的 zh 文案: 体积（同序记录数）」）；同样还原、哈希一致。**这两条证明 393 抓的是「文案与实测脱钩」，不是「只要改了就红」。**
+- **`node scripts/audit-sort-keys.mjs`（本机 200 个会话上限、实际 scanned 189）→ 6 个键的名单与文案依据逐条对上**：`burn` 17/20 与 `records`、`records` 17/20 与 `burn`、`toolCalls` 16/20 与 `burn`、`bytes` 最高 **4/20**、`callsPerTurn` **12/20**（判 `ok` 而非 `dup`，正对应「部分同序」）、`toolEvenness` 覆盖 **37.5%**；汇总「没有独立信息的键（6 个）」一行与本版改的 6 个键完全一致。
+- **宽度实测**：15 个键全量量了一遍，最长是 `toolCalls` 的 zh **11 字**、`toolEvenness` / `callsPerTurn` 的 en **24 字符**，离 12 / 32 的上限还有余量 —— 394 不是勉强压线。
+
+### 已知限制
+
+1. **文案只是提示，不改变任何排序行为**：点 `bytes` 仍按体积排、点 `burn` 仍按燃烧分排；标出来的是「你可能会看到同一份列表」，既不是「这个选项不能点」，也不是「这个键该删」。
+2. **`bytes` 标「排行独立」但 ρ 高达 0.92 —— 两个结论都对**：ρ 量的是值的单调相关，前 20 名重叠量的是用户真正看到的列表，**值高度共线不等于排行相同**。哪天数据变了、它真的和某个键同序，393 会红；那时该改的是文案与依据，不是断言。
+3. **标签受 144px 限制，写不了比现在更详细**：`zh <= 12` 字 / `en <= 32` 字符是硬上限（394），所以只能到「同序 / 部分 / 独立 / 空」这一层，具体数字与推理只能去 `docs/APPS.md`。另外「六成空」取的是本轮 37.5% 覆盖率，会话目录还在长、覆盖率会漂，**结论（六成多的会话量不到）不漂**。
+
 ## [1.76.0] - 2026-12-12
 
 **`dup` 把两种病因相反的重复混成了一个标签。** v1.75.0 只回答「切换排序键后看到的是不是同一份列表」，没回答**为什么**。实测两种成因的处方正好相反：`compactions` 与 `pressure` 前 20 名 20/20 相同，但两边前 20 行里相邻两行都有 **11/19（0.5789）** 取同一个值 —— 96% 的会话是 0，列表其实是被**同一条次级排序（相等值下按 `mtime` 降序）**排出来的，它们量的是不同的事，**删任何一个都不对**；`burn` 与 `toolCalls` 重叠 18/20，但 `burn` 的相邻同值只有 **0.3684**、`toolCalls` 只有 **0.0526** —— 这两个键的**值本身同序**，该合并或删一个。同一个 `dup` 给出相反的下一步动作，所以本版按 `tieRate` 拆成 `dupTie`（靠同一条次级排序）与 `dupValue`（值本身同序）。
