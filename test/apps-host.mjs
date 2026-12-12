@@ -2229,6 +2229,11 @@ ok('GET history → 200 且 ok/nodes/totalRecords 形状对',
   && Array.isArray(histRes.body.nodes) && Number.isInteger(histRes.body.totalRecords),
   JSON.stringify({ status: histRes.status, n: (histRes.body.nodes || []).length }))
 
+ok('正常情况（未超时、一页装得下全部）：hasMore=false / nextBefore=null / truncated=false / incomplete=false（老字段逐字不变）',
+  histRes.body.hasMore === false && histRes.body.nextBefore === null
+  && histRes.body.truncated === false && histRes.body.incomplete === false,
+  JSON.stringify({ hasMore: histRes.body.hasMore, nextBefore: histRes.body.nextBefore, truncated: histRes.body.truncated, incomplete: histRes.body.incomplete }))
+
 const hNodes = histRes.body.nodes || []
 const hBySeq = Object.fromEntries(hNodes.map(n => [n.seq, n]))
 
@@ -2278,6 +2283,10 @@ ok('limit=2 时有 nextBefore 且 hasMore=true',
   Number.isInteger(page1.body.nextBefore) && page1.body.hasMore === true,
   JSON.stringify({ nextBefore: page1.body.nextBefore, hasMore: page1.body.hasMore }))
 
+ok('正常分页（未超时）：incomplete=false 而 truncated 仍按老语义为 true（两个事实不再混成一个布尔）',
+  page1.body.incomplete === false && page1.body.truncated === true && page1.body.hasMore === true,
+  JSON.stringify({ truncated: page1.body.truncated, incomplete: page1.body.incomplete, hasMore: page1.body.hasMore }))
+
 const page2 = await call('/git-tree/history?sessionId=sess-hist&limit=3&before=' + page1.body.nextBefore)
 const p1Seqs = new Set((page1.body.nodes || []).map(n => n.seq))
 const p2Seqs = (page2.body.nodes || []).map(n => n.seq)
@@ -2305,6 +2314,105 @@ const histPost = await call('/git-tree/history?sessionId=sess-hist', { method: '
 ok('POST history → 405 且 allow 含 GET',
   histPost.status === 405 && String(histPost.headers.allow || '').includes('GET'),
   JSON.stringify({ status: histPost.status, allow: histPost.headers.allow }))
+
+/* ===== 预算必须覆盖「映射」阶段；超时不能谎称「没有更早的了」 =====
+ * 缺陷：readSessionLines 有 6 秒预算，读完之后的 mapRecords 却完全在预算之外（lines 越多越久）。
+ * 本机真实会话实测（74.8MB / 28244 行）：读 1194ms + 映射 734ms —— 映射占 38%，却不受任何约束。
+ * 更糟的是响应语义：truncated 一个布尔同时表示「超时（数据不全）」与「正常分页还有更早的」，
+ * 而 hasMore/nextBefore 在超时时照旧算，于是「磁盘上还有 96% 没读到」与「已经翻到头」长得一模一样。
+ * 这里用可控假时钟（与「解压热路径 P1」同一手法）把超时钉成确定性事件，不依赖机器快慢。 */
+const HB_ROOT = join(FIXTURE_DIR, 'sessions-histbudget')
+const HB_PROJECT = join(HB_ROOT, '--histbudget-project--')
+
+/** 每取一次时钟前进 1 秒：6 秒预算 → 第 7 次取值必过期，与真实耗时无关。 */
+async function withFastClock(fn) {
+  const realNow = Date.now
+  const base = realNow()
+  let ticks = 0
+  try {
+    Date.now = () => base + (ticks++ * 1000)
+    return await fn()
+  } finally {
+    Date.now = realNow
+  }
+}
+
+// H1) mapRecords 自己的 deadline：不传 = 老行为；传了就必须中途停手并如实标记
+const HB_LINES = []
+for (let i = 1; i <= 5000; i += 1) {
+  HB_LINES.push(JSON.stringify({ type: 'user/message', seq: i, time: 1000 + i, data: { content: [{ type: 'text', text: '第 ' + i + ' 行' }] } }))
+}
+const hbMapFull = mod.mapRecords(HB_LINES)
+const hbMapCut = await withFastClock(() => mod.mapRecords(HB_LINES, Date.now() + 2500))
+ok('mapRecords 不传 deadline：与加参数前逐字一致（5000 行 → 5000 个节点，timedOut=false）',
+  hbMapFull.nodes.length === 5000 && hbMapFull.totalRecords === 5000 && hbMapFull.timedOut === false,
+  JSON.stringify({ nodes: hbMapFull.nodes.length, totalRecords: hbMapFull.totalRecords, timedOut: hbMapFull.timedOut }))
+/* 127 不是凑出来的数：每 64 行查一次（查在**处理该行之前**），6 秒预算在这里被假时钟折算成
+ * 「第 3 次查表必过期」→ 第 127 行检查时停手，所以是 2*64-1。 */
+ok('mapRecords 受 deadline 约束：预算在映射中途耗尽即停手（5000 行只算 127 行），并如实标 timedOut=true',
+  hbMapCut.timedOut === true && hbMapCut.nodes.length === 127 && hbMapCut.totalRecords === 127,
+  JSON.stringify({ nodes: hbMapCut.nodes.length, totalRecords: hbMapCut.totalRecords, timedOut: hbMapCut.timedOut }))
+
+// H2) 路由层：预算在映射阶段耗尽 → incomplete=true、hasMore 不为 false（不再谎称「没有了」）
+const HB_SLOW_DIR = join(HB_PROJECT, 'hb-slow-map')
+const HB_SLOW_RECORDS = []
+for (let i = 1; i <= 4000; i += 1) {
+  HB_SLOW_RECORDS.push({ type: 'user/message', seq: i, time: 1000 + i, data: { content: [{ type: 'text', text: '慢映射会话第 ' + i + ' 行' }] } })
+}
+writePlainSession(HB_SLOW_DIR, HB_SLOW_RECORDS, new Date(NOW - 20000))
+process.env.GITTREE_SESSIONS_ROOT = HB_ROOT
+mod.resetSessionsCache()
+const hbSlow = await withFastClock(() => call('/git-tree/history?sessionId=hb-slow-map'))
+const hbSlowNodes = hbSlow.body.nodes || []
+ok('映射超时：incomplete=true，nodes/totalRecords 只是部分值（0 < 条数 < 4000，且两者相等）',
+  hbSlow.status === 200 && hbSlow.body.incomplete === true
+  && hbSlowNodes.length > 0 && hbSlowNodes.length < 4000
+  && hbSlow.body.totalRecords === hbSlowNodes.length,
+  JSON.stringify({ status: hbSlow.status, nodes: hbSlowNodes.length, totalRecords: hbSlow.body.totalRecords, incomplete: hbSlow.body.incomplete }))
+ok('映射超时：hasMore=true 且 nextBefore 是能翻的数字（truncated 仍按老表达式为 true）',
+  hbSlow.body.hasMore === true && Number.isInteger(hbSlow.body.nextBefore)
+  && hbSlowNodes.length > 0 && hbSlow.body.nextBefore === hbSlowNodes[0].seq
+  && hbSlow.body.truncated === true,
+  JSON.stringify({ hasMore: hbSlow.body.hasMore, nextBefore: hbSlow.body.nextBefore, truncated: hbSlow.body.truncated, firstSeq: hbSlowNodes[0] && hbSlowNodes[0].seq }))
+/* 翻到空页就收口：hasMore=true 不会变成死循环（客户端 client.js 同时要求 nextBefore 是数字，
+ * 这里给的是「没有更早的」的诚实答案，而不是永远说还有）。 */
+const hbSlowPage2 = await call('/git-tree/history?sessionId=hb-slow-map&before=' + hbSlow.body.nextBefore)
+ok('超时后照样能收口：翻到空页时 hasMore=false / nextBefore=null，incomplete 仍如实为 true',
+  hbSlowPage2.status === 200 && (hbSlowPage2.body.nodes || []).length === 0
+  && hbSlowPage2.body.hasMore === false && hbSlowPage2.body.nextBefore === null
+  && hbSlowPage2.body.incomplete === true,
+  JSON.stringify({ nodes: (hbSlowPage2.body.nodes || []).length, hasMore: hbSlowPage2.body.hasMore, nextBefore: hbSlowPage2.body.nextBefore, incomplete: hbSlowPage2.body.incomplete }))
+
+// H3) 读盘阶段就超时：已经解出来的行必须照样映射（不许退化成 nodes: []）
+if (HAS_ZSTD) {
+  const HB_Z_DIR = join(HB_PROJECT, 'hb-slow-read')
+  mkdirSync(HB_Z_DIR, { recursive: true })
+  const hbFrames = []
+  for (let f = 0; f < 200; f += 1) {
+    const recs = []
+    for (let k = 0; k < 5; k += 1) {
+      const seq = f * 5 + k + 1
+      recs.push(JSON.stringify({ type: 'user/message', seq: seq, time: 1000 + seq, data: { content: [{ type: 'text', text: '慢读会话 ' + seq }] } }) + '\n')
+    }
+    hbFrames.push(zlib.zstdCompressSync(Buffer.from(recs.join(''))))
+  }
+  const hbZFile = join(HB_Z_DIR, 'session.v4.jsonl.zstd')
+  writeFileSync(hbZFile, Buffer.concat(hbFrames))
+  utimesSync(hbZFile, new Date(NOW - 30000), new Date(NOW - 30000))
+  utimesSync(HB_Z_DIR, new Date(NOW - 30000), new Date(NOW - 30000))
+  const hbZ = await withFastClock(() => call('/git-tree/history?sessionId=hb-slow-read'))
+  const hbZNodes = hbZ.body.nodes || []
+  ok('读盘超时：已解出的行照样映射（nodes>0 而不是空数组），incomplete=true、hasMore=true、部分数 < 全量 1000',
+    hbZ.status === 200 && hbZ.body.incomplete === true && hbZNodes.length > 0 && hbZNodes.length < 1000
+    && hbZ.body.hasMore === true && hbZ.body.totalRecords === hbZNodes.length,
+    JSON.stringify({ status: hbZ.status, nodes: hbZNodes.length, totalRecords: hbZ.body.totalRecords, hasMore: hbZ.body.hasMore, incomplete: hbZ.body.incomplete }))
+} else {
+  console.log('  [skip] 本机 Node ' + process.versions.node + ' 没有 zstd API，跳过「读盘超时」这一支')
+}
+
+// 切回 SESS_ROOT：后面还有别的 history 断言（老实现里也这么做）
+process.env.GITTREE_SESSIONS_ROOT = SESS_ROOT
+mod.resetSessionsCache()
 
 /* ===== /history 节点缓存必须是 LRU，不是 FIFO =====
  * 缺陷实录（三个大会话，同一台机器）：A1 1784ms / B1 1099 / A2 12（命中）/ C1 915 / A3 1804（重算）。
@@ -4807,6 +4915,200 @@ ok('所有权检查：A / B / 第三个请求的清单都对（A 1 行、B 200 �
     b: ((owResB.body || {}).sessions || []).length,
     third: ((owThird.body || {}).sessions || []).length,
   }))
+
+/* ===== /history 直接定位：findSessionById 与 scanSessions 必须是同一份东西 =====
+ * 动机：/history 只用 found.dir 与 found.files（拼缓存 fingerprint），一个统计字段都不看，
+ * 但以前为了在清单里找到这一行会跑完整 sessionsSnapshot（窗口 200 个会话解压 + 解析，
+ * 冷缓存实测 ~6.3s 白烧）。新路径只走目录 + 只 stat 命中的那个会话。
+ *
+ * 这里钉的是**结果**而不是实现：两条路拿到的 files 必须逐项相同 —— fingerprint 就是
+ * path:mtime:size 拼的，差一个字段或换一个单位，缓存就永远命中不了（从「慢一次」变成
+ * 「每次都慢」）。断言刻意不看「扫了几次盘」：把 /history 改回 sessionsSnapshot 之后
+ * 这些断言仍应全绿（那是允许的回退，代价是性能，不是正确性）。 */
+const LOC_ROOT = join(FIXTURE_DIR, 'sessions-locate')
+const LOC_PROJECT = join(LOC_ROOT, '--locate--')
+const LOC_A = join(LOC_PROJECT, 'loc-a')
+const LOC_B = join(LOC_PROJECT, 'loc-b')
+const LOC_ROOTDIR = join(LOC_ROOT, 'loc-root')
+const LOC_EMPTY = join(LOC_PROJECT, 'loc-empty')
+writePlainSession(LOC_A, PLAIN_RECORDS, MID)
+writePlainSession(LOC_B, PLAIN_RECORDS, NEWEST)
+writePlainSession(LOC_ROOTDIR, PLAIN_RECORDS, OLDEST) // 会话直接躺在会话根下（另一种合法布局）
+mkdirSync(LOC_EMPTY, { recursive: true })              // 第二层空目录：清单里算一行（files 为空）
+mkdirSync(join(LOC_ROOT, 'loc-empty-root'), { recursive: true }) // 根下空目录：不是会话
+process.env.GITTREE_SESSIONS_ROOT = LOC_ROOT
+mod.resetSessionsCache()
+
+const locScan = await mod.scanSessions(LOC_ROOT)
+const scanOf = (id) => (locScan.all || []).find(s => s.id === id)
+const filesOf = (files) => (files || []).map(f => ({ path: f.path, mtime: f.mtime, size: f.size, zstd: f.zstd }))
+const sameFiles = (a, b) => JSON.stringify(filesOf(a)) === JSON.stringify(filesOf(b))
+
+for (const id of ['loc-a', 'loc-b', 'loc-root']) {
+  const direct = mod.findSessionById(LOC_ROOT, id)
+  const swept = scanOf(id)
+  ok('findSessionById(' + id + ')：files 与 scanSessions 逐项相等（path/mtime/size/zstd，含顺序）',
+    direct !== null && swept !== undefined && sameFiles(direct.files, swept.files),
+    JSON.stringify({ direct: filesOf(direct && direct.files), scanned: filesOf(swept && swept.files) }).slice(0, 240))
+  ok('findSessionById(' + id + ')：dir 与 scanSessions 相同且是绝对路径（前缀核对仍用得到）',
+    direct !== null && swept !== undefined && direct.dir === swept.dir && isAbsolute(direct.dir),
+    JSON.stringify({ direct: direct && direct.dir, scanned: swept && swept.dir }).slice(0, 240))
+}
+
+const locEmptyDirect = mod.findSessionById(LOC_ROOT, 'loc-empty')
+const locEmptySwept = scanOf('loc-empty')
+ok('空目录会话（第二层、没有会话文件）：findSessionById 照样定位到，files=[] 与 scanSessions 一致',
+  locEmptyDirect !== null && locEmptySwept !== undefined
+  && locEmptyDirect.files.length === 0 && locEmptyDirect.files.length === (locEmptySwept.files || []).length,
+  JSON.stringify({ direct: locEmptyDirect && locEmptyDirect.files.length, scanned: locEmptySwept && (locEmptySwept.files || []).length }))
+ok('根下的空目录不会被当成会话：findSessionById → null（与 listSessionDirs 同一判据）',
+  mod.findSessionById(LOC_ROOT, 'loc-empty-root') === null)
+ok('不存在的 id → null（调用方照样 404）', mod.findSessionById(LOC_ROOT, 'loc-no-such') === null)
+ok('穿越字符的 id → null（findSessionById 自己先过 SESSION_ID_RE，正则在前、拼路径在后）',
+  mod.findSessionById(LOC_ROOT, '../loc-a') === null
+  && mod.findSessionById(LOC_ROOT, 'a/b') === null
+  && mod.findSessionById(LOC_ROOT, '') === null
+  && mod.findSessionById(LOC_ROOT, '..') === null)
+
+/* /history 的缓存键 = 会话文件 path:mtime:size 拼接串。第一次调用后缓存里必须出现
+ * **按 scanSessions 的 files 算出来的那把键**（= 老路径的键），否则就说明新路径给的 files
+ * 口径不同；第二次调用响应体逐字节相同、缓存条目与顺序不变（命中而不是换一份）。 */
+const locKey = filesOf(scanOf('loc-b').files).map(f => f.path + ':' + f.mtime + ':' + f.size).join('|')
+const locFirst = await call('/git-tree/history?sessionId=loc-b')
+const locKeysAfterFirst = mod.historyCacheInfo().keys.slice()
+ok('/history（直接定位）200 且缓存键 = scanSessions 口径的 path:mtime:size 拼接串（与老路径同一把键）',
+  locFirst.status === 200 && locFirst.body.ok === true && locKeysAfterFirst.includes(locKey),
+  JSON.stringify({ status: locFirst.status, inCache: locKeysAfterFirst.includes(locKey), size: locKeysAfterFirst.length }))
+/* 契约：老字段一个都不许少、改名或换类型；新增字段只能是**明确记名的**那几个。
+ * 这条断言原来是「键集合逐字等于 7 个老字段」，而「超时导致数据不全」与「正常分页还有更早的」
+ * 混在 truncated 一个布尔里无法区分，必须新增 incomplete —— 那是唯一的键集合变化，
+ * 所以这里从「等于 7 个」放宽成「老 7 个都在 + 只多出 incomplete」，防回归的强度不变：
+ * 少一个、改名、或者多出任何没记名的字段，仍然会红。 */
+ok('/history 响应体老字段一个都没少或改名（ok/sessionId/nodes/nextBefore/hasMore/totalRecords/truncated；只新增 incomplete）',
+  ['ok', 'sessionId', 'nodes', 'nextBefore', 'hasMore', 'totalRecords', 'truncated']
+    .every(k => Object.prototype.hasOwnProperty.call(locFirst.body, k))
+  && Object.keys(locFirst.body).sort().join(',') === 'hasMore,incomplete,nextBefore,nodes,ok,sessionId,totalRecords,truncated',
+  Object.keys(locFirst.body).sort().join(','))
+const locSecond = await call('/git-tree/history?sessionId=loc-b')
+const locKeysAfterSecond = mod.historyCacheInfo().keys.slice()
+ok('/history 第二次调用命中同一份缓存（响应体逐字节相同、缓存条目与顺序不变 = 没有重算再塞一份）',
+  JSON.stringify(locFirst.body) === JSON.stringify(locSecond.body)
+  && JSON.stringify(locKeysAfterSecond) === JSON.stringify(locKeysAfterFirst),
+  JSON.stringify({ sameBody: JSON.stringify(locFirst.body) === JSON.stringify(locSecond.body), keys: locKeysAfterSecond.length }))
+const locRootHist = await call('/git-tree/history?sessionId=loc-root')
+ok('/history 认得「会话直接躺在会话根下」这种布局（老路径由 listSessionDirs 兼容：200 而不是 404）',
+  locRootHist.status === 200 && locRootHist.body.ok === true && Array.isArray(locRootHist.body.nodes)
+  && typeof locRootHist.body.totalRecords === 'number',
+  JSON.stringify({ status: locRootHist.status, total: locRootHist.body.totalRecords }))
+const locEmptyHist = await call('/git-tree/history?sessionId=loc-empty')
+ok('/history 空会话（files=[]）仍走 200 + 空 nodes 的早退分支（与老路径同一响应体）',
+  locEmptyHist.status === 200 && locEmptyHist.body.totalRecords === 0 && Array.isArray(locEmptyHist.body.nodes)
+  && locEmptyHist.body.nodes.length === 0 && locEmptyHist.body.nextBefore === null
+  && locEmptyHist.body.hasMore === false && locEmptyHist.body.truncated === false,
+  JSON.stringify(locEmptyHist.body).slice(0, 200))
+
+const locMissingRes = await call('/git-tree/history?sessionId=loc-no-such')
+ok('GET history 不存在的 session（直接定位路径）→ 404 not-found',
+  locMissingRes.status === 404 && locMissingRes.body.code === 'not-found', JSON.stringify(locMissingRes.body))
+const locTraversal = await call('/git-tree/history?sessionId=..%2Floc-a')
+const locTraversal2 = await call('/git-tree/history?sessionId=..%252F..%252Fetc')
+ok('GET history 穿越 id 仍 → 400 bad-request（白名单正则先于拼路径，顺序没反）',
+  locTraversal.status === 400 && locTraversal.body.code === 'bad-request'
+  && locTraversal2.status === 400 && locTraversal2.body.code === 'bad-request',
+  JSON.stringify({ a: locTraversal.status, b: locTraversal2.status }))
+
+/* ===== /stats 的现场补算绝不污染 /sessions 的缓存快照 =====
+ * 缺陷三步（同一份磁盘数据，中间只多看了一眼详情）：
+ *   ① /sessions?limit=200  → scanned=200，窗口内每行 burn=50
+ *   ② /stats?sessionId=<窗口外会话>
+ *   ③ /sessions?limit=200  → scanned 变 201，burn 全表被重算（分母 maxRecords 从 2 变 300）
+ * 根因：/stats 里 Object.assign(found, measured) 的 found 是 30 秒缓存快照**里的那一行本身**。
+ * 下面把三步都钉死：窗口恒为 200 行，第 201–205 个会话在窗口外（records=null），
+ * 其中一个有 300 条记录 —— 只要它的统计被写回缓存，窗口内每行的 burn 就从 50 掉到 0.3。 */
+const POLLUTE_ROOT = join(FIXTURE_DIR, 'sessions-window')
+const POLLUTE_PROJECT = join(POLLUTE_ROOT, '--window--')
+mkdirSync(POLLUTE_PROJECT, { recursive: true })
+for (let i = 0; i < 200; i += 1) {
+  writePlainSession(join(POLLUTE_PROJECT, 'win-' + String(i).padStart(3, '0')),
+    burnRecords(2, 0, 0, null), new Date(NOW - 1000 - i * 10))
+}
+// 窗口外：mtime 比窗口内任何一行都旧。out-big 有 300 条记录，专门用来顶穿 burn 的分母。
+const OUT_IDS = ['out-big', 'out-1', 'out-2', 'out-3', 'out-4']
+OUT_IDS.forEach((id, idx) => {
+  writePlainSession(join(POLLUTE_PROJECT, id),
+    burnRecords(id === 'out-big' ? 300 : 3, 0, 0, null),
+    new Date(NOW - 100000 - idx * 10))
+})
+process.env.GITTREE_SESSIONS_ROOT = POLLUTE_ROOT
+mod.resetSessionsCache()
+
+/** 列表指纹：scanned/total + 每一行的 (id, records, compactions, toolCalls, burn, statsReady)。
+ *  逐字相等就等于「磁盘没变时，同一个请求必须给同一个答案」。 */
+const listFingerprint = (body) => JSON.stringify({
+  scanned: body.scanned,
+  total: body.total,
+  truncated: body.truncated,
+  rows: (body.sessions || []).map(s => [s.id, s.records, s.compactions, s.toolCalls, s.burn, s.statsReady]),
+})
+
+// W1) 冷扫描：205 个会话，窗口 200；窗口外 5 个拿不到统计（records=null，不充数）
+const wCold = await call('/git-tree/sessions?limit=200')
+const wColdRows = wCold.body.sessions || []
+ok('W1 冷扫描：total=205 / truncated=true / scanned=200（窗口外 5 个没统计，不充数）',
+  wCold.status === 200 && wCold.body.total === 205 && wCold.body.truncated === true
+  && wCold.body.scanned === 200 && wColdRows.length === 200,
+  JSON.stringify({ total: wCold.body.total, truncated: wCold.body.truncated, scanned: wCold.body.scanned, n: wColdRows.length }))
+ok('W1b 窗口内每行都真算出来了（records=2 / burn=50：分母 maxRecords=2 时的冻结公式）',
+  wColdRows.every(s => s.records === 2 && s.burn === 50 && s.statsReady === true),
+  JSON.stringify({ records: [...new Set(wColdRows.map(s => s.records))], burn: [...new Set(wColdRows.map(s => s.burn))] }))
+ok('W1c 窗口外的 5 个会话不在这一页里（limit=200 只发窗口内的行）',
+  wColdRows.every(s => !OUT_IDS.includes(s.id)), OUT_IDS.join(','))
+const wBefore = listFingerprint(wCold.body)
+
+// W2) 查窗口外会话的详情：补算结果必须真实（records=300、statsReady=true）
+const wStats = await call('/git-tree/stats?sessionId=out-big')
+const wStatsSession = (wStats.body && wStats.body.session) || {}
+ok('W2 /stats 对窗口外会话仍返回真实补算结果（records=300 / statsReady=true，不是 null）',
+  wStats.status === 200 && wStats.body.ok === true && wStatsSession.id === 'out-big'
+  && wStatsSession.records === 300 && wStatsSession.statsReady === true,
+  JSON.stringify({ status: wStats.status, records: wStatsSession.records, statsReady: wStatsSession.statsReady, burn: wStatsSession.burn }))
+ok('W2b /stats 响应体字段一个都没变（ok/session/rhythm/effectiveness/dispatch/turns/calls/callsPerTurn/retries）',
+  Object.keys(wStats.body).sort().join(',') === 'calls,callsPerTurn,dispatch,effectiveness,ok,retries,rhythm,session,turns',
+  Object.keys(wStats.body).sort().join(','))
+
+// W3) 最关键的一条：查完详情再看列表，答案必须逐字不变（旧代码在这里会红）
+const wAfterList = await call('/git-tree/sessions?limit=200')
+const wAfter = listFingerprint(wAfterList.body)
+const burnsOf = (body) => [...new Set((body.sessions || []).map(s => s.burn))].join('/')
+ok('W3 查详情不污染列表：scanned 200→200、窗口内 200 行的 records/burn/statsReady 逐字不变',
+  wAfter === wBefore,
+  'same=' + (wAfter === wBefore)
+  + ' scanned=' + wCold.body.scanned + '->' + wAfterList.body.scanned
+  + ' burn=' + burnsOf(wCold.body) + '->' + burnsOf(wAfterList.body))
+
+// W4) 「缓存里那一行本身没被改」的等价观测：翻到窗口外那 5 行，它们**仍然**是未统计
+const wOutPage = await call('/git-tree/sessions?limit=5&offset=200')
+const wOutRows = wOutPage.body.sessions || []
+ok('W4 缓存行本身没被改：offset=200 翻到窗口外 5 行，records/statsReady/burn 仍是 null/false/null',
+  wOutRows.length === 5
+  && wOutRows.every(s => s.records === null && s.statsReady === false && s.burn === null)
+  && wOutRows.map(s => s.id).sort().join(',') === OUT_IDS.slice().sort().join(','),
+  JSON.stringify(wOutRows.map(s => [s.id, s.records, s.statsReady, s.burn])))
+
+// W5) 并发补算（5 个 > SESSIONS_CONCURRENCY=4）：排队的都要拿到自己的真实结果，不能丢
+const wConcurrent = await Promise.all(OUT_IDS.map(id => call('/git-tree/stats?sessionId=' + id)))
+ok('W5 并发打 5 个窗口外会话：每个都返回自己的真实 records（300 / 3），闸门只排队不丢结果',
+  wConcurrent.every((r, i) => r.status === 200
+    && (r.body.session || {}).id === OUT_IDS[i]
+    && (r.body.session || {}).records === (OUT_IDS[i] === 'out-big' ? 300 : 3)
+    && (r.body.session || {}).statsReady === true),
+  JSON.stringify(wConcurrent.map((r, i) => [OUT_IDS[i], (r.body.session || {}).records, (r.body.session || {}).statsReady])))
+
+// W6) 并发之后列表仍然逐字不变（污染防线的最后一道）
+const wFinal = await call('/git-tree/sessions?limit=200')
+ok('W6 并发补算之后 /sessions 仍与冷扫描逐字相同（补算永远只影响它自己那个响应）',
+  listFingerprint(wFinal.body) === wBefore,
+  'scanned=' + wFinal.body.scanned + ' same=' + (listFingerprint(wFinal.body) === wBefore))
 
 delete process.env.GITTREE_SESSIONS_ROOT
 mod.resetSessionsCache()

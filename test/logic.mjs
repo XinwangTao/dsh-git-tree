@@ -1164,7 +1164,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 402; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明） */
+const EXTRA_TOTAL = 407; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -7731,6 +7731,147 @@ testExtra('402 响应级 statsMissing>0 才出「N 行未统计」说明，中�
   assert.ok(/statsMissing: data\.statsMissing/.test(src), 'statsMissing 没从响应里存下来');
   assert.ok(/const sessBudgetText = sessStatsNoteText[\s\S]{0,120}sessionBudgetNote\(sessInfo, sessBurnNullCount, lang\);/.test(src),
     '新 Host 上预算说明没有让位（同一件事会说两遍）');
+});
+
+/* 403 incomplete=true：预览横幅/树区上真的多出一句「本次只读到部分记录」，中英成对且只描述 */
+testExtra('403 incomplete=true 时预览说明多出「本次只读到部分记录」，分页那句不丢、中英都不判好坏', () => {
+  // Host 因为预算超时只给出了其中两条：截断（分页）与不完全（数据本身）同时成立
+  const inc = { id: 'session-inc', status: 'ok', nodes: [{ seq: 2 }, { seq: 3 }], truncated: true, hasMore: true, incomplete: true };
+  const zh = X.previewNoteText(inc, 'zh');
+  const en = X.previewNoteText(inc, 'en');
+  // ① 两件事都要在：先说看得见的范围（只加载了最近的 N 条），再说数据本身的缺口（不完全）
+  assert.ok(zh.indexOf(X.t('zh', 'previewLimited', { n: 2 })) === 0, 'zh 丢了「只加载了最近的 N 条」: ' + zh);
+  assert.ok(zh.indexOf(X.STRINGS.zh.previewIncomplete) > 0, 'zh 没带「本次只读到部分记录」: ' + zh);
+  assert.ok(en.indexOf(X.t('en', 'previewLimited', { n: 2 })) === 0, 'en 丢了「only the latest N」: ' + en);
+  assert.ok(en.indexOf(X.STRINGS.en.previewIncomplete) > 0, 'en 没带「only part of the records」: ' + en);
+  // ② 没有截断但数据不全（Host 只给了这几条、也没说还有更早的）也照样要说明
+  const incOnly = { id: 'session-inc', status: 'ok', nodes: [{ seq: 9 }], truncated: false, hasMore: false, incomplete: true };
+  assert.strictEqual(X.previewNoteText(incOnly, 'zh'), X.STRINGS.zh.previewIncomplete,
+    '只有 incomplete 时说明条应正好是那句');
+  // ③ lang 缺省回落 zh（与其它预览文案同一规矩）
+  assert.strictEqual(X.previewNoteText(inc), X.previewNoteText(inc, 'zh'));
+  // ④ 只描述、不判好坏：禁用词一个都不许出现
+  const badZh = /失败|错误|损坏|糟糕/;
+  const badEn = /failed|failure|error|broken|bad/i;
+  ['previewIncomplete', 'previewIncompleteEmpty', 'previewIncompleteTitle', 'previewIncompletePage', 'historyIncomplete'].forEach((key) => {
+    assert.strictEqual(badZh.test(X.STRINGS.zh[key]), false, 'zh 文案在判好坏（' + key + '）: ' + X.STRINGS.zh[key]);
+    assert.strictEqual(badEn.test(X.STRINGS.en[key]), false, 'en 文案在判好坏（' + key + '）: ' + X.STRINGS.en[key]);
+    // 长度参照现有提示：一条横幅的量级，不能写成一整段
+    assert.ok(X.STRINGS.zh[key].length <= 40, 'zh 文案过长（' + key + '）: ' + X.STRINGS.zh[key].length);
+    assert.ok(X.STRINGS.en[key].length <= 130, 'en 文案过长（' + key + '）: ' + X.STRINGS.en[key].length);
+  });
+});
+
+/* 404 最坏一格：nodes:0 + incomplete=true 是「这次没读出来」，不是「这个会话没有记录」 */
+testExtra('404 nodes:0 + incomplete=true 说「这次没读出来」，绝不落到「没有记录 / 被修剪掉」那句', () => {
+  const emptyInc = { id: 'session-empty-inc', status: 'empty', nodes: [], incomplete: true };
+  const zh = X.previewNoteText(emptyInc, 'zh');
+  const en = X.previewNoteText(emptyInc, 'en');
+  assert.strictEqual(zh, X.STRINGS.zh.previewIncompleteEmpty);
+  assert.strictEqual(en, X.STRINGS.en.previewIncompleteEmpty);
+  assert.notStrictEqual(zh, X.STRINGS.zh.previewEmpty,
+    '空树 + 数据不全被说成了「历史已被压缩修剪掉」—— 有 2.8 万条但一条没读出来时这就是假话');
+  // 标题与说明同源：两边都必须切到「这次没读出」这一组，不能一个说没读出、一个说被修剪掉
+  assert.strictEqual(X.previewEmptyTitleKey(emptyInc), 'previewIncompleteTitle');
+  assert.notStrictEqual(X.previewEmptyTitleKey(emptyInc), 'previewEmptyTitle');
+  assert.notStrictEqual(X.STRINGS.zh.previewIncompleteTitle, X.STRINGS.zh.previewEmptyTitle);
+  // 真的没有记录（incomplete=false）仍然说原句 —— 新说法不能把「空会话」也一起改掉
+  const emptyDone = { id: 'session-empty-done', status: 'empty', nodes: [], incomplete: false };
+  assert.strictEqual(X.previewNoteText(emptyDone, 'zh'), X.STRINGS.zh.previewEmpty);
+  assert.strictEqual(X.previewNoteText(emptyDone, 'en'), X.STRINGS.en.previewEmpty);
+  assert.strictEqual(X.previewEmptyTitleKey(emptyDone), 'previewEmptyTitle');
+  // 翻页同一格：这一页 0 条 + incomplete 是「没读出来」，不是「已经到底」
+  const paged = { sid: 'session-empty-inc', nodes: [], next: null, more: false, loading: false, dead: true, reason: 'incomplete' };
+  const pageNote = X.previewPageNoteText(paged, 'zh');
+  assert.strictEqual(pageNote, X.STRINGS.zh.previewIncompletePage);
+  assert.notStrictEqual(pageNote, X.STRINGS.zh.previewPageStuck,
+    '这一页没读出来被说成了「没有更早的记录了（已经到底）」');
+  // 老理由不受影响：「到底」还是原来那句
+  assert.strictEqual(X.previewPageNoteText({ sid: 's', dead: true, reason: 'no-growth' }, 'zh'), X.STRINGS.zh.previewPageStuck);
+});
+
+/* 405 向后兼容（本切片最重要的一条）：老 Host 没有 incomplete 这个键 → 一句新文案都不出现 */
+testExtra('405 老 Host 缺失 incomplete：预览说明/空树标题/说明条逐字回到升级前，一句新文案都不出现', () => {
+  // ① ok + 截断：逐字仍是「只加载了最近的 N 条」
+  const okLegacy = { id: 'session-legacy', status: 'ok', nodes: [{ seq: 1 }, { seq: 2 }], truncated: true, hasMore: true };
+  assert.strictEqual(X.previewNoteText(okLegacy, 'zh'), X.t('zh', 'previewLimited', { n: 2 }));
+  assert.strictEqual(X.previewNoteText(okLegacy, 'en'), X.t('en', 'previewLimited', { n: 2 }));
+  // ② 空树：仍是「历史已被压缩修剪掉，读不到事件」+ 原标题
+  const emptyLegacy = { id: 'session-legacy', status: 'empty', nodes: [] };
+  assert.strictEqual(X.previewNoteText(emptyLegacy, 'zh'), X.STRINGS.zh.previewEmpty);
+  assert.strictEqual(X.previewEmptyTitleKey(emptyLegacy), 'previewEmptyTitle');
+  assert.strictEqual(X.previewEmptyTitleKey(emptyLegacy), X.previewEmptyTitleKey({ id: 'x', status: 'empty', nodes: [], incomplete: false }));
+  // ③ 坏形状（字符串 / 数字 / 对象 / null）都不算 true —— 只认布尔 true，不然会出现假警报
+  ['true', 1, {}, [], null, 0].forEach((v) => {
+    const p = { id: 'session-legacy', status: 'empty', nodes: [], incomplete: v };
+    assert.strictEqual(X.previewNoteText(p, 'zh'), X.STRINGS.zh.previewEmpty, '坏形状触发了新文案: ' + String(v));
+    assert.strictEqual(X.previewEmptyTitleKey(p), 'previewEmptyTitle', '坏形状触发了新标题: ' + String(v));
+    const okp = { id: 'session-legacy', status: 'ok', nodes: [{ seq: 1 }], truncated: true, hasMore: true, incomplete: v };
+    assert.strictEqual(X.previewNoteText(okp, 'zh'), X.t('zh', 'previewLimited', { n: 1 }), '坏形状触发了新文案: ' + String(v));
+  });
+  // ④ 说明条（当前会话）：没有 incomplete / false / null 三种输入产出完全相同（都是 null = 不占位）
+  const ctxBase = { compactions: 0, history: null, nodes: 0, heavy: false };
+  assert.strictEqual(X.historyHint(ctxBase, 'zh'), null);
+  [undefined, false, null, 0, 'true', {}].forEach((v) => {
+    assert.strictEqual(X.historyHint(Object.assign({}, ctxBase, { incomplete: v }), 'zh'), null,
+      '老 Host / 坏形状不该冒出说明条: ' + String(v));
+  });
+  // ⑤ 现有说明条的判据一点没变：重会话降档那句逐字相同
+  const heavyCtx = { compactions: 0, history: null, nodes: X.HEAVY_NODES + 1 };
+  assert.strictEqual(X.historyHint(heavyCtx, 'zh').text,
+    X.t('zh', 'historyHeavy', { nodes: X.HEAVY_NODES + 1, rows: X.HEAVY_MAX_ROWS }));
+  // ⑥ 翻页的其它老理由不变：degraded / unsupported / no-seq 各走原句
+  assert.strictEqual(X.previewPageNoteText({ dead: true, reason: 'degraded' }, 'zh'), X.STRINGS.zh.previewDegraded);
+  assert.strictEqual(X.previewPageNoteText({ dead: true, reason: 'unsupported' }, 'zh'), X.STRINGS.zh.previewNoFetch);
+  assert.strictEqual(X.previewPageNoteText({ dead: true, reason: 'no-seq' }, 'zh'), X.STRINGS.zh.previewPageStuck);
+});
+
+/* 406 当前会话的磁盘历史：incomplete=true 由现有 .gt-history-hint 说明条说，不另造视觉语言 */
+testExtra('406 当前会话磁盘历史 incomplete=true → 现有说明条说「本次只读到部分记录」，优先级在降档之前', () => {
+  const hint = X.historyHint({ compactions: 0, history: null, nodes: 0, incomplete: true }, 'zh');
+  assert.ok(hint && hint.level === 'info', '没有产出 info 说明条');
+  assert.strictEqual(hint.text, X.STRINGS.zh.historyIncomplete);
+  assert.strictEqual(X.historyHint({ compactions: 0, history: null, nodes: 0, incomplete: true }, 'en').text,
+    X.STRINGS.en.historyIncomplete);
+  assert.strictEqual(X.historyHint({ compactions: 0, history: null, nodes: 0, incomplete: true }).text,
+    X.historyHint({ compactions: 0, history: null, nodes: 0, incomplete: true }, 'zh').text, 'lang 缺省应回落 zh');
+  // 优先级：数据本身不全比「主动降档」更需要先说（降档是插件自己砍的，不全是 Host 没读完）
+  const heavyInc = X.historyHint({ compactions: 0, history: null, nodes: X.HEAVY_NODES + 1, incomplete: true }, 'zh');
+  assert.strictEqual(heavyInc.text, X.STRINGS.zh.historyIncomplete, 'incomplete 被降档那句盖住了');
+  // 但也只是「先说」：不算缺口时它照样是 info 级灰字，不是警告色
+  assert.strictEqual(heavyInc.level, 'info');
+});
+
+/* 407 接线：三态从响应存进状态 → 标题/说明/说明条都接上；纯函数再好不上屏也等于零 */
+testExtra('407 接线：incomplete 按三态读入（缺失≠false），空树标题/预览说明/磁盘说明条三处都接上', () => {
+  // ① 读响应：typeof 判布尔，缺失存 null（缺失不是 false —— 那是老 Host 不知道）
+  assert.ok(/const incomplete = typeof data\.incomplete === 'boolean' \? data\.incomplete : null;/.test(src),
+    'incomplete 没有按三态读（缺失被压成 false 了）');
+  // ② 预览状态：两个出口（empty / ok）都带上它
+  assert.ok(/status: 'empty', nodes: EMPTY, totalRecords: totalRecords,\s*\n\s*hasMore: hasMore, truncated: truncated, incomplete: incomplete, reason: '',/.test(src),
+    '预览 empty 分支没带 incomplete');
+  assert.ok(/status: 'ok', nodes: nodes, totalRecords: totalRecords,\s*\n\s*hasMore: hasMore, truncated: truncated, incomplete: incomplete, reason: '',/.test(src),
+    '预览 ok 分支没带 incomplete');
+  // ③ 磁盘那条路径：存下来 + 交给现有说明条
+  assert.ok(/setDiskIncomplete\(typeof data\.incomplete === 'boolean' \? data\.incomplete : null\);/.test(src),
+    '磁盘加载没记 incomplete');
+  assert.ok(/incomplete: diskIncomplete === true,/.test(src), 'incomplete 没交给 historyHint');
+  // ④ 上屏：空树标题跟 incomplete 走（老字面量必须已被替换），说明仍走 previewNoteText
+  assert.strictEqual(src.indexOf("tt('previewEmptyTitle')"), -1, '空树标题还没跟着 incomplete 走');
+  assert.ok(src.indexOf('tt(previewEmptyTitleKey(preview))') >= 0, '空树标题没接上 previewEmptyTitleKey');
+  assert.ok(src.indexOf('previewNoteText(preview, lang, previewPage)') >= 0, '预览说明没接进渲染');
+  // ⑤ 翻页那条：0 条 + incomplete 走新理由，不落进 no-growth
+  assert.ok(/data\.incomplete === true && data\.nodes\.length === 0/.test(src), '翻页没区分「0 条 + 数据不全」');
+  assert.ok(/previewPageFail\(prev, sid, 'incomplete'\)/.test(src), '翻页没走 incomplete 这个理由');
+  // ⑥ 中英成对（键集相等由第 1 条兜底，这里再钉一次存在与非空）
+  ['previewIncomplete', 'previewIncompleteEmpty', 'previewIncompleteTitle', 'previewIncompletePage', 'historyIncomplete'].forEach((key) => {
+    ['zh', 'en'].forEach((lg) => {
+      assert.ok(typeof X.STRINGS[lg][key] === 'string' && X.STRINGS[lg][key].trim().length > 0, lg + ' 缺 ' + key);
+    });
+  });
+  // ⑦ 不新增 CSS 类：提示都复用现有 .gt-preview-note / .gt-history-hint / .gt-empty
+  assert.strictEqual(src.indexOf('.gt-incomplete'), -1, '发明了新的 CSS 类');
+  assert.ok(src.indexOf("'gt-history-hint'") >= 0 && src.indexOf("'gt-preview-note'") >= 0);
 });
 
 if (extraFailures.length) {

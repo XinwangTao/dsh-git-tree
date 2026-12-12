@@ -2,6 +2,59 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.89.0] - 2026-12-13
+
+**四个缺陷，全在「我一直在用、从没验证过」的地方。** 这一版没有新功能、没有排障、没有性能实验 —— 它来自一次对「预算」的追问：`/history` 有 6 秒读盘预算、`/sessions` 有 6 秒扫盘预算，两段都写了注释、都有实测数字，看起来是这个仓库里最不需要怀疑的代码。但**预算管的是「读多久」，没有人管「读完之后又干了什么」，也没有人管「超时之后对用户说了什么」**。于是四个缺陷各自成立：一个为了拿两个字段把 200 个会话全算了一遍；一个让 GET 请求改写了另一个 GET 请求的答案；一个把 38% 的工作量放在预算之外；一个丢了 78% 的数据却告诉用户「没有更早的了」。四个的共同点是：**没有语法错误、没有坏味道、跑起来也不报错**，错的是「它做的事」和「它说的事」不是一回事。
+
+### Added
+
+- **`findSessionById(root, id)`：按 id 直接定位，不再为两个字段扫全盘。** `/history` 只要 `dir` 与 `files`（拼缓存 `fingerprint`），一个统计值都不看，却调了 `sessionsSnapshot()` —— 全盘遍历 + 给窗口里 200 个会话解压算全套统计（6 秒预算）。新函数只枚举目录、只 stat 命中的那一个会话；`files` 复用与 `scanSessions` 同一个 `sessionFiles()`，**四个字段（`path` / `size` / `mtime` / `zstd`）逐项相同、顺序也相同**，所以 `fingerprint` 仍是同一把键，缓存照样命中。目录布局的两处细节按 `listSessionDirs` 复制：根下的空目录继续当项目目录往下看一层、顶层目录一旦有会话文件就不再当项目目录。同一个 id 出现在多个目录下时取 `mtime` 最大的一行（与 `scanSessions` 的 mtime 降序稳定排序挑到的一致）。
+- **`/history` 新增 `incomplete`（布尔）**：专指「预算超时，磁盘上的数据没读完」。`truncated` 是混合语义（超时 **或** 正常分页还有更早的），判断「这次是不是数据不全」读它。
+- **`HISTORY_MAP_GRACE_MS = 1000`**：读盘已经把预算吃满时，映射阶段改用这个封顶值而不是 0 —— 否则「超时」会退化成「一条节点都不给」。
+- **客户端四个文案键**：`previewIncomplete`（说明条）、`previewIncompleteEmpty`（空树正文）、`previewIncompletePage`（整页失败）、`previewIncompleteTitle`（空树标题）。**复用现有机制**（`.gt-preview-note` / `.gt-history-hint`），没有造新的视觉语言。
+- **断言 46 条（`test/apps-host.mjs` 431 → 477 ok；`test/logic.mjs` 402 → 407）**：按缺陷分组 —— 直接定位与 `scanSessions` 逐项相等、`/sessions` 不被 `/stats` 改写（含 5 并发）、`mapRecords` 的 deadline、`incomplete` 三态与 `hasMore` 覆盖、客户端三处接线。
+
+### Changed
+
+- **`/history` 不再是 `sessionsSnapshot()` 的调用方**：定位改走 `findSessionById`，安全底线（解析后必须真的在会话根内、比到「根 + 分隔符」）与 `SESSION_ID_RE` 白名单两道都原样保留。
+- **`/stats` 的补算结果只进副本 `view`，绝不回写 `found`**：`found` 是 30 秒缓存快照里那一行**本身**，`Object.assign(found, measured)` 会把整份快照改脏 —— 下一个 `/sessions` 的 `scanned` 凭空 +1，`burn` 的分母（`records` / `compactions` / `toolCalls` 各自的最大值）跟着变，于是「只是看了一眼某个会话的详情」就改写了另一个请求的答案，而磁盘一个字都没动。**同一份磁盘数据必须永远给出同一个答案。**
+- **`view` 的拷贝深度是浅拷贝 + 三个嵌套统计对象各复一层**：出口今天只读标量（`publicSession` / `burnMap` 全读标量，`sendJson` 只做序列化），浅拷贝够用；但「响应对象与缓存行共享引用」本身就是下一次污染的入口（将来谁写一下 `view.retries.byCode` 就把缓存改了），复一层只花一次小对象拷贝，不值得留坑。
+- **`burn` 的分母不能被这次补算看见**：`burnMap(value.all.map(row => row === found ? view : row))` —— 窗口外的会话在 `/stats` 里拿到的是「如果扫描窗口包含它」的那个分，而 `/sessions` 下一次仍然看到它 `records=null` / `burn=null`，两边都没有改口。
+- **现场补算加了信号量**（复用 `SESSIONS_CONCURRENCY`，排队不吃预算）：此前并发查 10 个未统计会话 = 10 份 8 秒解压并行。
+- **`mapRecords(lines, deadline)` 每 64 行查一次钟，超时停手并返回 `timedOut`**：`readSessionLines` 的 6 秒预算只覆盖读盘，读完之后的映射原本没有任何 deadline 检查 —— 实测真实会话 read 1194ms + map 734ms，**map 占 38% 的工作量且完全不受约束**。`ticks` 只在设了 `budget` 时自增，没设就是零开销。
+- **`truncated` 的表达式逐字保留，`hasMore` 改成 `dataHasOlder || (incomplete && oldest !== null)`**：老客户端与老断言都依赖 `truncated` 的旧语义，改它就是破坏它们；而「超时导致数据不全」和「正常分页还有更早的」是**两个完全不同的事实**，以前被一个布尔混在一起，超时时 `hasMore` 会回 `false` —— 那是在撒谎。**为什么不会死循环**：客户端要求 `hasMore === true` **且** `nextBefore` 是数字才留「加载更早」按钮，翻到空页时 `oldest` 为 `null`，这里就会回 `false`，最多多走一页；`oldest` 为 `null` 时给 `hasMore=true` 配 `nextBefore=null` 是空承诺，客户端本来也会忽略。
+- **客户端接上 `incomplete` 三态**：`true` 只读到一部分、`false` 完整、`null`（老 Host 没有这个键）不知道。`nodes: 0` + `incomplete: true` 说「这次没能读出记录（读取预算用完），记录可能还有更多」，**绝不落到「这个会话没有记录」**；`incomplete` 缺失时**一句新文案都不出现**，行为与升级前逐字相同。
+
+### Verified
+
+- **缺陷一（同一会话、独立进程）**：先打过 `/sessions`（缓存热）→ `/history` 1203ms；直接打 `/history`（缓存冷，两次）→ 7523ms / 7522ms。**修后（小会话，独立进程）：6368ms → 16ms、6796ms → 14ms**（降幅约 99.7%，节点数完全相同）。大会话仍约 2 秒 —— 那是解压它自己 30MB 文件的真实成本，不是浪费。
+- **缺陷二（同一份磁盘，中间只是看了一眼某个会话的详情）**：
+  ```
+  1. /sessions?limit=200   -> scanned=200  min burn=0.00
+  2. /stats?sessionId=<窗口外的会话>
+  3. /sessions?limit=200   -> scanned=201  min burn=0.40   <- 磁盘没有任何变化
+  ```
+  修后 `scanned 200→200`、`burn 50→50`（修前 `200→201`、`50→0.3`）。
+- **缺陷三（真实会话 74.8MB / 28244 行）**：read 1194ms + map 734ms，map 占 38% 的工作量且不受约束；加 deadline 后超时能停手。
+- **缺陷四（用加速时钟模拟慢机器/大文件）**：
+  ```
+  正常时钟: 5 页翻完, 9717/9717 条
+  40 倍时钟: 1 页, hasMore=false, nextBefore=null,
+             maxSeq 6168（真实 28246）→ 78% 的事件不可达
+  400 倍时钟: nodes=0, hasMore=false  <- 用户看到「这个会话没有记录」
+  ```
+- **`node test/apps-host.mjs` → 477 ok / 0 FAIL、`全部通过`，exit 0；`node test/logic.mjs` → `PASS extras 407/407`，exit 0。**
+- **回退验证（每次只退一处，其余保持修复状态）**：去 `mapRecords` deadline → 红 3 条；去 `hasMore` 覆盖 → 红 3 条；`Object.assign(found, …)` 改回去 → W3/W4/W6 红；客户端去掉读 `incomplete` → 403/404/406 红。上版已交付的 LRU 触碰与所有权检查两条回退（各红 2 条）不重复列。
+- **其余闸门**：`fresh` 31、`examples` 34、`audit --self-test` 18/18、`docs-check` 8 类 / 失败 0 / 警告 1（第 59 节历史标题，有意保留）、`lint-css-geometry` → `CSS-GEOMETRY=ok`、`check-doc-refs` 三类全绿 / 悬空引用 0、`pii-scan` → `PII clean`、`changelog:pre-tag` → `PRE-TAG=PASS`。**如实补一句**：写入本段时 `package.json` 仍是 1.88.0，`--pre-tag` 因此检查的是 1.88.0 段；1.89.0 段按同一规则人工核对过（段存在、`### Added / ### Changed / ### Verified` 齐、正文远超 200 字、位于顶部并按版本降序）。
+
+### 已知限制
+
+1. **`totalRecords` 超时时仍是部分值** —— 精确总数要再读一遍刚超时的那份文件，而读完正是刚刚超时的那件事；想便宜地数行也不行（`files` 可能是多帧 zstd，要先逐帧解压才能数行，代价同量级）。所以只写注释，不加一个「看起来是总数」的假字段。
+2. **丢的是最新尾部** —— 超时保留的是**最早的一段**，而用户最想看最近发生了什么。真修要倒序读，是大改，本版不做。
+3. **`truncated` 的语义仍是旧的混合语义** —— 为兼容老客户端逐字保留；判断「是否超时」请读 `incomplete`。
+4. **`HISTORY_MAP_GRACE_MS = 1000` 让硬上限变成「6 秒读 + 1 秒映射」** —— 比严格单 deadline 宽松，换来「超时也有部分节点」而不是 `nodes: []`。这个取舍是刻意的：宁可多花 1 秒，也不要让用户看到一句新的谎。
+5. **`/stats` 对窗口外会话每次都重新测量** —— 没有二级缓存，因为那会是又一个会漂移的数据源。
+
 ## [1.88.0] - 2026-12-13
 
 **两个缓存缺陷，都属于「代码长得对」的那一类。** 这一版没有新功能、没有排障、没有性能实验 —— 它来自一次顺手抽查：`historyCache` 只用 `Map` 的 `get / set / delete`，`sessionsInflight` 只是一个 promise 变量，两段代码**单看都成立**，跑起来才发现语义错了。前者自称 LRU，实际是 **FIFO**：`Map.get()` 不改变插入顺序，所以 `HISTORY_CACHE_MAX = 2` 淘汰掉的是「**最早插入**」而不是「**最久未用**」—— 三个大会话来回点，刚看过的那个照样被后来的挤掉，再点回去重算 1~2 秒。后者自称「并发共用一次扫盘」，实际是「**任何 root 都共用一次**」：`fresh` 那一支比了 root，紧接着的单飞分支没比，扫 A 的时候把 root 切成 B，B 的请求直接拿到 A 的清单（`root` 字段也是 A），**且 B 一次都没扫过**。两者的共同点是：错的是语义，不是形状 —— 只差一个数字或一个字段，读代码看不出来，必须实测。

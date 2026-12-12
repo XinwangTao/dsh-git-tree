@@ -456,6 +456,14 @@
       /* 翻页请求本身失败：按钮收起，把原因说在这（degraded 走 previewDegraded） */
       previewPageFailed: '加载更早的记录失败：{error}',
       previewPageStuck: '这一页没有更早的记录了（已经到底）',
+      /* Host 的 /history 新增 incomplete：true = 这次只读到会话的一部分（解压/映射预算用完）。
+       * 与 truncated 的分工——truncated 可能只是正常分页，incomplete 才是「数据本身不全」。
+       * 老 Host 没有这个键：这些文案一句都不出现（不制造假警报）。只描述，不判好坏。 */
+      previewIncomplete: '本次只读到这个会话的部分记录（读取预算用完），不是全部。',
+      previewIncompleteEmpty: '这次没能读出记录（读取预算用完），记录可能还有更多。',
+      previewIncompleteTitle: '这次没读出这个会话的事件',
+      previewIncompletePage: '这一页没能读出来（读取预算用完），记录可能还有更多。',
+      historyIncomplete: '本次只读到部分记录（读取预算用完），不是全部。',
       timeJustNow: '刚刚',
       timeMinutes: '{n} 分钟前',
       timeHours: '{n} 小时前',
@@ -784,6 +792,11 @@
       previewLimitedAll: 'All {n} records loaded · nothing earlier',
       previewPageFailed: 'Could not load earlier records ({error})',
       previewPageStuck: 'That page had no earlier records (reached the beginning)',
+      previewIncomplete: 'Only part of this session records were read this time (read budget used up) — not all of them.',
+      previewIncompleteEmpty: 'No events could be read this time (read budget used up); there may be more records.',
+      previewIncompleteTitle: 'Could not read this session events this time',
+      previewIncompletePage: 'This page could not be read (read budget used up); there may be more records.',
+      historyIncomplete: 'Only part of the records were read this time (read budget used up) — not all of them.',
       timeJustNow: 'just now',
       timeMinutes: '{n} min ago',
       timeHours: '{n} h ago',
@@ -1475,7 +1488,18 @@
     if (reason === 'degraded') return t(L, 'previewDegraded');
     if (reason === 'unsupported') return t(L, 'previewNoFetch');
     if (reason === 'no-seq' || reason === 'no-growth') return t(L, 'previewPageStuck');
+    /* incomplete：这一页 0 条不是「已经到底」，是这次没读出来。说法必须分开 ——
+     * 「没有更早的了」和「有更早的但没读出来」正好相反。 */
+    if (reason === 'incomplete') return t(L, 'previewIncompletePage');
     return t(L, 'previewPageFailed', { error: reason });
+  }
+
+  /** 预览空树时那句标题：incomplete=true 说「这次没读出」，否则逐字回到原键。
+   *  老 Host 没有 incomplete 键 / 坏形状 → 原键（行为与升级前完全一致）。
+   *  为什么单独一个纯函数：标题和说明必须同源判断，否则会出现「标题说没读出、说明说被修剪掉」。 */
+  function previewEmptyTitleKey(preview) {
+    const s = preview && typeof preview === 'object' && !Array.isArray(preview) ? preview : null;
+    return s && s.incomplete === true ? 'previewIncompleteTitle' : 'previewEmptyTitle';
   }
 
   /** 预览的「为什么没有树 / 只给了多少」那一句（横幅里和树区空白处共用同一份判据）。
@@ -1489,8 +1513,14 @@
     const L = isLang(lang) ? lang : 'zh';
     const state = preview && typeof preview === 'object' ? preview : {};
     const status = typeof state.status === 'string' ? state.status : '';
+    /* incomplete：Host 说这次只读到会话的一部分（解压/映射预算用完）。
+     * 只认布尔 true —— 老 Host 没有这个键、坏形状（"true" / 1）一律按「不知道」，
+     * 一条新文案都不出现，行为与升级前逐字一致（缺失不能当成 false 去报警，也不能当成完整）。 */
+    const incomplete = state.incomplete === true;
     if (status === 'loading') return t(L, 'previewLoading');
-    if (status === 'empty') return t(L, 'previewEmpty');
+    /* 空树 + incomplete：不是「记录被修剪光了」，是这次没读出来。两句必须分开，
+     * 否则「有 2.8 万条但一条都没读出来」会被说成「这个会话没有记录」。 */
+    if (status === 'empty') return incomplete ? t(L, 'previewIncompleteEmpty') : t(L, 'previewEmpty');
     if (status === 'failed') {
       const reason = typeof state.reason === 'string' ? state.reason : '';
       if (reason === 'not-found') return t(L, 'previewNotFound');
@@ -1500,15 +1530,22 @@
     }
     if (status === 'ok') {
       const n = Array.isArray(state.nodes) ? state.nodes.length : 0;
+      let base = '';
       if (n > 0 && (state.truncated === true || state.hasMore === true)) {
         const owned = previewPageOf(page, id);
         if (owned && Array.isArray(owned.nodes) && owned.nodes.length > 0) {
           const loaded = mergeHistoryNodes(owned.nodes, state.nodes).length;
-          if (owned.more === true) return t(L, 'previewLimitedMore', { n: loaded });
-          return t(L, 'previewLimitedAll', { n: loaded });
+          base = owned.more === true
+            ? t(L, 'previewLimitedMore', { n: loaded })
+            : t(L, 'previewLimitedAll', { n: loaded });
+        } else {
+          base = t(L, 'previewLimited', { n: n });
         }
-        return t(L, 'previewLimited', { n: n });
       }
+      /* 「只加载了 N 条」说的是分页（截断），没说清「读的时候预算就用完了」。
+       * 两句都在时并成一句：分页在前（用户看得见的范围），不完全在后（数据本身的缺口）。 */
+      if (incomplete) return base ? base + ' ' + t(L, 'previewIncomplete') : t(L, 'previewIncomplete');
+      return base;
     }
     return '';
   }
@@ -4460,6 +4497,13 @@
         };
       }
     }
+    /* 1.5) incomplete：Host 这一次读盘/映射的预算用完了，拿到的只是会话的一部分 ——
+     * 这是**数据本身不全**，不是「没有更早的了」，也不是分页。放在 seq 缺口之后：
+     * 缺口那条已经在说「更早的记录去哪了」，这里补一句「本次读到的范围也不全」。
+     * 只认布尔 true（老 Host 没有这个键 → 这一条不出现，行为与升级前一致）。 */
+    if (c.incomplete === true) {
+      return { level: 'info', text: t(lang, 'historyIncomplete') };
+    }
     // 2) 重会话降档：说明面板主动砍掉了什么（行数上限 / 不再回看历史子代理）
     if (heavy) {
       return { level: 'info', text: t(lang, 'historyHeavy', { nodes: nodes, rows: maxRows }) };
@@ -5220,8 +5264,15 @@
           const diskReasonState = React.useState('');
           const diskReason = diskReasonState[0];
           const setDiskReason = diskReasonState[1];
+          /* 这一次磁盘历史是不是只读到一部分（Host 的 incomplete 三态）：
+           * null = 老 Host / 还没读过；true 才在说明条里说「本次只读到部分记录」。
+           * 为什么单独一份 state：它管的是「数据全不全」，diskNodes 管的是「读到了几条」。 */
+          const diskIncompleteState = React.useState(null);
+          const diskIncomplete = diskIncompleteState[0];
+          const setDiskIncomplete = diskIncompleteState[1];
           /* 只读预览另一个会话的事件树（不切会话）：null = 看当前会话的实时树。
-           * 形状：{ id, status: 'loading'|'ok'|'empty'|'failed', nodes, totalRecords, hasMore, truncated, reason }。
+           * 形状：{ id, status: 'loading'|'ok'|'empty'|'failed', nodes, totalRecords, hasMore, truncated, incomplete, reason }。
+           * incomplete 是 Host 的三态：true 只读到一部分 / false 完整 / null 老 Host 没这个键（不知道）。
            * 状态放这里而不是塞进 diskNodes：两者语义不同（diskNodes 是「当前会话从磁盘补回来的分页」，
            * 预览是「另一个会话的整页只读快照」），混用会让「加载完整历史」按钮算错会话。 */
           const previewState = React.useState(null);
@@ -5597,12 +5648,17 @@
                 ? data.totalRecords : null;
               const hasMore = data.hasMore === true;
               const truncated = data.truncated === true;
+              /* 三态存下来，绝不压成 false：false（完整）与缺失（老 Host，不知道）是两件事，
+               * 渲染时只判 === true，所以缺失时一条新文案都不会出现。 */
+              const incomplete = typeof data.incomplete === 'boolean' ? data.incomplete : null;
               if (!nodes.length) {
                 /* 空不是 bug：这个会话的记录被压缩修剪光了（或目录读不到）。如实说明，
-                 * 绝不让它走到「还没有事件 / 开始一次对话后…」那句（那是在骗人）。 */
+                 * 绝不让它走到「还没有事件 / 开始一次对话后…」那句（那是在骗人）。
+                 * 两种空必须分开：incomplete=true 是「这次没读出来」，否则才是真的读不到记录 ——
+                 * 所以这里把 incomplete 一起存进状态，由 previewNoteText / previewEmptyTitleKey 判。 */
                 finish({
                   status: 'empty', nodes: EMPTY, totalRecords: totalRecords,
-                  hasMore: hasMore, truncated: truncated, reason: '',
+                  hasMore: hasMore, truncated: truncated, incomplete: incomplete, reason: '',
                 });
                 return;
               }
@@ -5626,7 +5682,7 @@
               }
               finish({
                 status: 'ok', nodes: nodes, totalRecords: totalRecords,
-                hasMore: hasMore, truncated: truncated, reason: '',
+                hasMore: hasMore, truncated: truncated, incomplete: incomplete, reason: '',
               });
             }).catch(function (err) {
               const msg = err && typeof err.message === 'string' ? err.message : 'failed';
@@ -5826,6 +5882,9 @@
             heavy: heavy,
             noMore: olderDead,
             restored: diskNodes.length,
+            /* 磁盘这一页的数据本身不全（Host 超时）：说「本次只读到部分记录」。
+             * 老 Host 没有这个键 → diskIncomplete 为 null → false → 这一条不出现。 */
+            incomplete: diskIncomplete === true,
           }, lang);
           // 窗口起点不在会话开头 = 更早的历史被 DSH 修剪了，但客户端真的能往回翻
           // olderDead：探测过「翻不动」，按钮保留但禁用（让人看到「点过了、没有更多」而不是按钮凭空消失）
@@ -5891,10 +5950,14 @@
                  * （没翻页时是 0 / false，与「翻了但没拿到」可区分）。 */
                 previewPaged: previewPageNodesArr.length,
                 previewPageMore: previewPageOwned ? previewPageOwned.more === true : false,
+                /* incomplete（Host：这次只读到会话的一部分）：真实环境里「说明条为什么出现 / 没出现」
+                 * 只能靠它确认（没在预览 / 老 Host → null，与「完整」可区分）。 */
+                previewIncomplete: previewActive ? (preview.incomplete === true) : null,
+                diskIncomplete: diskIncomplete === true,
               };
             } catch (err) { /* 全局被冻结/只读就算了，绝不影响面板 */ }
             // olderDead 变了要重写，否则点完读到的是点击前的旧文案；recentOnly 开合同理
-          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs, staleRepo, staleKind, previewKey]);
+          }, [treeSig, olderDead, recentOnly, lanes.length, hiddenLanes, compactTokens, rhythm.trend, effect.verdict, slowestMs, staleRepo, staleKind, previewKey, diskIncomplete]);
 
           const searchActive = query.trim().length > 0;
           /* 搜索只作用在「已经截断后的窗口」内；过滤后重排 index ——
@@ -6724,6 +6787,8 @@
                 return;
               }
               const page = data.nodes;
+              /* 三态原样存（true / false / null）：null 是「老 Host 不知道」，不能压成 false。 */
+              setDiskIncomplete(typeof data.incomplete === 'boolean' ? data.incomplete : null);
               setDiskNodes(function (prev) { return mergeHistoryNodes(prev, page); });
               const nb = data.nextBefore;
               if (typeof nb === 'number' && isFinite(nb)) setDiskNext(nb);
@@ -6804,6 +6869,13 @@
               }
               if (!data || data.ok !== true || !Array.isArray(data.nodes)) {
                 setPreviewPage(function (prev) { return previewPageFail(prev, sid, 'bad-json'); });
+                return;
+              }
+              /* 这一页 0 条 + Host 说数据不全：不是「已经到底」，是这次没读出来。
+               * 不区分的话，下面的 no-growth 分支会把它说成「这一页没有更早的记录了」——
+               * 和事实正好相反。 */
+              if (data.incomplete === true && data.nodes.length === 0) {
+                setPreviewPage(function (prev) { return previewPageFail(prev, sid, 'incomplete'); });
                 return;
               }
               setPreviewPage(function (prev) {
@@ -8075,7 +8147,7 @@
                     ? (previewActive
                       /* 预览读不到 / 读空：说清是哪一种，绝不落到「开始一次对话后…」那句假话上。 */
                       ? h('div', { className: 'gt-empty', 'data-gt': 'preview-empty-state' },
-                          h('b', null, tt('previewEmptyTitle')),
+                          h('b', null, tt(previewEmptyTitleKey(preview))),
                           h('span', null, previewNoteText(preview, lang, previewPage) || tt('previewEmpty')))
                       : searchActive
                       // 0 命中：给一行说明 + 清空入口，否则用户以为树坏了
@@ -8666,6 +8738,7 @@
       previewIdLabel: previewIdLabel,
       previewBannerText: previewBannerText,
       previewNoteText: previewNoteText,
+      previewEmptyTitleKey: previewEmptyTitleKey,
       previewOpenRow: previewOpenRow,
       // 会话列表键盘（v1.43.0）：Enter 看树 / 当前会话只给解释；三个纯函数给自测直接打
       sessionsEnterPlan: sessionsEnterPlan,

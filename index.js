@@ -473,6 +473,12 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const HISTORY_DEFAULT_LIMIT = 500                    // /history 默认一页多少条节点
 const HISTORY_MAX_LIMIT = 2000                       // 上限：再多浏览器也渲染不动
 const HISTORY_BUDGET_MS = 6 * 1000                   // 解压+映射的总预算；超时返回已收集的部分
+/* 读盘阶段把总预算吃满之后，映射还能用的最多时长（**超出总预算的唯一例外，且封顶**）。
+ * 为什么需要它：读超时时 lines 里已经有解压出来的前 N 行，若映射因「预算已过期」一条都不算，
+ * 响应就变成 nodes: [] —— 客户端 client.js 对空 nodes 走的是「记录被压缩修剪光了」那支，
+ * 等于用一个新的谎替代旧谎（真实原因恰恰是「没读完」）。给映射一个封顶 1s 的宽限，
+ * 那些已经读进内存的行才不会白读；总耗时上界因此是「6s 读 + 1s 映射」，仍然有界。 */
+const HISTORY_MAP_GRACE_MS = 1000
 /* 节点缓存：解压 + 映射一个大会话要 4~6 秒（实测 15k 条记录 / 17k 个 zstd 帧），
  * 而翻页是用户会连续点的动作 —— 每次都重算等于每点一次卡 5 秒。
  * 键带文件 mtime+size，会话一追加就自动失效；只留最近 2 个**用过**的会话（LRU），防止内存无限涨。 */
@@ -1572,10 +1578,22 @@ function applyCompactionCost(node, data) {
 
 /**
  * 把一个会话的记录数组映射成节点数组。
- * 返回 { nodes, totalRecords }：totalRecords 是「能识别成事件的记录数」，不是原始行数。
+ * 返回 { nodes, totalRecords, timedOut }：totalRecords 是「能识别成事件的记录数」，不是原始行数；
+ * timedOut=true 表示**预算在映射途中耗尽**，这时 nodes / totalRecords 都只是部分值（不是真实总数）。
  * 单条坏数据只跳过该条，绝不让整次映射失败（真实文件里确实有坏行）。
+ *
+ * deadline（绝对毫秒时刻，与 readSessionLines 同一口径）：省略 / 非有限数 = 不设限，
+ * 这时行为与加参数前逐字相同（老的纯函数调用点不受影响）。
+ * 为什么必须在这里也查表：读完盘不等于映射完 —— 同一个大会话实测 read 1235ms + map 683ms，
+ * 那 683ms 以前完全在 6 秒预算之外，lines 越多越久。同步函数只能轮询时钟，每 64 行一次
+ * （3 万行约 470 次 Date.now()，总开销 < 1ms），换来「预算覆盖到最后一毫秒」。
+ * 提前停手**留下的是最早的一段**（按文件顺序收集），也就是最新的事件反而缺 —— 这是已知限制：
+ * 真正的修法要倒序读（大改），本函数不改，只让调用方如实标记（见 /history 的 incomplete）。
  */
-function mapRecords(lines) {
+export function mapRecords(lines, deadline) {
+  const budget = typeof deadline === 'number' && Number.isFinite(deadline) ? deadline : null
+  let timedOut = false
+  let ticks = 0
   const nodes = []
   const calls = new Map() // callId -> 待配对的 tool/call
   /* compactionId -> 由 compaction/start 建的那个节点。
@@ -1592,7 +1610,15 @@ function mapRecords(lines) {
     if (node && typeof node.seq === 'number') nodes.push(node)
   }
 
+  // 一开始就过期（上一个阶段已经吃满预算）：一条都不算，直接如实报
+  if (budget !== null && Date.now() > budget) return { nodes, totalRecords: 0, timedOut: true }
+
   for (const line of lines) {
+    /* 预算检查：每 64 行一次。ticks 只在设了 budget 时才自增（没设 = 零开销）。 */
+    if (budget !== null && ((++ticks) & 63) === 0 && Date.now() > budget) {
+      timedOut = true
+      break
+    }
     const trimmed = line.trim()
     if (!trimmed) continue
     // 便宜的子串预筛：3 万行里每行都 JSON.parse 太亏
@@ -1792,8 +1818,9 @@ function mapRecords(lines) {
     push(node)
   }
 
+  /* 超时提前收手时也排序：调用方仍然拿「按 seq 升序的最早一段」，与完整结果同形。 */
   nodes.sort((a, b) => a.seq - b.seq)
-  return { nodes, totalRecords: totalRecords || nodes.length }
+  return { nodes, totalRecords: totalRecords || nodes.length, timedOut }
 }
 
 /** JSON.stringify 的安全版：循环引用/不可序列化时退化成空串，不让整条路由挂掉。 */
@@ -2001,6 +2028,10 @@ const NO_STATS = {
   toolFailRatio: null,
 }
 
+/* /stats 响应里**原样发出去**的嵌套统计对象（其余统计字段都是标量）。
+ * 补算后的响应副本要把它们各复一层 —— 见 /stats handler 里「拷贝深度」那一段。 */
+const NESTED_STAT_KEYS = ['dispatch', 'turns', 'retries']
+
 /**
  * 这一行的统计到底算出来了没有 —— 「算不出来给 null」之后缺的那半句话。
  * 只认 measureSession 的返回值，**不认字段的 null**：
@@ -2124,6 +2155,38 @@ async function measureSession(session, deadline) {
   }
 }
 
+/* 现场补算的并发闸门（只有 /stats 用）：enrichSessions 有 SESSIONS_CONCURRENCY 个 worker，
+ * 而 /stats 是另一条独立入口 —— 没有闸门时，并发打开 10 个「还没统计过」的会话就是
+ * 10 份 8 秒预算的解压并排跑，等于把并发上限悄悄绕过（内存与磁盘带宽一起被吃）。
+ * 这里复用同一个数值、不新增常量：两个入口「同时在解压几个会话」必须是同一个上限。
+ * 名额**拿到之后**才开始算预算：排队时间不吃掉测量预算，否则高峰期 /stats 会集体超预算，
+ * 把「排队」伪装成「这份数据算不出来」（statsReady:false 是数据结论，不该是拥堵信号）。 */
+let measureSlots = SESSIONS_CONCURRENCY
+const measureWaiters = []
+function acquireMeasureSlot() {
+  if (measureSlots > 0) {
+    measureSlots -= 1
+    return Promise.resolve()
+  }
+  return new Promise((resolve) => { measureWaiters.push(resolve) })
+}
+function releaseMeasureSlot() {
+  const next = measureWaiters.shift()
+  /* 名额直接交给排队者，而不是「先加回 1 再让下一个去抢」：后者中间会有一瞬
+   * measureSlots > SESSIONS_CONCURRENCY（新请求插队就真的超了），也破坏了 FIFO。 */
+  if (next) next()
+  else measureSlots += 1
+}
+/** 带闸门的单会话补算：预算从**真正开始测量**的那一刻算起。 */
+async function measureSessionExclusive(session) {
+  await acquireMeasureSlot()
+  try {
+    return await measureSession(session, Date.now() + SESSIONS_BUDGET_MS)
+  } finally {
+    releaseMeasureSlot()
+  }
+}
+
 /** 并发上限 4 + 总预算：超时的会话保留 null 并置 partial；同时逐行记下「算没算出来」。
  *  返回值从布尔改成 { partial, statsMissing }：光说「有不完整的」不够，
  *  还要说「有几行」—— 用户看到的空白行数量必须和这个数字对得上。 */
@@ -2240,7 +2303,9 @@ export function sessionsScanInfo() {
   }
 }
 
-async function scanSessions(root) {
+/* 导出给单测做「两条路径口径一致」的对照（生产代码只经 sessionsSnapshot 用它）。
+ * 注意它有副作用：每调一次 sessionsScanCount += 1。 */
+export async function scanSessions(root) {
   sessionsScanCount += 1 // 只给 sessionsScanInfo() 看：这趟真的扫了盘（缓存命中/单飞复用都不算）
   const { list, missing, rootAbsent } = listSessionDirs(root)
   list.sort((a, b) => (b.mtime - a.mtime) || a.id.localeCompare(b.id))
@@ -2299,6 +2364,87 @@ async function sessionsSnapshot() {
   })
   sessionsInflight = own
   return own.promise
+}
+
+/**
+ * 按 id 直接定位一个会话：只走目录 + 只 stat 命中那个会话的文件，**不 enrich、不解压**。
+ * 返回 { id, project, dir, files } 或 null（找不到 / 根读不了 / id 不是合法会话名）。
+ *
+ * 为什么需要它：/history 只用 found 的两个字段 —— dir 与 files（拼缓存 fingerprint
+ * `path:mtime:size`），一个统计字段都不看；而 sessionsSnapshot() 会跑完整
+ * enrichSessions（窗口 200 个会话，解压 + 解析，实测冷缓存 ~6.3s）。
+ * 也就是「为了拿到一份文件路径，给 200 个会话算了全套统计」——那是白烧。
+ *
+ * 为什么 files 不是另写一套：直接复用 sessionFiles()（listSessionDirs → makeSession 也是它），
+ * 所以 path / size / mtime / zstd 四个字段的口径逐项相同（mtime = stat.mtimeMs 毫秒浮点、
+ * size = 字节数、数组按 path 排序、zstd = 文件名后缀判断）。**少一个字段或换个单位，
+ * fingerprint 就永远变，缓存永远命中不了** —— 那就从「慢一次」变成「每次都慢」。
+ *
+ * 目录布局与 listSessionDirs 完全一致：root/<project>/<session> 与 root/<session> 两种都认。
+ * 两处细节必须跟它一样，否则会定位到老路径看不见（或看不见老路径能看见）的行：
+ *   ① 根下的目录只有**有会话文件**才算会话（空目录会被当成项目目录继续往下看一层）；
+ *   ② 顶层目录一旦有会话文件，就不再把它当项目目录往下看（老路径那里是 continue）。
+ *
+ * 同一个 id 出现在多个目录下时（布局允许，实际不会）：取 mtime 最大的那一行，同 mtime 保留
+ * 先枚举到的 —— 与 `snapshot.all.find(...)` 在 scanSessions 的 mtime 降序稳定排序里挑到的一致。
+ *
+ * /stats 为什么不能复用它：/stats 要的是**统计值**（records / 各指标的 value.all 分母 / burn），
+ * 定位到目录只是它的第一步，enrichSessions 一步都省不掉；复用它只会多遍历一遍目录。
+ */
+export function findSessionById(root, id) {
+  // 防目录穿越的第一道，与 /history、/stats 里的顺序一致：先白名单正则，后拼路径。
+  // `.` / `..` 本身符合白名单（点号是会话 id 的合法字符），但它们不是任何目录的名字，
+  // 放过去就会在「根 / 项目目录」下拼出一个父目录（老路径靠枚举永远找不到这种 id）。
+  if (typeof id !== 'string' || !id || id === '.' || id === '..' || !SESSION_ID_RE.test(id)) return null
+  let top
+  try {
+    top = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return null // 根不存在 / 读不了：与 scanSessions 一样，盘上就是没有这一行
+  }
+  let best = null
+  /* mtime 口径与 makeSession 相同（有文件取文件 mtime 最大值，没文件退回目录 mtime）；
+   * 只在「同一个 id 出现在多个目录」时用来决定取哪一行。 */
+  const consider = (project, dir, files) => {
+    let mtime = 0
+    if (files.length) {
+      for (const file of files) if (file.mtime > mtime) mtime = file.mtime
+    } else {
+      try {
+        mtime = statSync(dir).mtimeMs
+      } catch {
+        mtime = 0
+      }
+    }
+    if (best === null || mtime > best.mtime) best = { project, dir, files, mtime }
+  }
+  for (const entry of top) {
+    if (!entry.isDirectory()) continue
+    const dir = join(root, entry.name)
+    const own = sessionFiles(dir)
+    if (own.length) {
+      // 会话直接躺在根下（老路径这种情况不再往下看一层，这里也一样）
+      if (entry.name === id) consider('', dir, own)
+      continue
+    }
+    /* 其余顶层目录当「项目目录」看一层：**读它的目录项，按名字精确匹配**。
+     * 不拼路径再 stat：id 里点号合法，`.` / `..` / 末尾带点这类名字在 Windows 上能被
+     * 「解析」到别的目录上去（拼出来一个盘上并不存在的会话）。readdir 的名字来自磁盘本身，
+     * 与 listSessionDirs 枚举到的那些 sub.name 同源，匹配上了才是真存在的那一行。 */
+    let subs
+    try {
+      subs = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const sub of subs) {
+      if (!sub.isDirectory() || sub.name !== id) continue
+      const sessionDir = join(dir, sub.name)
+      consider(entry.name, sessionDir, sessionFiles(sessionDir))
+    }
+  }
+  if (best === null) return null
+  return { id, project: best.project, dir: best.dir, files: best.files }
 }
 
 /**
@@ -2684,40 +2830,68 @@ export function apply(ctx) {
       if (!found) return sendJson(res, 404, { code: 'not-found' })
       // 第二道（安全底线）：解析后必须真的在会话根内，比到「根 + 分隔符」
       if (!resolve(found.dir).startsWith(root + sep)) return sendJson(res, 404, { code: 'not-found' })
+      /* 现场补算：只针对「这一行还没统计过」的会话（扫描窗口外 / 上一轮超预算）。
+       * measured 三态：undefined = 没算（本来就有统计，或空目录没有可读文件）；
+       * null = 算了但超预算；对象 = 算出来了（可能带 degraded）。
+       * 走 measureSessionExclusive —— 这条入口不在 enrichSessions 的 worker 池里，
+       * 但同样要解压整份磁盘历史，不能成为绕过 SESSIONS_CONCURRENCY 的后门。 */
+      let measured
       if (found.records === null && found.files.length) {
-        // 上一轮因为超预算没算出来：这里单独补算一次，仍受同一份预算约束
-        const measured = await measureSession(found, Date.now() + SESSIONS_BUDGET_MS)
-        if (measured) Object.assign(found, measured)
-        // 补算成功了才转 true；仍是超预算（null）或降级（degraded）就保持 false
-        found.statsReady = statsReadyOf(measured)
+        measured = await measureSessionExclusive(found)
       }
+      /* ⚠️ 补算结果只进**副本**，绝不回写 found。found 是 sessionsSnapshot() 缓存（30 秒）
+       * 里那一行**本身**：就地 Object.assign 会把整份快照改脏 —— 下一个 /sessions 的
+       * scanned 会凭空 +1，burn 的分母（records / compactions / toolCalls 各自的最大值）
+       * 也跟着变，于是「只是看了一眼某个会话的详情」就改写了另一个请求的答案，
+       * 而磁盘一个字都没动。同一份磁盘数据必须永远给出同一个答案：补算只影响这一个响应。
+       *
+       * 拷贝深度：浅拷贝 + 三个嵌套统计对象各复一层。出口今天只读标量
+       * （publicSession / burnMap 全读标量，sendJson 只做序列化），所以浅拷贝够用；
+       * 但「响应对象与缓存行共享引用」本身就是下一次污染的入口（将来谁写一下
+       * view.retries.byCode 就把缓存改了），而复一层只花一次小对象拷贝，不值得留坑。 */
+      const view = Object.assign({}, found, measured || {})
+      // 只在这一趟真的算过时改 statsReady：没算就保留 found 上的原值，绝不清零
+      if (measured !== undefined) view.statsReady = statsReadyOf(measured)
+      for (const key of NESTED_STAT_KEYS) {
+        if (view[key] && typeof view[key] === 'object') view[key] = Object.assign({}, view[key])
+      }
+      if (view.retries && view.retries.byCode && typeof view.retries.byCode === 'object') {
+        view.retries.byCode = Object.assign({}, view.retries.byCode)
+      }
+      /* 从这里往下**一律读 view，不许读 found**：刚补算出来的 records / rhythm /
+       * effectiveness / dispatch / turns / retries 只存在于副本上，读 found 等于把它们
+       * 全丢掉 —— 这是这次改动最容易漏的一处。 */
       /* 压缩节奏走的是同一条 measureSession：它解压的是**整份磁盘历史**，
        * 所以这里看到的是全会话上百次压缩，而不是面板窗口里的那几次。（实测最大会话 134 次）
        * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null —— 不伪造成 steady 或 0。 */
-      const rhythm = found.rhythm === undefined ? null : found.rhythm
+      const rhythm = view.rhythm === undefined ? null : view.rhythm
       /* 压缩有效性：与 rhythm 同一条 measureSession 算出来（同一份磁盘历史）。
        * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null，不伪造成 unknown。 */
-      const effectiveness = found.effectiveness === undefined ? null : found.effectiveness
+      const effectiveness = view.effectiveness === undefined ? null : view.effectiveness
       /* 派发结构：与 rhythm / effectiveness 同一条 measureSession 算出来（同一份磁盘历史）。
        * 没量过（空目录 / 本机解不动 zstd / 超预算）就是 null —— 不伪造成「0 次派发 / 0% 并行」。 */
-      const dispatch = found.dispatch === undefined ? null : found.dispatch
+      const dispatch = view.dispatch === undefined ? null : view.dispatch
       /* 回合耗时：同样出自那一条 measureSession（同一份磁盘历史）。
        * 没量过就是 null —— 不伪造成「0 个回合 / 0 毫秒」。 */
-      const turns = found.turns === undefined ? null : found.turns
+      const turns = view.turns === undefined ? null : view.turns
       /* 工具调用数 / 每轮工具调用数：两个字段都来自同一份 measureSession（不为了这两个字段
        * 再读一遍会话文件，30MB 大会话读一次 ~0.85s）。callsPerTurn **不再在这里现算** ——
        * 从 v1.59.0 起它由 measureSession 那一趟算好，/sessions 清单读同一个值，
        * 两个端点因此逐字相同（现算会随 turns 取法漂移，那是两套口径）。
        * 没量到就是 null —— 不伪造成「0 次调用 / 0.0 次每轮」。 */
-      const { calls } = callsStats(found.toolCalls, turns)
-      const callsPerTurn = typeof found.callsPerTurn === 'number' ? found.callsPerTurn : null
+      const { calls } = callsStats(view.toolCalls, turns)
+      const callsPerTurn = typeof view.callsPerTurn === 'number' ? view.callsPerTurn : null
       /* 重试结构：同样出自那一条 measureSession（同一份磁盘历史）。
        * 没量到（空目录 / 本机解不动 zstd / 超预算）就是 null；量到了但一次没重试是
        * { total: 0, kinds: 0, byCode: {} } —— 量到 0 是 0，量不到才是 null。 */
-      const retries = found.retries === undefined ? null : found.retries
-      // burn 与清单同一份分母（都按 value.all 算），点开单会话看到的分不会和列表里不一样
+      const retries = view.retries === undefined ? null : view.retries
+      /* burn 与清单用同一份分母，但**分母不能被这次补算看见**：把这一行换成副本再算一遍
+       * （数组只是指针复制，O(n) 与 /sessions 自己每次都跑的 burnMap 同价）。于是窗口外的
+       * 会话在 /stats 里拿到的是「如果扫描窗口包含它」的那个分，而 /sessions 下一次仍然
+       * 看到它 records=null / burn=null —— 两边都没有改口。 */
+      const scores = burnMap(value.all.map(row => (row === found ? view : row)))
       sendJson(res, 200, {
-        ok: true, session: publicSession(found, burnMap(value.all).get(found)), rhythm, effectiveness, dispatch, turns,
+        ok: true, session: publicSession(view, scores.get(view)), rhythm, effectiveness, dispatch, turns,
         calls, callsPerTurn, retries,
       })
     },
@@ -2742,13 +2916,15 @@ export function apply(ctx) {
       const before = Number.isFinite(beforeRaw) && beforeRaw > 0 ? Math.floor(beforeRaw) : null
 
       const root = sessionsRoot()
-      let snapshot
+      /* 直接定位，不走 sessionsSnapshot()：这个端点只要 dir 与 files（拼缓存 fingerprint），
+       * 一个统计字段都不用，而整份快照会给窗口里 200 个会话解压 + 解析（冷缓存实测 ~6.3s）。
+       * 目录遍历与文件 stat 的口径见 findSessionById（files 四个字段与 scanSessions 逐项相同）。 */
+      let found
       try {
-        snapshot = await sessionsSnapshot()
+        found = findSessionById(root, id)
       } catch {
         return sendJson(res, 404, { code: 'not-found' })
       }
-      const found = snapshot.all.find(session => session.id === id)
       if (!found) return sendJson(res, 404, { code: 'not-found' })
       // 第二道（安全底线）：解析后必须真的在会话根内，比到「根 + 分隔符」
       if (!resolve(found.dir).startsWith(root + sep)) return sendJson(res, 404, { code: 'not-found' })
@@ -2783,8 +2959,13 @@ export function apply(ctx) {
             hasMore: false, totalRecords: 0, truncated: false, degraded: true,
           })
         }
-        mapped = mapRecords(read.lines)
-        timedOut = read.timedOut === true
+        /* 读盘与映射共用同一个 deadline：读完剩下的时间就是映射的预算。
+         * 读盘已经把总预算吃满时（read.timedOut），映射改用封顶的 HISTORY_MAP_GRACE_MS —— 否则
+         * 「超时」会退化成「一条节点都不给」，客户端就会把「没读完」说成「记录被修剪光了」。
+         * 两个阶段任何一个超时都算「数据不全」，一起记进缓存（缓存命中时同一个 timedOut 继续生效）。 */
+        const mapDeadline = read.timedOut === true ? Date.now() + HISTORY_MAP_GRACE_MS : deadline
+        mapped = mapRecords(read.lines, mapDeadline)
+        timedOut = read.timedOut === true || mapped.timedOut === true
         // 写缓存（只留最近 N 个会话）
         historyCache.set(fingerprint, {
           nodes: mapped.nodes, totalRecords: mapped.totalRecords, timedOut : timedOut, at: Date.now(),
@@ -2802,15 +2983,33 @@ export function apply(ctx) {
       const pool = before === null ? all : all.filter(node => node.seq < before)
       const page = pool.slice(-limit)
       const oldest = page.length ? page[0].seq : null
-      const hasMore = oldest !== null ? all.some(node => node.seq < oldest) : false
+      /* 这里有两个**完全不同**的事实，以前 truncated 一个布尔把它们混在一起：
+       *   dataHasOlder = 「已有数据里还有比这一页更早的节点」→ 正常分页，还能往前翻；
+       *   incomplete   = 「预算超时，磁盘上的数据根本没读完」→ 数据不全，**不是**「没有更早的了」。
+       * 兼容性：truncated 保持原来那条表达式**逐字不变**（老客户端与老断言都依赖它，改语义就是破坏它们），
+       * 需要区分「超时」时读新增的 incomplete。client.js 目前只读 truncated / hasMore / nextBefore，
+       * **还不认 incomplete** —— 要让面板说出「数据不全」，需要另开切片改 client.js（本切片不改）。 */
+      const dataHasOlder = oldest !== null ? all.some(node => node.seq < oldest) : false
+      const incomplete = timedOut === true
+      /* 超时时 hasMore 绝不说「没有了」：至少让客户端再试一次（数据不全时回 false 就是在撒谎）。
+       * 为什么不会死循环：客户端 mergePreviewPage 要求 hasMore === true **且** nextBefore 是数字才留
+       * 「加载更早」按钮；翻到空页时 oldest 为 null，这里就会回 false，所以最多多走一页。
+       * 为什么 oldest 为 null 时只能回 false：那种情况下给 hasMore=true 却配 nextBefore=null 是空承诺
+       * （客户端本来也会忽略），而谎称「还有」却不给位置，只会让按钮点了没反应。 */
+      const hasMore = dataHasOlder || (incomplete && oldest !== null)
       sendJson(res, 200, {
         ok: true,
         sessionId: id,
         nodes: page,
         nextBefore: hasMore && oldest !== null ? oldest : null,
         hasMore,
+        /* 超时时这是「已映射出的部分事件数」，不是磁盘上的真实总数 —— 真实总数要读完才拿得到，
+         * 而读完正是刚刚超时的那件事。想便宜地拿到真实行数只能不解 JSON 数换行，但 files 里可能是
+         * 多帧 zstd（要先逐帧解压才能数行），代价与超时的那次读盘同量级，所以不硬做，只在这里说明。 */
         totalRecords: mapped.totalRecords,
+        // 语义照旧（超时 OR 首页还有更早的），只为兼容保留；判断「是否超时」请读 incomplete。
         truncated: timedOut || (pool.length > page.length && before === null),
+        incomplete,
       })
     },
   }), 'git-tree: GET /git-tree/history')
