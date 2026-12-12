@@ -1226,7 +1226,7 @@ HEAD v1.30.0（已发布版）：preview-load-earlier 在代码里命中 0 次 �
 
 落地：`index.js` 里三个比值函数并排（`eventsPerCallOf` / `tokenInputPerEventOf` / `outputInputRatioOf`），只有最后一个用 `* 1000 / 1000` —— **位数不同不是笔误，是结论**。
 
-## 59. 12 个排序键，7 个格子：按什么排就看什么 / Twelve sort keys, seven cells: show what you sort by
+## 59. 12 个排序键，7 个格子（v1.52.0 口径）：按什么排就看什么 / Twelve sort keys, seven cells: show what you sort by
 
 > 本节是 v1.52.0 的口径（当时 12 个排序键）；现为 18 个，见第 79 节。
 
