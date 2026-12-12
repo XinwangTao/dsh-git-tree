@@ -19,6 +19,7 @@
  * 退出码：0 = 全过，或另一个进程正在跑（本次跳过）；1 = 有断言失败。
  */
 
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
@@ -246,6 +247,26 @@ const ok = (name, cond, detail = '') => {
   } else {
     failures += 1
     console.log('FAIL ' + name + (detail ? '  ' + detail : ''))
+  }
+}
+
+/* ── 「某个外部名字在不在 PATH 上」只能探测，不能假设 ────────────────────────────
+ * 「测试自己由 node 跑」**不**证明 `where node` 找得到它：GitHub Actions 的 windows
+ * runner 上 node 由 setup-node 安装，那儿 where 返回非 0（见本次 tag CI 的 FAIL：
+ * code=missing-exe），而 node 明明正在跑这个测试。
+ * 这是**环境事实**，不是产品行为 —— 所以探不到时把那条断言明确标 [SKIP]，不写成失败。
+ * 探测**必须与 index.js 的 isOnPath 是同一套机制**（win32: where.exe / POSIX: command -v
+ * 内建）：换成「更聪明」的探测（自己扫 PATH 目录）会出现「测试探得到、产品解析不到」的
+ * 自相矛盾，断言又会假红。也刻意不复用 index.js 的实现（它没有导出）—— 测试要能独立
+ * 说出这个环境事实。 */
+const onPathProbe = (name) => {
+  try {
+    const result = process.platform === 'win32'
+      ? spawnSync('where', [name], { stdio: 'ignore', windowsHide: true, timeout: 3000 })
+      : spawnSync('command', ['-v', name], { stdio: 'ignore', shell: true, timeout: 3000 })
+    return result.status === 0
+  } catch {
+    return false
   }
 }
 
@@ -540,11 +561,18 @@ try {
 }
 
 /* PATH 名回归：target 里没有分隔符的（node）仍然原样交给 spawn，
- * 不能被上面那条「相对路径要解析」顺手拦掉 —— 这是 apps.json 里的常见写法。 */
-const pathNameExe = await call('/git-tree/launch', { method: 'POST', body: { id: 'terminal' } })
-ok('launch：PATH 名（不含分隔符的 exe target）仍放行 → 200',
-  pathNameExe.status === 200 && pathNameExe.body.ok === true,
-  'status=' + pathNameExe.status + ' ' + JSON.stringify(pathNameExe.body))
+ * 不能被上面那条「相对路径要解析」顺手拦掉 —— 这是 apps.json 里的常见写法。
+ * 前提是 node 真的在**测试进程的 PATH** 上，这一点不保证（见 onPathProbe 的注释）：
+ * 探不到就明确标 [SKIP]，不把环境差异写成产品失败。 */
+if (onPathProbe('node')) {
+  const pathNameExe = await call('/git-tree/launch', { method: 'POST', body: { id: 'terminal' } })
+  ok('launch：PATH 名（不含分隔符的 exe target）仍放行 → 200',
+    pathNameExe.status === 200 && pathNameExe.body.ok === true,
+    'status=' + pathNameExe.status + ' ' + JSON.stringify(pathNameExe.body))
+} else {
+  ok('[SKIP] launch：本机 where/command -v 找不到 node，PATH 名（无分隔符）放行分支跳过（环境差异，非产品行为）',
+    true, 'skip')
+}
 
 // ── launch 的安全边界③：裸 PATH 名不存在时必须报错，不能静默 200 ───────────────
 /* 改前：resolveExeTarget 对「不含分隔符的 target」直接原样放行，从不问它在不在 PATH 上。
@@ -557,7 +585,7 @@ ok('launch：PATH 名（不含分隔符的 exe target）仍放行 → 200',
 const PATH_EXE_FIXTURE = {
   apps: [
     fixtureApp('bare-missing', 'Bare missing', 'exe', 'definitely-not-a-real-exe-xyz'),
-    // node 一定在 PATH 上：测试自己就是 node 跑的
+    // node **不保证**在 PATH 上（测试自己由 node 跑 ≠ where 找得到它，见 onPathProbe）
     fixtureApp('bare-present', 'Bare present', 'exe', 'node'),
     // 名字里的 shell 元字符不该被交给 sh 解释（否则探测本身成了注入点）
     fixtureApp('bare-metachar', 'Bare metachar', 'exe', 'node;echo pwned'),
@@ -571,10 +599,15 @@ try {
     bareMissing.status === 400 && bareMissing.body.code === 'missing-exe',
     'status=' + bareMissing.status + ' ' + JSON.stringify(bareMissing.body))
 
-  const barePresent = await call('/git-tree/launch', { method: 'POST', body: { id: 'bare-present' } })
-  ok('launch：裸 PATH 名在 PATH 上（node）→ 200（探测不能误杀正常条目）',
-    barePresent.status === 200 && barePresent.body.ok === true,
-    'status=' + barePresent.status + ' ' + JSON.stringify(barePresent.body))
+  if (onPathProbe('node')) {
+    const barePresent = await call('/git-tree/launch', { method: 'POST', body: { id: 'bare-present' } })
+    ok('launch：裸 PATH 名在 PATH 上（node）→ 200（探测不能误杀正常条目）',
+      barePresent.status === 200 && barePresent.body.ok === true,
+      'status=' + barePresent.status + ' ' + JSON.stringify(barePresent.body))
+  } else {
+    ok('[SKIP] launch：本机 where/command -v 找不到 node，裸 PATH 名（→200）断言跳过（环境差异，非产品行为）',
+      true, 'skip')
+  }
 
   const bareMetachar = await call('/git-tree/launch', { method: 'POST', body: { id: 'bare-metachar' } })
   ok('launch：裸名里的 shell 元字符不交给 sh 解释 → 400 missing-exe',
@@ -613,8 +646,11 @@ const SHELL_TARGET = 'echo hi > "' + SHELL_MARKER + '"'
 
 const LAUNCH_BRANCH_FIXTURE = {
   apps: [
-    // ① exe + 项目级：exe 用 node（一定在 PATH 上，裸名探测约 160ms；不用不存在的名字）
-    fixtureApp('exe-proj', 'SW 项目版', 'exe', 'node', {
+    /* ① exe + 项目级：exe 用**本进程自己的可执行文件**（process.execPath，绝对路径，
+     * 一定存在），不用裸名 'node'：裸名要先过 PATH 探测，而「node 在 PATH 上」在 CI 上
+     * 不成立（见 onPathProbe），那会把这条「项目级 argv」断言变成一条环境碰运气断言。
+     * launched.path 报的是项目文件路径，与 exe 用哪种写法无关。 */
+    fixtureApp('exe-proj', 'SW 项目版', 'exe', process.execPath, {
       args: ['--from-app'],
       projects: [{ id: 'part1', label: 'Part 1', path: PROJ_FILE, args: ['--from-project'] }],
     }),

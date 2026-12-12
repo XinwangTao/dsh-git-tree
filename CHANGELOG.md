@@ -2,6 +2,38 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.95.1] - 2026-12-13
+
+**补丁版：v1.95.0 的 tag CI 红了，而 `main` 分支的 CI 是绿的 —— 同一份代码、两个环境、两种结论，说明红的是「测试对环境的假设」，不是产品逻辑。** 两条断言把一条**环境事实**（「`node` 在 PATH 上」）写成了**产品行为**（「放行 PATH 名是对的」）。产品代码一个字节没动：`isOnPath` 探不到就返回 false、`resolveExeTarget` 于是返回 null、路由报 400 `missing-exe` —— 这是安全默认值（宁可说找不到，也不谎报启动成功）。错的是测试：它把「本机能跑通」当成了「哪都能跑通」，于是本地永远绿、tag CI 永远红。版本号进 PATCH 位而不是 MINOR，因为修的是测试对环境的假设，不是新能力。
+
+### Added
+
+- **`test/apps-host.mjs` 新增 `onPathProbe`：先探测环境，再决定测不测。** 两条断言（`launch：PATH 名（不含分隔符的 exe target）仍放行 → 200`、`launch：裸 PATH 名在 PATH 上（node）→ 200（探测不能误杀正常条目）`）都以「`node` 在 PATH 上」为前提；现在探得到就断言，探不到就走 `[SKIP]` 分支并显式记账 `ok('[SKIP] …', true, 'skip')`，不静默通过。
+- **探测机制必须与 `index.js` 的 `isOnPath` 是同一套。** Windows 用 `spawnSync('where', [name], …)`、POSIX 用 `spawnSync('command', ['-v', name], { shell: true })` —— 换成「更聪明」的探测（自己扫 PATH 目录）会造出「测试探得到、产品解析不到」的自相矛盾，断言换个环境照样假红。刻意**不复用** `index.js` 的实现（它没有导出）：测试要能独立说出这个环境事实，而不是「产品怎么说就怎么信」；代价是两份实现重复，见已知限制 2。
+- **`[SKIP]` 沿用仓库里 zstd 那两条「环境不支持就如实跳过」的记账思路**（那两条打 `[skip]` 行，这里用 `ok('[SKIP] …', true, 'skip')`），从输出里能区分「跳过」和「通过」。
+
+### Changed
+
+- **`LAUNCH_BRANCH_FIXTURE` 的 `exe-proj` 改用本进程自己的可执行文件（`process.execPath`），不再写裸名 `node`。** 那条断言测的是「项目级 `argv` / `launched` 字段」，本来就和 PATH 无关；用 PATH 名把两个不相干的关注点绑在一起，CI 上一触发就**连坐 4 条**断言（实测红的是 `launch①：exe + 项目级 → 200 且 ok=true` 与 `launched.app` / `launched.project` / `launched.path` 三条）。`process.execPath` 是本进程自己的可执行文件、绝对路径必存在，而 `launched.path` 报的是项目文件路径，与 exe 用哪种写法无关。
+- **产品代码不改。** `index.js` 的 `isOnPath` / `resolveExeTarget` 一行没动：探测不到就不放行是正确的安全默认值，改它等于把「环境差异」掩盖成「产品行为」。
+- **历史段落一字未改。** v1.95.0 及更早段里的「534 ok / 0 FAIL」是当时本机的事实 —— 改它才是伪造。
+
+### Verified
+
+- **`node test/apps-host.mjs` → 534 ok / 0 FAIL / 0 SKIP / exit 0**（本机 `where node` 找得到）。
+- **模拟「探测不到」的环境 → 534 ok / 0 FAIL / 2 SKIP / exit 0。** 在仓库副本里把 `onPathProbe` 恒返回 `false`（等价于 `where` 找不到任何东西）：两条 `[SKIP]` 断言按设计记账，**`FAIL=0` 正是 CI 上不会再红的直接原因**。
+- **同一模拟反过来钉住根因。** 副本里把 `isOnPath` 也恒返回 `false`、测试文件退回本次修改之前：**528 ok / 6 FAIL**，其中 2 条正是报告里的 PATH 断言（`status=400 {"ok":false,"code":"missing-exe","message":"找不到可执行文件：node"}`），另 4 条是 `exe-proj` 连坐 —— 与「环境差异只在 tag CI 上暴露」的现场对得上。
+- **`node test/logic.mjs`：写本段之前 `PASS extras 425/425`、exit 0；写入之后 424/425，唯一红的是第 424 条** —— 它在真仓库上跑 `--json` 并要求 exit 0，而顶部版本 1.95.1 已先于最新 tag v1.95.0 前进，闸门 F3（顶部版本 == package.json == 最新 tag）因此红。这是发布流程的预期中间态：本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段藏到别处。
+- **`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok  (0 条警告)`；`node scripts/docs-check.mjs` → `RESULT=passed`、失败 0 条 / 警告 0 条** —— 都没有回退。
+- **`node test/fresh.mjs` 31 ok、`node test/examples.mjs` 34 ok、`node scripts/audit-sort-keys.mjs --self-test` 18/18、`node scripts/pii-scan.mjs` 41 个文件 0 条命中 → `PII clean`**，逐条 exit 0。
+- **如实记下 `--pre-tag` 的检查对象。** `package.json` 仍是 1.95.0（本版只允许改 CHANGELOG.md），所以 `npm run changelog:pre-tag` 检查的是 1.95.0 段，P4 会提示「该段不是 CHANGELOG 里最新的一段」（只提示、不挡，`PRE-TAG=PASS`）。为了不让「新段自己没被闸门看过」含糊过去：在仓库副本里只把 `package.json` 版本改成 1.95.1 再跑一次 `--pre-tag`，P1–P4 全绿（该段 4 个小节齐、正文 2800+ 字、是顶部段）→ `PRE-TAG=PASS`。
+
+### 已知限制
+
+1. **没有在真实 GitHub runner 上验证过这次修复。** 只做了「探测恒 false」的分支模拟；真实 runner 上 `where node` 的具体行为（含它对 PATH 的搜索范围）仍未实测 —— 修复的判据是「探不到时不再假红」，不是「runner 上一定探得到」。
+2. **`onPathProbe` 与 `isOnPath` 是两份独立实现。** 机制相同但代码重复：将来只改一处、忘另一处，就会重新引入「测试与环境不一致」的假红或假绿；没共享代码是因为 `index.js` 不导出该函数。
+3. **`[SKIP]` 会让通过数看起来一样（534）。** 本机 0 SKIP、模拟 CI 2 SKIP，两者都报 534 ok；不读 SKIP 计数的人分不出「两条真跑了」和「两条被跳过了」。
+
 ## [1.95.0] - 2026-12-13
 
 **这一版查的不是代码里的缺陷，而是测试本身的缺陷 —— 一条永远不会红的断言，和有它的差别只是「看起来更有保障」。** 手法是变异测试：把整个仓库 `fs.cpSync` 到系统临时目录（排除 `.git`），在副本上把 `index.js` 改坏，看断言会不会变红；仓库里的 `index.js` 全程一个字节没动（`git hash-object` 前后同一个哈希，`git status` 里也确实没有它）。结果在 `test/apps-host.mjs` 找到三处「关键维度上永远红不了」的断言，最值得修的是 `/apps` 与 `projects[]` 的展示字段整体零值断言 —— 九个 app 的 `label` / `color` / `glyph` / `note` / `hasIcon` / `kind` 全部换成假值，仍然 0 失败。修的时候原有断言一条没删，运行断言 `519 → 534`（+15）。
