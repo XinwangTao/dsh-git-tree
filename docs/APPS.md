@@ -482,7 +482,11 @@ burn = Math.round(100 * (0.5*records/maxRecords + 0.3*compactions/maxCompactions
 1. **`burn` 的众数是 `burn = 1`**：分布是 `1`(59%) / `2`(26%) / `3`(8%) / `0`(2.5%) —— **这四档合计 95.5%（59.0 + 26.0 + 8.0 + 2.5），只有 2 个值跑到 83 / 95**。它是一个几乎不能区分会话的分数，**却正好是默认排序键**（缺省 `sort` = `burn`）。
 2. **`toolEvenness` 覆盖只有 34.5%，但 null 组不是「没调用」**：null 组 `toolCalls` 中位是 **38**（不是 0），非 null 组是 **79**。**null 的意思是「工具种类不足 2 种，均匀度无定义」**，不是「这个会话什么都没干」—— 把 null 读成「没调用」会得到完全相反的结论。
 
-复跑：`node scripts/audit-sort-keys.mjs`。脚本零依赖、直接读本机会话目录；**它的输出里带本机绝对路径，抄进文档前必须删掉**。
+**这个脚本已接进 `npm test`，但只接了自检那一半。** 测试链里跑的是 `node scripts/audit-sort-keys.mjs --self-test` —— 5 条内联 fixture 断言，`main()` 第一件事就 `process.exit`，**不读磁盘、不连 Host**，所以在没有会话数据的干净 clone 与 CI 上同样成立。
+
+**完整普查仍需单独跑**：`npm run audit:sort`（等价于 `node scripts/audit-sort-keys.mjs`）。它要真实会话数据，判不了就必须说出来 —— 没有样本时它 **`exit 2`** 并打印「这是「测不了」，不是通过」，**不假装通过**。两个入口分开摆正是为此：**「能自证」的进 CI，「要现场」的留给人跑**。
+
+脚本零依赖、直接读本机会话目录；**它的输出里带本机绝对路径，抄进文档前必须删掉**。
 
 ### `truncated` 与 `hasMore` 不是一件事
 

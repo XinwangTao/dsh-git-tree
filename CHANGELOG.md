@@ -2,6 +2,35 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.67.0] - 2026-12-12
+
+**上一版加的 `scripts/audit-sort-keys.mjs` 当时没接进 `npm test`，所以它不在回归里 —— 一个没人跑的检查等于没有检查。** 本版把它接进去，但**只接自检那一半**：进 CI 的是 `--self-test` 的 5 条内联断言，需要真实会话数据的完整普查仍然只能单独跑。
+
+### Added
+
+- **`npm test` 新增一段**：`node scripts/audit-sort-keys.mjs --self-test`（位置：CHANGELOG 闸门之后、`test/install.mjs` 之前，是第 13 段）。整条 `test` 链从 15 段变 16 段。
+- **两个独立入口**：`npm run audit:sort`（完整普查，读本机真实会话）与 `npm run audit:sort:test`（只跑 5 条内联自检，不读盘）。CI 走后者，人走前者。
+- **`docs/APPS.md` 的「哪些排序键真的有信息」小节补了接线说明**：它现在已进 `npm test`（只跑自检），完整普查仍要单独跑，以及为什么必须这么分。
+
+### Changed
+
+- **为什么只接 `--self-test`、不接完整普查**：CI 是 3×2 矩阵（Node 20 / 22 / 24 × ubuntu / windows），**CI 环境里没有真实会话数据**。完整普查在没有样本时是 **`exit 2`** 并明确打印「这是「测不了」，不是通过」—— 这个行为是对的（判不了就说判不了），只是**不能进 CI**，否则流水线会把「没有样本」报成「检查失败」。
+- **`--self-test` 走内联 fixture**：`main()` 里第一件事就 `process.exit`，根本不调 `fetchSessions`，所以不读磁盘、不连 Host，在任何干净 clone 上都能跑出确定结果。
+- **为什么不额外加 `node --check`**：`test` 链里已有 6 个文件没有 `--check`（`test/logic.mjs`、`test/apps-host.mjs`、`test/install.mjs`、`test/fresh.mjs`、`scripts/docs-check.mjs`、`scripts/audit-sort-keys.mjs`）。`--self-test` 本身就要 node 解析并执行该文件，语法错误一样会红，加 `--check` 是**零增量**；而且它会破 `scripts/docs-check.mjs` 的「入口数量」断言（那条断言要求文档里的入口计数与实际 `--check` 条数一致）。
+
+### Verified
+
+- `node scripts/pii-scan.mjs` → `PII clean`，exit 0（新增文字里没有盘符路径、用户目录、token）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，六类全 PASS（npm script 引用 / 文件路径引用 / npm test 组成描述 / 版本号 / 能力承诺 / 隐私清单）。
+- `node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空引用 0，exit 0。
+- `node -e` 三条自检：本段含 `### Added` / `### Changed` / `### Verified` 三节；`docs/APPS.md` 同时含 `npm run audit:sort` 与 `--self-test`；两个文件里都没有盘符路径。
+
+### 已知限制
+
+1. **接进 `npm test` 的只有 `--self-test`**（内联 fixture）：5 条断言验的是判定逻辑与聚合函数，**不验真实会话数据上的分布结论**。完整普查仍需真实会话，**CI 里跑不了**，只能由人在本机跑 `npm run audit:sort`。
+2. **`scripts/audit-sort-keys.mjs` 没有 `node --check`**：`test` 链里已有 6 个文件同样没有，这是仓库惯例；`--self-test` 会解析并执行该文件，语法错误一样会红。
+3. **本版只改构建脚本与文档**：15 个排序键的计算、判定判据、界面行为、API 全部不变，排序结果与上一版一致。
+
 ## [1.66.0] - 2026-12-12
 
 **这一版不新增任何指标，只回答一个从没被系统回答过的问题：15 个排序键里，哪些真的有信息。** 答案是 **8 个没有**（3 退化 / 4 共线 / 1 覆盖低）—— 而这 8 个**一个都没删**：删排序键是破坏性变更。
