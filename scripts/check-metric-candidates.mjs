@@ -5,8 +5,15 @@
 // 3) 分母太小导致大量假 0（零密度不可信）。
 // 4) 全样本 rho 是「某一刀切出来的数」—— 子样本一变，同一个指标对能从冗余翻成无关（G2 的证据不可信）。
 //    但「段间极差大」本身有两个来源：真退化（全样本高、某段掉下去）与低相关的小样本噪声。
-//    只有真退化是否决；噪声只标注（verdict=noisy，仍 pass），否则无关对子会被当成问题。
-// 五道门槛各自独立判定、逐条给出理由；任一道驳回即整体驳回。
+//    只有真退化（masked）是否决；噪声只标注（verdict=noisy，仍 pass），否则无关对子会被当成问题。
+//    切段量必须是**内容量**（records / bytes / toolCalls）：段 = 内容多少，段内退化才算真退化。
+// 5) sign-flip 只观察、不否决。按内容量切段时，大会话段的规模取值被压进窄区间，Spearman 对
+//    「段内取值几乎相同」极敏感，+0.257 那种翻转是秩相关的**机械假象**：同一条数据
+//    （userMessageShare vs records，全样本 -0.6009）按 mtime 切段是 -0.553 / -0.678 / -0.541，
+//    三段全负、从不翻转；而且 records 段第三段的均值（0.0146）并不比第二段（0.0144）高。
+// 6) 切段量是纯外部量（mtime）时判 inapplicable：时间分箱与「指标随内容规模退化」无关。
+//    「mtime 切段下 0 个报警」不是「没有退化」，是**切段量不合格** —— 不能静默当成通过。
+// 五道门槛各自独立判定、逐条给出理由；任一否决档驳回即整体驳回（observe / inapplicable 不否决）。
 //
 // 用法：
 //   node scripts/check-metric-candidates.mjs --input metrics.json
@@ -22,8 +29,12 @@
 //     "publishedValues": { "burn": [12, 30] },    // 参照值，长度须与候选 values 一致（可选）
 //     "candidates": [{ "name": "x", "values": [0, 0.5, null],
 //                      "denominator": [1, 2, null],     // denominator 可选，长度必须一致
-//                      "sizes": [40, 900, null] }]      // sizes 可选：每条的规模量，G5 用它排序切段
+//                      "sizes": [40, 900, null],        // sizes 可选：每条的规模量，G5 用它排序切段
+//                      "sizesKind": "content",          // 切段量种类：content（默认）/ external
+//                      "sizesName": "records" }]        // 切段量叫什么（可选，只进报告）
 //   }
+// sizesKind：content = records / bytes / toolCalls 这类内容规模（masked 可报警）；
+//            external = mtime 这类纯外部量 → G5 verdict 恒为 inapplicable（不否决）。
 // 相关一律用 tie-aware Spearman（并列取平均秩，再算 Pearson）；null 成对剔除，绝不当 0。
 
 import { readFileSync } from "node:fs";
@@ -43,28 +54,36 @@ const G4_MIN_BUCKET = 10;       // 每批至少 10 条，否则差值不可判
 /* G5 分档阈值：旧规则「极差 > 0.5 即 unstable」太粗。
  * 在真实 14 个排序键的 C(14,2)=91 个对子上，旧规则标出 23 个 unstable，其中 11 个是全样本
  * |rho| 只有 0.08~0.25 的无关对子 —— 那是小样本噪声，不是「平均掩盖了退化」。
- * 把无关指标标成不稳定，会让后来的人不敢再加指标。所以按来源分三档，只有前两档否决：
+ * 把无关指标标成不稳定，会让后来的人不敢再加指标。所以按来源分档，**只有 masked 否决**：
  *
- *   0.30  符号翻转线：三段里既有 > +0.30 又有 < -0.30 ⇒ 方向相反，是质变，与全样本 rho 大小无关。
  *   0.60  真退化的全样本下限：平均都看不出关系（|full| <= 0.60）就无从谈「平均掩盖了退化」。
  *   0.25  退化段线：某段 |rho| 掉到 0.25 以下（近似无关）才算「掉下去了」。
- *   0.50  噪声线：极差 > 0.50 但两条否决都不成立 ⇒ 只标注 noisy，verdict 仍是 pass。
+ *   0.30  符号翻转线：三段里既有 > +0.30 又有 < -0.30 ⇒ sign-flip —— 只 observe，不否决。
+ *         它不稳健：同一个 91 对子矩阵换切段量，sign-flip 从 4（records）/ 5（bytes）/
+ *         5（toolCalls）直接掉到 0（mtime）；决定性证据见文件头第 5 条。
+ *   0.50  噪声线：极差 > 0.50 但上面条款都不成立 ⇒ 只标注 noisy，verdict 仍是 pass。
  *
- * 这四个数是从上面那份真实矩阵反推的：3 个 callsPerTurn 对子（全 0.70~0.82、末段 -0.02~-0.23）
- * 要被 masked 抓住，3 个 userMessageShare 对子（三段从负翻正）要被 sign-flip 抓住，
- * 而 11 个低相关对子（全 0.08~0.25、极差 0.5~0.7）必须留在 pass。 */
-const G5_SIGN_FLIP = 0.3;       // 三段里既有 > +0.3 又有 < -0.3 ⇒ sign-flip
+ * 这些数是从那份真实矩阵反推的：3 个 callsPerTurn 对子（全 0.70~0.82、末段 -0.02~-0.23）
+ * 要被 masked 抓住，而 11 个低相关对子（全 0.08~0.25、极差 0.5~0.7）必须留在 pass。
+ *
+ * 切段量分两类（candidate.sizesKind）：
+ *   content  records / bytes / toolCalls 这类内容规模 —— 段=内容多少，退化才算真退化 ⇒ masked 可报警；
+ *   external mtime（墙上时间）这类纯外部量 —— 段只是时间分箱，与「指标随内容规模退化」无关
+ *            ⇒ verdict 恒为 inapplicable（不否决，但也绝不当成「没有退化」）。
+ * 不传 sizesKind 时默认 content（向后兼容）。 */
+const G5_SIGN_FLIP = 0.3;       // 三段里既有 > +0.3 又有 < -0.3 ⇒ sign-flip（仅 observe，不否决）
 const G5_MASKED_FULL = 0.6;     // masked 要求 |全样本 rho| > 0.6
 const G5_MASKED_MIN_ABS = 0.25; // 且某段 |rho| < 0.25
 const G5_NOISY_RANGE = 0.5;     // 极差 > 0.5 但否决不成立 ⇒ noisy（仍是 pass，不影响 exit code）
 const G5_SEGMENTS = 3;          // 按规模量切几段（三等分：小样本 / 中 / 大样本）
 const G5_MIN_RANGE_SEG = 5;     // 每段至少 5 对，否则 insufficient（段内的 rho 也不可信）
+const G5_SIZES_KINDS = new Set(["content", "external"]); // 切段量种类：内容量 / 纯外部量
 const MIN_PAIRED = 3;           // 算相关系数至少要 3 对、且两列都要有方差
 
 /** 会让整条候选被驳回的结论。G5 的两个非 PASS 结论也在内：
- *  unstable = 这个 rho 不稳（sign-flip / masked），等于 G2 的证据作废；
+ *  unstable = 全样本 rho 掩盖了退化（只剩 masked 一档），等于 G2 的证据作废；
  *  insufficient = 稳定性没验过，不能当通过。
- *  G5 的 noisy 不在这里：极差大但相关本就低的是噪声，verdict 仍是 pass，不影响 exit code。 */
+ *  **不否决**的结论：PASS / SKIP / observe（sign-flip 只标注）/ inapplicable（切段量是外部量）。 */
 const BLOCKING_STATUS = new Set(["REJECT", "unstable", "insufficient"]);
 
 /* ---------- 统计工具 ---------- */
@@ -225,7 +244,28 @@ function normalizeInput(raw) {
       }
       sizes = c.sizes.map((v, i) => assertFiniteOrNull(v, label + ".sizes[" + i + "]"));
     }
-    return { name: label, values, denominator, sizes };
+    /* sizesKind 可选，默认 content（向后兼容：老输入不带这个键）。
+     * external = mtime 这类纯外部量，G5 对它一律判 inapplicable —— 结论依赖切段量种类，
+     * 所以这个键决定的是「能不能用这些段判退化」，不是格式偏好。 */
+    let sizesKind = "content";
+    if (c.sizesKind !== undefined && c.sizesKind !== null) {
+      if (typeof c.sizesKind !== "string" || !G5_SIZES_KINDS.has(c.sizesKind)) {
+        throw new InputError(
+          label + ".sizesKind 必须是 \"content\" 或 \"external\"（拿到 " + JSON.stringify(c.sizesKind) + "）"
+        );
+      }
+      sizesKind = c.sizesKind;
+    }
+    /* sizesName 可选：切段量叫什么（records / bytes / mtime …）。只进报告，不参与判定 ——
+     * 但报告必须带上它：G5 的结论完全取决于你按什么切段，不写切段量的 rho 等于没报。 */
+    let sizesName = null;
+    if (c.sizesName !== undefined && c.sizesName !== null) {
+      if (typeof c.sizesName !== "string" || !c.sizesName) {
+        throw new InputError(label + ".sizesName 必须是非空字符串（切段量名，如 records / mtime）");
+      }
+      sizesName = c.sizesName;
+    }
+    return { name: label, values, denominator, sizes, sizesKind, sizesName };
   });
 
   for (const ref of refs) {
@@ -368,16 +408,27 @@ function gateG4(cand) {
  * 等于按结果分组，任何噪声都能被拉成高相关。没有 sizes 时退回数组顺序并在报告里注明。
  *
  * 但「段间极差大」不等于「不稳」：极差大有两个来源，混在一起判就会误报。
- *   sign-flip  三段里 rho 从负翻到正（两端都过 ±0.30）—— 方向相反，比「掉到 0」更严重；
  *   masked     |全样本 rho| > 0.60 且某段 |rho| < 0.25 —— 平均掩盖了退化，这才是 G2 的证据作废；
+ *   sign-flip  三段里 rho 从负翻到正（两端都过 ±0.30）—— 只 observe，不否决：这一档不稳健
+ *              （同一个 91 对子矩阵换切段量就从 4~5 掉到 0），且 +0.257 那种翻转是秩相关的机械假象；
  *   noisy      极差 > 0.50 但上面两条都不成立 —— 全样本 rho 本来就低（无关对子），抖动是噪声，
- *              只标注不否决（否则 11 个无关对子会被标成不稳，后来的人就不敢加指标了）。 */
+ *              只标注不否决（否则 11 个无关对子会被标成不稳，后来的人就不敢加指标了）。
+ * 切段量是外部量（mtime）时整道判 inapplicable —— 外部量不能用来判定退化。 */
 /* 分档：把「三段 rho 抖动」分出来源。纯函数，自测直接喂已知答案的 rho。
- * sign-flip 优先于 masked：方向相反是质变，先报它，不降级成「某段掉到 0」。
- * 返回 verdict（sign-flip / masked / noisy / pass）+ status（unstable / PASS）+ 量值。 */
-const G5_SEVERITY = { "sign-flip": 3, masked: 2, noisy: 1, pass: 0 };
+ * 返回 verdict（inapplicable / masked / sign-flip / noisy / pass）+ status + 量值。
+ *
+ * sizesKind 决定这次分档算不算数：external（mtime 这类纯外部量）只把样本按墙上时间分箱，
+ * 段与段之间的 rho 抖动与「指标随内容规模退化」无关 —— 判 inapplicable，绝不当成报警，
+ * 也绝不因为「抖动小」就当成「没有退化」。
+ *
+ * sign-flip 只 observe（不否决）：按内容量切段时，大会话段的规模取值被压进窄区间，
+ * Spearman 在「段内取值几乎相同」时排序近乎随机，+0.257 这样的翻转是机械假象 ——
+ * 同一条数据按 mtime 切段三段全负（-0.553 / -0.678 / -0.541），从不翻转。
+ * masked 才是唯一报警档；external 在上面已经提前返回，所以「masked 必须切段量是内容量」天然成立。
+ * 阈值比较一律**严格**（> / <）：正好 0.30 既不算 > +0.30 也不算 < -0.30。 */
+const G5_SEVERITY = { "sign-flip": 4, masked: 3, noisy: 2, pass: 1, inapplicable: 0 };
 
-function classifyStability(full, segments) {
+function classifyStability(full, segments, sizesKind = "content") {
   const vals = segments.filter((v) => typeof v === "number" && Number.isFinite(v));
   const range = vals.length ? Math.max(...vals) - Math.min(...vals) : null;
   let minAbs = null;
@@ -385,10 +436,13 @@ function classifyStability(full, segments) {
   for (const v of vals) {
     if (minAbs === null || Math.abs(v) < minAbs) { minAbs = Math.abs(v); minSeg = v; }
   }
+  if (sizesKind !== "content") {
+    return { verdict: "inapplicable", status: "inapplicable", range, minAbs, minSeg };
+  }
   const hasPos = vals.some((v) => v > G5_SIGN_FLIP);
   const hasNeg = vals.some((v) => v < -G5_SIGN_FLIP);
   if (hasPos && hasNeg) {
-    return { verdict: "sign-flip", status: "unstable", range, minAbs, minSeg };
+    return { verdict: "sign-flip", status: "observe", range, minAbs, minSeg };
   }
   if (full !== null && Number.isFinite(full) && Math.abs(full) > G5_MASKED_FULL && minAbs !== null && minAbs < G5_MASKED_MIN_ABS) {
     return { verdict: "masked", status: "unstable", range, minAbs, minSeg };
@@ -409,6 +463,11 @@ function gateG5(cand, refs) {
   const ranges = splitRanges(count);
   const hasSizes = Boolean(cand.sizes) && cand.sizes.some((v) => v !== null);
   const sizesMode = hasSizes ? "provided" : "assumed-order";
+  /* 结论依赖切段量：content 才谈得上「退化」，external 一律 inapplicable。
+   * sizesName 只用于报告，但它必须出现 —— 不写切段量的 rho 等于没报。 */
+  const sizesKind = cand.sizesKind;
+  const sizesLabel = cand.sizesName ? cand.sizesName + "（" + sizesKind + "）" : "（未命名，" + sizesKind + "）";
+  const seed = "sizes: " + sizesMode + "，切段量 " + sizesLabel;
   const pairs = [];   // 每个参照对子一个分档结果（full / segments / range / minAbs / verdict）
   let short = null;   // 第一处判不了稳定性的段
   for (const ref of usable) {
@@ -451,13 +510,32 @@ function gateG5(cand, refs) {
     // 全样本 rho：同一个 ref 在全部样本上的相关（G2 判冗余用的就是这个数）
     const all = pairUp(cand.values, ref.series);
     const full = spearman(all.xs, all.ys);
-    const cls = classifyStability(full, segRho);
+    const cls = classifyStability(full, segRho, sizesKind);
     pairs.push({
       ref: ref.name, full, segments: segRho, range: cls.range, minAbs: cls.minAbs, minSeg: cls.minSeg,
       verdict: cls.verdict, status: cls.status, segN,
     });
   }
-  const seed = "sizes: " + sizesMode;
+  /* 外部量切段：段只是时间分箱，与「指标随内容规模退化」无关。
+   * 直接判 inapplicable —— 不否决，也绝不把「0 个报警」读成「没有退化」。 */
+  if (sizesKind === "external") {
+    const sample = pairs.find((p) => p.status !== "insufficient") || pairs[0] || null;
+    return {
+      id: "G5", status: "inapplicable",
+      detail: "切段量 " + sizesLabel + " 是外部量（不是内容量）：按它切段只把样本按墙上时间分箱，" +
+        "与「指标随内容规模退化」无关 ⇒ 判 inapplicable（不否决）；外部量不能用来判定退化" +
+        (sample
+          ? "；参考三段 rho = " + sample.segments.map((v) => fmtRho(v)).join(" / ") +
+            "（" + sample.ref + "，n=" + sample.segN.join("/") + "）"
+          : ""),
+      reason: null,
+      full: sample ? sample.full : null,
+      segments: sample ? sample.segments : [],
+      range: sample ? sample.range : null,
+      minAbs: sample ? sample.minAbs : null,
+      verdict: "inapplicable", sizesMode, sizesKind, sizesName: cand.sizesName, pairs,
+    };
+  }
   const measured = pairs.filter((p) => p.status !== "insufficient");
   if (measured.length === 0) {
     return {
@@ -465,14 +543,18 @@ function gateG5(cand, refs) {
       detail: "每一对的三段都凑不齐 " + G5_MIN_RANGE_SEG + " 对（" + seed + "）" +
         (short === null ? "" : "；" + short.ref + " 第 " + short.seg + " 段" + short.why),
       reason: "子样本太小，稳定性没验过（" + (short === null ? "无可判定的段" : short.ref + " 第 " + short.seg + " 段只有 " + short.n + " 条") + "）",
-      full: null, segments: [], range: null, minAbs: null, verdict: "insufficient", sizesMode, pairs,
+      full: null, segments: [], range: null, minAbs: null, verdict: "insufficient",
+      sizesMode, sizesKind, sizesName: cand.sizesName, pairs,
     };
   }
-  /* 取最严重的那一对：sign-flip > masked > noisy > pass，同级取极差更大的。 */
-  const worst = measured.reduce((a, b) => (
+  const mostSevere = (list) => list.reduce((a, b) => (
     G5_SEVERITY[b.verdict] > G5_SEVERITY[a.verdict]
       || (G5_SEVERITY[b.verdict] === G5_SEVERITY[a.verdict] && b.range > a.range)
       ? b : a));
+  /* 否决档优先：只要有一对是 masked 就必须报它 —— 不能因为另一对的 sign-flip 分档更"严重"
+   * 而把唯一能报警的一档降级成 observe。没有 masked 时才按 sign-flip > noisy > pass 挑代表。 */
+  const blocking = measured.filter((p) => p.status === "unstable");
+  const worst = blocking.length > 0 ? mostSevere(blocking) : mostSevere(measured);
   const segText = worst.segments.map((v) => fmtRho(v)).join(" / ");
   const nText = worst.segN.join("/");
   const base = "三段 rho = " + segText + "（" + worst.ref + "，n=" + nText + "，" + seed + "）" +
@@ -480,16 +562,8 @@ function gateG5(cand, refs) {
   const result = (status, detail, reason) => ({
     id: "G5", status, detail, reason,
     full: worst.full, segments: worst.segments, range: worst.range, minAbs: worst.minAbs,
-    verdict: worst.verdict, sizesMode, pairs,
+    verdict: worst.verdict, sizesMode, sizesKind, sizesName: cand.sizesName, pairs,
   });
-  if (worst.verdict === "sign-flip") {
-    return result(
-      "unstable",
-      base + "；分档 sign-flip（三段里既有 > +" + G5_SIGN_FLIP + " 又有 < -" + G5_SIGN_FLIP + "）",
-      "rho 跨子样本符号翻转（" + fmtRho(Math.min(...worst.segments)) + " → " + fmtRho(Math.max(...worst.segments)) +
-        "）：同一个指标对在不同规模上方向相反，全样本 rho 把两种方向平均成了一个数，不能用来判冗余",
-    );
-  }
   if (worst.verdict === "masked") {
     return result(
       "unstable",
@@ -499,13 +573,23 @@ function gateG5(cand, refs) {
         "：平均掩盖了退化，这个全样本 rho 不能用来判冗余",
     );
   }
-  // noisy / pass 都不否决。但有段样本不足时，「稳」可能只是运气 → insufficient。
+  // sign-flip / noisy / pass 都不否决。但有段样本不足时，「稳」可能只是运气 → insufficient。
   if (short !== null) {
     return result(
       "insufficient",
-      base + (worst.verdict === "noisy" ? "；分档 noisy（不否决）" : "") +
+      base + (worst.verdict === "sign-flip" ? "；分档 sign-flip（本不否决）" : "") +
+        (worst.verdict === "noisy" ? "；分档 noisy（本不否决）" : "") +
         "，但 " + short.ref + " 第 " + short.seg + " 段" + short.why,
       "子样本太小（" + short.ref + " 第 " + short.seg + " 段只有 " + short.n + " 条），稳定性无法判定",
+    );
+  }
+  if (worst.verdict === "sign-flip") {
+    return result(
+      "observe",
+      base + "；分档 sign-flip（三段里既有 > +" + G5_SIGN_FLIP + " 又有 < -" + G5_SIGN_FLIP +
+        "）：只观察，不否决 —— 按内容量切段时大会话段的规模取值被压进窄区间，" +
+        "秩相关在「段内取值几乎相同」上近乎随机，符号翻转多是机械假象",
+      null,
     );
   }
   if (worst.verdict === "noisy") {
@@ -531,8 +615,9 @@ const displayWidth = (s) => [...s].reduce((w, ch) => w + (ch.codePointAt(0) > 0x
 const padRight = (s, w) => s + " ".repeat(Math.max(0, w - displayWidth(s)));
 
 function gateLine(g) {
-  // 状态列按最长结论 "insufficient" 定宽；G1–G4 的状态与 detail 文本一个字都没改。
-  return "    " + padRight(g.id, 3) + " " + padRight(g.status, 12) + g.detail;
+  // 状态列按最长结论定宽（insufficient / inapplicable 都是 12 字），再接一个空格再写 detail ——
+  // 少了这个空格，正好 12 字的状态会与 detail 粘成 "inapplicable切段量"。G1–G4 的状态与 detail 文本一个字都没改。
+  return "    " + padRight(g.id, 3) + " " + padRight(g.status, 12) + " " + g.detail;
 }
 
 function report(input, reviews, label) {
@@ -556,10 +641,12 @@ function report(input, reviews, label) {
         "，median " + quantile(den, 0.5) + "，最大 " + den[den.length - 1]
       : "    分母 （未给）");
     const size = cand.sizes ? cand.sizes.filter((v) => v !== null).sort((a, b) => a - b) : null;
+    /* 切段量必须报：G5 的结论完全取决于按什么切段 —— content 才谈得上退化，external 一律 inapplicable。 */
+    const segLabel = (cand.sizesName ? cand.sizesName : "（未命名）") + "，sizesKind=" + cand.sizesKind;
     lines.push(size && size.length
       ? "    规模 非 null " + size.length + " 条，最小 " + size[0] + "，median " + quantile(size, 0.5) +
-        "，最大 " + size[size.length - 1] + "（G5 按它升序切三段）"
-      : "    规模 （未给 sizes：G5 按数组顺序切三段并注明 assumed-order）");
+        "，最大 " + size[size.length - 1] + "（G5 切段量 " + segLabel + "，升序切三段）"
+      : "    规模 （未给 sizes：G5 按数组顺序切三段并注明 assumed-order；切段量 " + segLabel + "）");
     for (const g of rev.gates) lines.push(gateLine(g));
     lines.push("    => " + rev.verdict +
       (rev.reasons.length ? "（" + rev.reasons.join("；") + "）" : "（五道门槛未发现该驳回的问题）"));
@@ -790,9 +877,11 @@ function selfTestCases() {
   });
 
   /* ── G5 分档判据：直接喂已知答案的 rho ────────────────────────────────────
-   * 上面 10 条是端到端（造数据 → 算 rho → 判分档）；下面两条直接喂真实矩阵的实测 rho，
-   * 钉住阈值边界本身。不造数据是因为"让三段恰好算出 0.15/0.15/-0.50 且全样本 0.15"
-   * 需要反复调噪声，改一次种子就漂了；分档是纯函数，喂数最直接。 */
+   * 上面 10 条是端到端（造数据 → 算 rho → 判分档）；下面 5 条直接喂真实矩阵的实测 rho，
+   * 钉住阈值边界与「哪一档否决」本身。不造数据是因为"让三段恰好算出 0.15/0.15/-0.50 且全样本 0.15"
+   * 需要反复调噪声，改一次种子就漂了；分档是纯函数，喂数最直接。
+   * 分档 → 状态：masked=unstable（唯一否决）、sign-flip=observe（只标注）、
+   * noisy/pass=PASS、inapplicable=外部量切段（不否决，也不当通过来读）。 */
   cases.push({
     title: "G5 分档 noisy：极差大但全样本低",
     why: "全=0.15，段=0.15/0.15/-0.50（极差 0.65 > 0.5）：全样本无关 ⇒ 低相关的小样本噪声，verdict=noisy 但仍是 pass",
@@ -807,12 +896,44 @@ function selfTestCases() {
    * 只会判 noisy 而不是 sign-flip —— 阈值是 0.30，不是 0.25。所以这条用例把翻转端取到 +0.35，
    * 钉住"确实翻过 +0.30 就报 sign-flip"，而不是把一个边界用例伪装成 0.25 再改阈值。 */
   cases.push({
-    title: "G5 分档 sign-flip：从负翻正",
-    why: "全=-0.60，段=-0.80/-0.67/+0.35：既有 < -0.30 又有 > +0.30 ⇒ sign-flip（先于 masked 判定），极差 1.15 只是副产物",
+    title: "G5 分档 sign-flip：降级为 observe",
+    why: "全=-0.60，段=-0.80/-0.67/+0.35：仍是 sign-flip 分档，但 status=observe、结论 PASS —— 这一档不稳健，不再否决指标",
     classify: { full: -0.6, segments: [-0.8, -0.67, 0.35] },
     expectVerdictWord: "sign-flip",
+    expectStatus: "observe",
+    expectVerdict: "PASS",
+  });
+
+  /* sign-flip 不再否决：brief 的构造是三段 -0.8 / -0.6 / +0.3、全 -0.6。
+   * 翻转端取 +0.31 而不是 +0.30 —— 阈值是**严格** >，正好 0.30 不算翻过线（见上一条用例的说明）。 */
+  cases.push({
+    title: "G5 分档 sign-flip：只观察不否决",
+    why: "全=-0.60，段=-0.80/-0.60/+0.31 ⇒ sign-flip/observe，结论 PASS：换 mtime 切段三段全负（-0.553/-0.678/-0.541），翻转是内容量切段的机械假象",
+    classify: { full: -0.6, segments: [-0.8, -0.6, 0.31] },
+    expectVerdictWord: "sign-flip",
+    expectStatus: "observe",
+    expectVerdict: "PASS",
+  });
+
+  /* masked 仍是唯一报警档：全样本 0.82 > 0.60，末段 |-0.02| < 0.25，切段量是内容量 ⇒ unstable。 */
+  cases.push({
+    title: "G5 分档 masked：内容量切段仍否决",
+    why: "全=0.82，段=0.89/0.80/-0.02，sizesKind=content（默认）⇒ masked/unstable，必须驳回 —— 这一档没有被削弱",
+    classify: { full: 0.82, segments: [0.89, 0.8, -0.02], sizesKind: "content" },
+    expectVerdictWord: "masked",
     expectStatus: "unstable",
     expectVerdict: "REJECT",
+  });
+
+  /* 同一组数换 sizesKind=external：不是「没有退化」，是「这个切段量判不了退化」 ⇒ inapplicable，不否决。
+   * 这一条钉住「不许把 0 个报警读成通过」—— 判据本身失效时必须明说。 */
+  cases.push({
+    title: "G5 切段量是外部量：inapplicable",
+    why: "同样的全=0.82、段=0.89/0.80/-0.02，但 sizesKind=external（mtime 这类外部量）⇒ verdict=inapplicable，不驳回；外部量不能用来判定退化",
+    classify: { full: 0.82, segments: [0.89, 0.8, -0.02], sizesKind: "external" },
+    expectVerdictWord: "inapplicable",
+    expectStatus: "inapplicable",
+    expectVerdict: "PASS",
   });
 
   return cases;
@@ -832,14 +953,15 @@ function runSelfTest() {
     let details = [];
     if (c.classify) {
       /* 分档用例：直接喂已知答案的 rho，只验分档纯函数（不经过造数据）。 */
-      const cls = classifyStability(c.classify.full, c.classify.segments);
+      const cls = classifyStability(c.classify.full, c.classify.segments, c.classify.sizesKind);
       verdict = BLOCKING_STATUS.has(cls.status) ? "REJECT" : "PASS";
       gateSummary = "G5=" + cls.status + " 分档=" + cls.verdict;
       if (cls.verdict !== c.expectVerdictWord) problems.push("分档期望 " + c.expectVerdictWord + "，实得 " + cls.verdict);
       if (cls.status !== c.expectStatus) problems.push("状态期望 " + c.expectStatus + "，实得 " + cls.status);
       if (cls.status !== "PASS" && cls.status !== "SKIP") flaggedGates.add("G5");
       details = [cls.verdict + " full=" + fmtRho(c.classify.full) + " 段=" + c.classify.segments.map((v) => fmtRho(v)).join("/") +
-        " range=" + fmtRho(cls.range) + " minAbs=" + fmtRho(cls.minAbs)];
+        " range=" + fmtRho(cls.range) + " minAbs=" + fmtRho(cls.minAbs) +
+        " sizesKind=" + (c.classify.sizesKind || "content")];
     } else {
       const input = normalizeInput(c.input);
       const rev = reviewCandidate(input.candidates[0], input.refs);
@@ -921,20 +1043,28 @@ function printHelp() {
     "  G4 假零      0 占比 > " + G4_ZERO_SHARE * 100 + "% 且给了分母时，比「分母<=" + G4_LOW_DENOM_MAX +
       "」与「分母>=" + G4_HIGH_DENOM_MIN + "」两批的 0 占比，差 > " + G4_GAP_PP + "pp 即驳回",
     "  G5 稳定性    按 sizes（样本规模量）升序切成 " + G5_SEGMENTS + " 段，各算一次 rho，再按来源分档：",
-    "               sign-flip 三段里既有 > +" + G5_SIGN_FLIP + " 又有 < -" + G5_SIGN_FLIP + " → unstable；",
     "               masked    |全样本 rho| > " + G5_MASKED_FULL + " 且某段 |rho| < " + G5_MASKED_MIN_ABS +
-      " → unstable；",
+      " → unstable（唯一报警档）；",
+    "               sign-flip 三段里既有 > +" + G5_SIGN_FLIP + " 又有 < -" + G5_SIGN_FLIP +
+      " → observe（只标注，不否决）；",
     "               noisy     极差 > " + G5_NOISY_RANGE + " 但上面两条都不成立 → PASS（只标注，不否决）；",
+    "               inapplicable  切段量是外部量（sizesKind=external，如 mtime）→ 不否决：",
+    "                         外部量不能用来判定退化（时间分箱 ≠ 内容规模段）。",
     "               没有 sizes 就按数组顺序切并注明 sizes: assumed-order；任一段成对样本 < " +
       G5_MIN_RANGE_SEG + " 条即 insufficient。",
-    "               unstable 与 insufficient 都不是通过（结论为否），不会静默放行。",
+    "               unstable 与 insufficient 否决；observe / inapplicable 不否决。",
+    "               报告里逐条写出切段量（sizesName）与种类（sizesKind）—— 结论依赖它们。",
     "",
     "输入形状：",
     '  { "published": ["burn"], "publishedValues": { "burn": [12, 30] },',
     '    "candidates": [{ "name": "x", "values": [0, 0.5, null], "denominator": [1, 2, null],',
-    '                     "sizes": [40, 900, null] }] }',
+    '                     "sizes": [40, 900, null],',
+    '                     "sizesKind": "content",',
+    '                     "sizesName": "records" }] }',
     "  values 与 denominator 的 null 成对剔除；相关一律 tie-aware Spearman（并列取平均秩）。",
     "  sizes 可选：与 values 等长，每条样本的规模量（records / bytes …）。null = 规模未知，排在段尾。",
+    "  sizesKind 可选：content（默认，records / bytes / toolCalls 这类内容量）/ external（mtime 这类纯外部量）。",
+    "  sizesName 可选：切段量叫什么（records / mtime …），只进报告 —— G5 的结论依赖它。",
     "",
     "退出码：0 全部通过（或输入为空）；1 有候选被驳回（结论为否，不是出错）；2 输入/参数错误。",
   ].join("\n"));

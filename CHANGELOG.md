@@ -2,6 +2,37 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.63.0] - 2026-12-12
+
+这一版把上一版**刚立起来的判据拆掉一半**：v1.62.0 写「`sign-flip` / `masked` / `noisy` 三档，只有前两档报警」，而 `sign-flip` 这一档随后被证伪 —— 拿同一个 91 对子矩阵、同一对指标换一种切段量重跑：按 `records` / `bytes` / `toolCalls` 切段分别报出 **4 / 5 / 5** 个 `sign-flip`，按 `mtime`（纯外部量）切段报出 **0** 个。**一个判据如果在「与内容无关的切法」下给出完全不同的结论，那它测的是切法，不是数据。**
+
+### Added
+
+- **`sizesKind`（`content` / `external`）**：切段量的性质成了显式参数 —— 只有内容量参与退化判定；外部量（如 `mtime`）的 verdict 直接是 **`inapplicable`**，既不算通过也不算不通过。
+- **`docs/ARCHITECTURE.md` 新增第 69 节「切段量决定了你会看见什么」**：按 `records` 切段时第三段里 `records` 的取值被压缩在窄区间，Spearman 只看秩，段内取值近乎相同时秩近乎随机、rho 开始飘；`mtime` 对照组三段全负、一次翻转都没有；防法是让「用错切法」变成会报错的状态。
+- **自测 12 → 15**：新增的 3 条覆盖 `sign-flip` 降级为 `observe`、`sizesKind=external` 判 `inapplicable`、`masked` 仍然报警三条路径。
+
+### Changed
+
+- **`sign-flip` 从报警降为 `observe`**：判定逻辑保留，但不再否决构建 —— 它属于「切法造出来的假翻转」，不是数据里的退化。
+- **`masked` 成为唯一报警档**：`|full| > 0.60` 且 `minAbs < 0.25` **且切段量是内容量**，三条同时成立才报警。
+- **`docs/ARCHITECTURE.md` 第 68 节订正**：删掉「只有前两档报警」，改成如实的 `masked` 报警 / `sign-flip` 为 `observe` / 外部量为 `inapplicable`；那一节末尾的「边界案例」标注为已被证伪，并指向第 69 节。
+- **没有 API / 字段 / 排序行为变更**：14 个排序键的计算方式、字段名、`null` 条件与排序位置一行未动；`index.js`、`client.js`、`test/*`、`package.json` 本版未被修改。
+
+### Verified
+
+- 文档自检：`node scripts/pii-scan.mjs` → `PII clean`，exit 0。
+- 文档自检：`node scripts/docs-check.mjs` → 六类判据全 PASS、`RESULT=passed`，exit 0。
+- 文档自检：`node scripts/check-doc-refs.mjs` → 三类全绿、悬空 0，exit 0（新增第 69 节后重跑仍全绿）。
+- 结构自检：`[1.63.0]` 段含 `### Added` / `### Changed` / `### Verified`；`docs/ARCHITECTURE.md` 含「切段量决定了你会看见什么」、且已不再含「只有前两档报警」；`docs/ARCHITECTURE.md` 同时出现 `sizesKind` 与 `inapplicable`（四条 `node -e`，各 exit 0）。
+- **不在本节验证范围内**：91 对子矩阵的四种切段结果、三段 rho 与分段均值、15 条自测与真实校准分布（`content/records` → observe 4 / masked 5 / noisy 8 / pass 49 / insufficient 25；`external/mtime` → inapplicable 91/91）都是**实现方声明的数字**，本节不代为背书；**按并发纪律没有跑 `npm test`、也没有跑 `test/*.mjs`**。
+
+### 已知限制
+
+- **`sign-flip` 从报警降为 `observe`** —— 它被 `mtime` 对照组证伪，是切法造成的假象，不是数据里的退化。
+- **`sizesKind=external` 时 verdict 是 `inapplicable`** —— 不是「通过」，也不是「不通过」；它只表示这个切段量不能用来判定退化。
+- **本版只改检查器与文档，14 个排序键的行为完全不变**。
+
 ## [1.62.0] - 2026-12-12
 
 这一版把 G5 的**误报率**摆到台面上：原来只有一条「三段 rho 极差 > 0.5 ⇒ unstable」，在 14 个排序键的**全部 91 个对子**上跑一遍，它标出 **23 个不稳定**，其中 **11 个是误报（47.8%）**。误报长这样 —— `burn` vs `outputInputRatio` 全样本 rho = 0.116（本来就无关），三段却是 0.148 / 0.083 / −0.549；真问题长这样 —— `toolCalls` vs `callsPerTurn` 全样本 0.816，某一段掉到 −0.024。**低相关的抖动被当成退化报了出来，而真正的退化、以及「从负变正」的符号翻转，全都混在同一档里。**
