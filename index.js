@@ -308,6 +308,40 @@ function openUrl(url) {
   return true
 }
 
+/* ── 启动参数的安全边界（2026-12-13）──────────────────────────────────────────
+ * 请求体里唯一进执行链的字段是 cwd：它被代进 target / args 的 `{cwd}` 占位符。
+ * exe 型走 spawn 的 argv（不经 shell，安全），但 shell 型把整行交给 `cmd /c`
+ * （POSIX 上是 `/bin/sh -c`），于是 cwd 里的 `&` 就成了命令分隔符。
+ * 改前实测（在本机真跑）：
+ *   cwd = "D:\tmp\lp275\victim & mkdir pwned" → 那条 mkdir 真的被执行了（目录真出现）。
+ * 修法：**拒绝**含 shell 元字符的 cwd（400 bad-cwd），而不是事后转义 ——
+ *   ① 转义得按目标 shell 的语法做，cmd 与 sh 规则不同，还会随 /v:on 之类开关变化；
+ *   ② 给 cwd 补引号会改变现有 target 的语义（用户的配置就是 `foo {cwd}` 这种裸拼接）；
+ *   ③ 拒绝只有一处判断，审计得动。
+ * 字符集取「两个平台的并集」，宁严不宽：
+ *   & | < > ^ %"  —— cmd 的命令分隔/重定向/转义/环境变量展开；
+ *   ; $ `         —— sh 的命令分隔与命令替换；
+ *   控制字符      —— 换行能在 cmd 里直接开下一条命令。
+ * 刻意**不拦** ( ) ! ' 空格 与非 ASCII：`Program Files (x86)` 这种真实路径必须有括号；
+ * `!` 只在 cmd /v:on 下展开（这里是普通 cmd /c）；单个引号拼不出新命令，而带撇号的
+ * 目录名（John's stuff）并不罕见。apps.json 里的 cwd/target 不受此限 —— 那是用户
+ * 自己的配置，本来就能写任意 shell 命令，信任边界不在这里。 */
+const SHELL_META_RE = /[&|<>^%";$`\u0000-\u001f]/
+
+/** exe 型 target 的解析：
+ *  - 绝对路径：不存在 → null（调用方报 400 missing-exe）；
+ *  - 不含分隔符（node / code / notepad）：当 PATH 名原样交给 spawn，行为不变；
+ *  - 相对但含分隔符（./x.exe、..\..\system32\calc.exe）：先按「真正会用的 cwd」解析成
+ *    绝对路径再查存在性。改前这里完全放行：相对路径由**进程 CWD**决定，等于既能挑到
+ *    意外目录里的 exe，失败时又只是一次静默的 spawn error（响应照样 200 ok）。 */
+function resolveExeTarget(target, base) {
+  if (!target) return null
+  if (isAbsolute(target)) return existsSync(target) ? target : null
+  if (!/[\\/]/.test(target)) return target
+  const abs = resolve(base || process.cwd(), target)
+  return existsSync(abs) ? abs : null
+}
+
 /**
  * 执行一个条目。target 里的 `{cwd}` 用调用方给的当前工作目录替换，
  * 且替换后必须仍是绝对路径（避免被拼成任意命令）。
@@ -318,6 +352,11 @@ function openUrl(url) {
  */
 function runApp(app, context, payload) {
   const cwdInput = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : ''
+  /* 先拒绝，再谈「存不存在」：含元字符的 cwd 就算真的落在磁盘上也不能进执行链。
+   * 顺序是有意的 —— 若放到 existsSync 之后，攻击者只要先建出那个目录就能绕过。 */
+  if (cwdInput && SHELL_META_RE.test(cwdInput)) {
+    return { ok: false, code: 'bad-cwd', message: 'cwd 里不能有命令行元字符（& | < > ^ % " ; $ `）' }
+  }
   const cwd = cwdInput && isAbsolute(cwdInput) && existsSync(cwdInput) ? resolve(cwdInput) : ''
 
   // ── 项目级：先在磁盘配置里按 id 解析（浏览器送不了路径） ──
@@ -335,9 +374,9 @@ function runApp(app, context, payload) {
       return { ok: false, code: 'missing-project', message: `项目文件不存在：${project.path}` }
     }
     if (app.kind === 'exe') {
-      let exe = app.target.replace(/\{cwd\}/g, cwd)
-      if (isAbsolute(exe) && !existsSync(exe)) {
-        return { ok: false, code: 'missing-exe', message: `找不到可执行文件：${exe}` }
+      const exe = resolveExeTarget(app.target.replace(/\{cwd\}/g, cwd), app.cwd || cwd)
+      if (!exe) {
+        return { ok: false, code: 'missing-exe', message: `找不到可执行文件：${app.target.replace(/\{cwd\}/g, cwd)}` }
       }
       const extra = project.args.concat(app.args).map(a => a.replace(/\{cwd\}/g, cwd))
       launchDetached(exe, [project.path, ...extra], { cwd: app.cwd || cwd || undefined })
@@ -377,13 +416,15 @@ function runApp(app, context, payload) {
     return { ok: true, launched: { app: app.label, path: target } }
   }
 
-  // exe：target 是可执行文件绝对路径或 PATH 名，参数逐个传（永不拼 shell 串）
-  if (isAbsolute(target) && !existsSync(target)) {
+  /* exe：target 是可执行文件绝对路径或 PATH 名，参数逐个传（永不拼 shell 串）。
+   * 相对路径里带分隔符的那种不能放行 —— 它由**进程 CWD** 解析，见 resolveExeTarget。 */
+  const exe = resolveExeTarget(target, app.cwd || cwd)
+  if (!exe) {
     return { ok: false, code: 'missing-exe', message: `找不到可执行文件：${target}` }
   }
   const args = app.args.map(a => a.replace(/\{cwd\}/g, cwd))
   if (cwd && !app.args.length) args.push(cwd)
-  launchDetached(target, args, {
+  launchDetached(exe, args, {
     cwd: app.cwd || cwd || undefined,
   })
   return { ok: true, launched: { app: app.label, path: cwd || target } }
@@ -2693,13 +2734,30 @@ export function apply(ctx) {
       if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const pathname = new URL(String(req.url), 'http://localhost').pathname
-      const id = decodeURIComponent(pathname.slice(`${ROUTE}/icon`.length).replace(/^\//, ''))
+      /* 畸形百分号编码（% / %zz / %E0%A4%A）会让 decodeURIComponent 抛 URIError。
+       * 以前这一行不在任何 try 里：整个 handler 抛出，一个字节都没写，连 500 都没有
+       * （客户端看到的是连接被掐断）。这属于「请求本身格式错」，不是「资源不存在」
+       * → 400 bad-request，与本文件既有的 400 bad-request / 415 / 413 口径一致。 */
+      let id
+      try {
+        id = decodeURIComponent(pathname.slice(`${ROUTE}/icon`.length).replace(/^\//, ''))
+      } catch {
+        return sendJson(res, 400, { code: 'bad-request' })
+      }
       const app = readApps().find(entry => entry.id === id)
       if (!app || !app.icon) return sendJson(res, 404, { code: 'not-found' })
       const file = resolve(ICON_DIR, app.icon)
       // 图标只能来自 icons/ 目录。比到「目录 + 分隔符」而不是裸目录名：
       // 裸前缀会把同级的 icons-evil/ 判成合法路径，等于开了个绕过口子。
       if (!file.startsWith(ICON_ROOT) || !existsSync(file)) return sendJson(res, 404, { code: 'not-found' })
+      /* existsSync 对**目录**也返回 true。icon 指到目录时会走到下面的 createReadStream，
+       * 读到 EISDIR 时响应头已经发出去了，只能在 .on('error') 里 res.end() ——
+       * 客户端拿到的是 200 + 0 字节的「空图片」，比 404 更难排查。
+       * 所以必须是**真的文件**才发 200；statSync 可能抛（权限/竞态/刚好被删），
+       * 抛了同样按「不存在」处理（404），而不是让它变成又一个静默的 200。 */
+      let isFile = false
+      try { isFile = statSync(file).isFile() } catch { isFile = false }
+      if (!isFile) return sendJson(res, 404, { code: 'not-found' })
       res.statusCode = 200
       res.setHeader('content-type', file.endsWith('.svg') ? 'image/svg+xml' : 'image/png')
       res.setHeader('cache-control', 'public, max-age=300')

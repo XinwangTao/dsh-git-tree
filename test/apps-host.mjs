@@ -308,15 +308,22 @@ async function call(path, { method = 'GET', body = null, json = true } = {}) {
   res.statusCode = 0
   res.headers = {}
   res.setHeader = function (k, v) { this.headers[String(k).toLowerCase()] = v }
+  /* 有没有人 pipe 过：图标路由是 createReadStream(file).pipe(res)，由 pipe 自己调 end()。
+   * 若在这里抢先 res.end()，后面到达的文件分块全会写不进去 —— 明明 200 却 0 字节，
+   * 断言「字节一致」就永远只是在验证空响应。所以：pipe 过就等它结束，没人 pipe 才兜底 end()。 */
+  let piped = false
+  res.on('pipe', () => { piped = true })
   const finished = new Promise((resolve) => res.on('finish', resolve))
   await handler.handler(req, res)
   // JSON 路由自己调 end()；文件路由靠 pipe 结束流。两种都要等写完。
-  if (!res.writableEnded) res.end()
+  if (!piped && !res.writableEnded) res.end()
   await finished
-  const text = Buffer.concat(chunks).toString('utf8')
+  const raw = Buffer.concat(chunks)
+  const text = raw.toString('utf8')
   let parsed = null
   try { parsed = JSON.parse(text) } catch { parsed = text }
-  return { status: res.statusCode, headers: res.headers, body: parsed }
+  // raw 用于「逐字节相同」的断言（utf8 往返会把 PNG 里的高位字节换成 U+FFFD）
+  return { status: res.statusCode, headers: res.headers, body: parsed, raw }
 }
 
 // ── GET /git-tree/apps：项目只发 id/label，path 不出 Host ──
@@ -393,6 +400,88 @@ ok('badurl 确实进了 /health 的 count（fixture 真加载，共 9 个 app）
   JSON.stringify({ count: healthBadurl.body.count, ids: apps.map(a => a.id).join(',') }))
 
 
+// ── launch 的安全边界①：请求体里的 cwd 不许带 shell 元字符 ────────────────────
+/* 缺陷（2026-12-13 实测）：cwd 是请求体里**唯一**进执行链的字段，它被代进 target 的
+ * {cwd} 占位符。exe 型走 spawn 的 argv（不经 shell），但 shell 型把整行交给 cmd /c，
+ * 于是 cwd 里的 & 就成了命令分隔符 —— 实测 cwd = "...\victim & mkdir pwned" 时
+ * 那条 mkdir 真的被执行了（目录真出现，不是推测）。
+ * 这里用 fixture 的 dir 条目（target 就是 '{cwd}'）把「必须 400」钉住：
+ * GITTREE_NO_OPEN=1 只关真实拉起，不影响返回值判定。 */
+const META_CWD = [
+  ['&', 'D:\\tmp\\lp-none & echo INJECTED'],
+  ['|', 'D:\\tmp\\lp-none | echo INJECTED'],
+  ['>', 'D:\\tmp\\lp-none > out.txt'],
+  ['^', 'D:\\tmp\\lp-none^echo'],
+  ['%', 'D:\\tmp\\%USERPROFILE%'],
+  ['$', 'D:\\tmp\\$(id)'],
+]
+for (const [ch, metaCwd] of META_CWD) {
+  const res = await call('/git-tree/launch', { method: 'POST', body: { id: 'workspace', cwd: metaCwd } })
+  ok('launch：cwd 含 ' + ch + ' → 400 bad-cwd（不静默拼进命令行）',
+    res.status === 400 && res.body.code === 'bad-cwd',
+    'status=' + res.status + ' ' + JSON.stringify(res.body))
+}
+
+/* 最强的一条：目录**真实存在**、名字里带 & —— 仍然必须 400。
+ * 为什么专测这条：若把拒绝写成「existsSync 之后」的校验，攻击者先建出目录就绕过了；
+ * 顺序错了这条会红（改成 200 + 真执行）。 */
+const META_NAME_DIR = join(FIXTURE_DIR, 'evil & echo INJECTED')
+mkdirSync(META_NAME_DIR, { recursive: true })
+const evilReal = await call('/git-tree/launch', { method: 'POST', body: { id: 'workspace', cwd: META_NAME_DIR } })
+ok('launch：真实存在但含 & 的目录 → 400（拒绝在存在性判断之前，建目录绕不过）',
+  evilReal.status === 400 && evilReal.body.code === 'bad-cwd',
+  'status=' + evilReal.status + ' ' + JSON.stringify(evilReal.body))
+
+/* 防误伤：真实存在的正常路径必须仍然 200。样本不是字面量 —— 真的建在磁盘上，
+ * 覆盖中文 / 空格 / 括号 / 撇号 / 方括号 / 加号 / 下划线。
+ * 括号与撇号是关键：它们在 cmd 与 sh 里也都特殊，但目录名里合法且常见
+ * （Program Files (x86)、John's stuff），拦了就是把正常用户挡在门外。 */
+const PLAIN_DIRS = ['中文 目录 (x86)', "John's stuff [v2]", '中文+plus_under']
+for (const plainName of PLAIN_DIRS) {
+  const plainDir = join(FIXTURE_DIR, plainName)
+  mkdirSync(plainDir, { recursive: true })
+  const res = await call('/git-tree/launch', { method: 'POST', body: { id: 'workspace', cwd: plainDir } })
+  ok('launch：正常路径仍 200（' + plainName + '）',
+    res.status === 200 && res.body.ok === true && (res.body.launched || {}).path === plainDir,
+    'status=' + res.status + ' ' + JSON.stringify(res.body.launched || res.body))
+}
+
+// ── launch 的安全边界②：exe 型相对 target 要解析成绝对再查存在性 ─────────────
+/* 改前：只有 isAbsolute(target) 才查存在性，相对路径一律放行 ——
+ * ../../../../windows/system32/calc.exe 这种写法不只拿 200，还真由**进程 CWD** 解析。
+ * 修法：带分隔符的相对路径按「真正会用的 cwd」（app.cwd / 请求 cwd / 进程 CWD）解析成
+ * 绝对路径再查存在性；不含分隔符的（node / code）当 PATH 名原样放行，那条行为不变。 */
+const REL_EXE_FIXTURE = {
+  apps: [
+    fixtureApp('relexe-missing', 'RelExe missing', 'exe', 'sub/nope-xyz.exe'),
+    fixtureApp('relexe-ok', 'RelExe ok', 'exe', './probe-exe-target.exe', { cwd: FIXTURE_DIR }),
+  ],
+}
+writeFileSync(CONFIG, JSON.stringify(REL_EXE_FIXTURE, null, 2) + '\n', 'utf8')
+try {
+  const relMissing = await call('/git-tree/launch', { method: 'POST', body: { id: 'relexe-missing' } })
+  ok('launch：相对 exe target（含分隔符、解析后不存在）→ 400 missing-exe',
+    relMissing.status === 400 && relMissing.body.code === 'missing-exe',
+    'status=' + relMissing.status + ' ' + JSON.stringify(relMissing.body))
+  const probeExe = join(FIXTURE_DIR, 'probe-exe-target.exe')
+  writeFileSync(probeExe, '')
+  const relOk = await call('/git-tree/launch', { method: 'POST', body: { id: 'relexe-ok' } })
+  ok('launch：相对 exe target 按 app.cwd 解析后存在 → 200（不是把相对路径一律拒掉）',
+    relOk.status === 200 && relOk.body.ok === true,
+    'status=' + relOk.status + ' ' + JSON.stringify(relOk.body))
+  rmSync(probeExe, { force: true })
+} finally {
+  writeFileSync(CONFIG, JSON.stringify(FIXTURE, null, 2) + '\n', 'utf8')
+}
+
+/* PATH 名回归：target 里没有分隔符的（node）仍然原样交给 spawn，
+ * 不能被上面那条「相对路径要解析」顺手拦掉 —— 这是 apps.json 里的常见写法。 */
+const pathNameExe = await call('/git-tree/launch', { method: 'POST', body: { id: 'terminal' } })
+ok('launch：PATH 名（不含分隔符的 exe target）仍放行 → 200',
+  pathNameExe.status === 200 && pathNameExe.body.ok === true,
+  'status=' + pathNameExe.status + ' ' + JSON.stringify(pathNameExe.body))
+
+
 // ── 新增：apps.example.json 存在 + /health + 回退 + 缓存按路径失效 ──
 
 // 1) 有 apps.json 时仍走用户配置
@@ -451,6 +540,80 @@ try {
   // 还原被改写的 fixture（后续断言依赖它还是 9 条）
   writeFileSync(CONFIG, JSON.stringify(FIXTURE, null, 2) + '\n', 'utf8')
   rmSync(EVIL_DIR, { recursive: true, force: true })
+}
+
+/* ── 图标路由的两条边界：畸形编码 / 指到目录 ────────────────────────────────────
+ * 两条缺陷都属于「响应看起来正常、其实什么都没发」，最容易被漏掉：
+ *  1) decodeURIComponent 遇到 % / %zz / %E0%A4%A 抛 URIError。它以前在任何 try 外面，
+ *     handler 直接抛出 → 客户端一个字节都收不到（连 500 都没有）。判据：400 结构化错误。
+ *  2) icon 指到**目录**时 existsSync 也返回 true，于是 createReadStream 读到 EISDIR，
+ *     头已经发出去了 → 客户端看到 200 + 0 字节的空图片。判据：404。
+ * 目录 fixture 必须建在 icons/ 里面（ICON_DIR 是模块级 join(HERE,'icons')，改不了），
+ * 所以在这里临时建一个子目录，finally 里删掉；用 '.' 不行 —— 它正好等于去尾的分隔符根，
+ * 挂在 ICON_ROOT 前缀检查上，测不到 statSync 这一层。 */
+const ICON_SUB = join(ICONS_DIR, '.tmp-icon-dir')
+const ICON_PNG = join(ICONS_DIR, '.tmp-icon.png')
+const ICON_SVG = join(ICONS_DIR, '.tmp-icon.svg')
+/* PNG 里故意带 0x89 / 0xff / 0xfe 这些非 UTF-8 字节：若有人把响应当字符串比较，
+ * 往返会变成 U+FFFD，这条断言就会红 —— 逐字节一致才算真的没变。 */
+const ICON_PNG_BYTES = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0xFF, 0xFE, 0x7F])
+const ICON_SVG_TEXT = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>'
+const iconApp = (id, icon) => ({
+  id, label: id, kind: 'url', target: 'https://example.com/',
+  color: '#000000', glyph: 'IC', icon,
+})
+try {
+  mkdirSync(ICON_SUB, { recursive: true })
+  writeFileSync(ICON_PNG, ICON_PNG_BYTES)
+  writeFileSync(ICON_SVG, ICON_SVG_TEXT)
+  const withIcons = JSON.parse(readFileSync(CONFIG, 'utf8'))
+  withIcons.apps.push(
+    iconApp('dir-icon', '.tmp-icon-dir'),
+    iconApp('png-icon', '.tmp-icon.png'),
+    iconApp('svg-icon', '.tmp-icon.svg'),
+  )
+  writeFileSync(CONFIG, JSON.stringify(withIcons, null, 2) + '\n', 'utf8')
+
+  for (const bad of ['%', '%zz', '%E0%A4%A']) {
+    let res = null
+    let err = null
+    try {
+      res = await call('/git-tree/icon/' + bad)
+    } catch (e) {
+      err = e
+    }
+    /* 「不抛异常」和「400 bad-request」是同一件事的两半：以前它抛出 URIError，
+     * 客户端一个字节都收不到；现在必须是 sendJson 的 400 结构化错误。 */
+    ok('图标：畸形编码 /icon/' + bad + ' → 400 bad-request 且不抛异常',
+      err === null && res.status === 400 && res.body.code === 'bad-request',
+      err ? 'threw ' + err : 'status=' + res.status + ' ' + JSON.stringify(res.body))
+  }
+
+  const dirIcon = await call('/git-tree/icon/dir-icon')
+  ok('图标：icon 指到目录 → 404（不是 200 + 0 字节的空图）',
+    dirIcon.status === 404 && dirIcon.body.code === 'not-found',
+    'status=' + dirIcon.status + ' bytes=' + dirIcon.raw.length + ' ' + JSON.stringify(dirIcon.body))
+
+  const pngIcon = await call('/git-tree/icon/png-icon')
+  ok('图标：正常 png 仍 200', pngIcon.status === 200, 'status=' + pngIcon.status)
+  ok('图标：正常 png 逐字节相同（防「200 但空响应」回归）',
+    pngIcon.raw.equals(ICON_PNG_BYTES),
+    'sha=' + sha256(pngIcon.raw) + ' want=' + sha256(ICON_PNG_BYTES) + ' bytes=' + pngIcon.raw.length)
+  ok('图标：正常 png 的 content-type 与 cache-control 不变',
+    pngIcon.headers['content-type'] === 'image/png'
+    && pngIcon.headers['cache-control'] === 'public, max-age=300',
+    JSON.stringify([pngIcon.headers['content-type'], pngIcon.headers['cache-control']]))
+
+  const svgIcon = await call('/git-tree/icon/svg-icon')
+  ok('图标：正常 svg 的 content-type 仍是 image/svg+xml',
+    svgIcon.status === 200 && svgIcon.headers['content-type'] === 'image/svg+xml'
+    && svgIcon.raw.toString('utf8') === ICON_SVG_TEXT,
+    'status=' + svgIcon.status + ' ct=' + svgIcon.headers['content-type'])
+} finally {
+  writeFileSync(CONFIG, JSON.stringify(FIXTURE, null, 2) + '\n', 'utf8')
+  rmSync(ICON_SUB, { recursive: true, force: true })
+  rmSync(ICON_PNG, { force: true })
+  rmSync(ICON_SVG, { force: true })
 }
 
 // 4) 示例文件自身做 PII 扫描：这是要进公开仓库的文件
