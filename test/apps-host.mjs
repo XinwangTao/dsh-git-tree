@@ -3073,14 +3073,124 @@ ok('0 次调用的会话：calls=0（量到的真实 0）、callsPerTurn=null（
   callPlain.calls === 0 && callPlain.callsPerTurn === null,
   JSON.stringify({ calls: callPlain.calls, callsPerTurn: callPlain.callsPerTurn }))
 
-// C7) 不倒退：两个键都在顶层，session 对象里没有；turns / dispatch / rhythm 同响应仍在
-ok('calls / callsPerTurn 是顶层追加键，session 对象里没有（不污染原有协议）',
+/* C7) 不倒退 + v1.59.0 的协议变更：callsPerTurn 进了 session 投影（/sessions 清单要用它排序），
+ * calls 仍只在顶层。旧的断言要求「session 里没有 callsPerTurn」，那正是本版本要改掉的形态 ——
+ * 不是关掉判据，而是换成更强的判据：投影里有这个键**且与顶层逐字相同**（同一份 measureSession
+ * 的结果，两处不许各算一套）。 */
+ok('calls 仍只在顶层；callsPerTurn 进了 session 投影且与顶层逐字相同（同一份 measureSession）',
   !Object.prototype.hasOwnProperty.call(callMixed.body.session || {}, 'calls')
-  && !Object.prototype.hasOwnProperty.call(callMixed.body.session || {}, 'callsPerTurn')
+  && Object.prototype.hasOwnProperty.call(callMixed.body.session || {}, 'callsPerTurn')
+  && (callMixed.body.session || {}).callsPerTurn === callMixed.body.callsPerTurn
   && Object.prototype.hasOwnProperty.call(callMixed.body, 'turns')
   && Object.prototype.hasOwnProperty.call(callMixed.body, 'dispatch')
   && Object.prototype.hasOwnProperty.call(callMixed.body, 'rhythm'),
-  JSON.stringify({ keys: Object.keys(callMixed.body).sort().join(',') }))
+  JSON.stringify({ keys: Object.keys(callMixed.body).sort().join(','),
+    sessionCallsPerTurn: (callMixed.body.session || {}).callsPerTurn,
+    topCallsPerTurn: callMixed.body.callsPerTurn }))
+
+/* ===== v1.59.0：callsPerTurn 从「只在 /stats 现算」改成「measureSession 算好 + 进排序键」 =====
+ * 缺陷：这个指标一直只在 /stats 的 handler 里现算，所以 /sessions 清单里根本没有它 ——
+ * 列表无法按它排序（要排就得为 200 个会话再解压一遍，那是不可接受的）。
+ * 这一组同时钉三件事：
+ *   ① 计算位置：清单与 /stats 拿到的是**同一个值**（跨端点逐字相同），而不是两套口径；
+ *   ② 边界：可配对回合为 0 → null（不是 0.0）；1 位小数；绝不出 Infinity；
+ *   ③ 排序：sort=callsPerTurn 真的生效，null 在 desc / asc 下都排末尾。
+ * 冻结值（手算）：
+ *   sess-cpt-ten    10 条 tool/call + 2 个可配对回合 → 10/2 = 5
+ *   sess-cpt-third  10 条 tool/call + 3 个可配对回合 → 10/3 = 3.3（1 位小数）
+ *   sess-cpt-noturn  5 条 tool/call + 0 个可配对回合 → null（分母无定义，不是 0.0） */
+const CPT_AT = new Date(NOW + 8500)
+writePlainSession(join(SESS_PROJECT, 'sess-cpt-ten'),
+  [...turnRecords([[1, 1000, 100], [2, 2000, 100]]), ...callRows(10)], CPT_AT)
+writePlainSession(join(SESS_PROJECT, 'sess-cpt-third'),
+  [...turnRecords([[1, 1000, 100], [2, 2000, 100], [3, 3000, 100]]), ...callRows(10)], CPT_AT)
+writePlainSession(join(SESS_PROJECT, 'sess-cpt-noturn'), [
+  { type: 'session', version: 4 },
+  { type: 'user/message', seq: 1, time: 1000, data: { content: [{ type: 'text', text: '只有工具调用，没有回合' }] } },
+  ...callRows(5),
+], CPT_AT)
+mod.resetSessionsCache()
+
+// K1) 固定 fixture：calls=10 / 可配对回合=2 → 5
+const cptTen = await callsOf('sess-cpt-ten')
+ok('callsPerTurn 固定 fixture：calls=10、可配对回合=2 → 5（/stats 顶层）',
+  cptTen.status === 200 && cptTen.calls === 10
+  && Boolean(cptTen.body.turns) && cptTen.body.turns.count === 2
+  && cptTen.callsPerTurn === 5,
+  JSON.stringify({ calls: cptTen.calls, turns: (cptTen.body.turns || {}).count, callsPerTurn: cptTen.callsPerTurn }))
+
+// K2) 可配对回合 = 0 → null（不是 0.0）：分母无定义，绝不伪造成「每轮零次调用」
+const cptNoTurn = await callsOf('sess-cpt-noturn')
+ok('可配对回合 = 0：calls=5 但 callsPerTurn=null（不是 0.0）',
+  cptNoTurn.calls === 5 && Boolean(cptNoTurn.body.turns) && cptNoTurn.body.turns.count === 0
+  && cptNoTurn.callsPerTurn === null,
+  JSON.stringify({ calls: cptNoTurn.calls, turns: (cptNoTurn.body.turns || {}).count, callsPerTurn: cptNoTurn.callsPerTurn }))
+
+// K3) 1 位小数：10/3 = 3.333… → 3.3（不是 3.33 / 3.3333）
+const cptThird = await callsOf('sess-cpt-third')
+ok('1 位小数：10/3 → 3.3（且 round(v*10)/10 === v，没有多余的位数）',
+  cptThird.status === 200 && cptThird.calls === 10 && cptThird.callsPerTurn === 3.3
+  && Math.round(cptThird.callsPerTurn * 10) / 10 === cptThird.callsPerTurn,
+  JSON.stringify({ calls: cptThird.calls, turns: (cptThird.body.turns || {}).count, callsPerTurn: cptThird.callsPerTurn }))
+
+// K4) 投影里有这个键：/sessions 清单每一行都**有** callsPerTurn（不是缺省 undefined），类型只允许 number|null
+const cptList = await call('/git-tree/sessions?q=sess-cpt')
+const cptRows = (cptList.body || {}).sessions || []
+const cptById = Object.fromEntries(cptRows.map(s => [s.id, s]))
+ok('/sessions 清单每行都有 callsPerTurn 键且类型是 number|null（不是缺省 undefined）',
+  cptList.status === 200 && cptRows.length === 3
+  && cptRows.every(s => Object.prototype.hasOwnProperty.call(s, 'callsPerTurn')
+    && (s.callsPerTurn === null || typeof s.callsPerTurn === 'number')),
+  JSON.stringify(cptRows.map(s => s.id + ':' + s.callsPerTurn)))
+
+// K5) 跨端点一致：清单里的值与 /stats 顶层逐字相同（不是两套口径、不是两份扫描）
+const cptStatsValues = {
+  'sess-cpt-ten': (await callsOf('sess-cpt-ten')).callsPerTurn,
+  'sess-cpt-third': (await callsOf('sess-cpt-third')).callsPerTurn,
+  'sess-cpt-noturn': (await callsOf('sess-cpt-noturn')).callsPerTurn,
+}
+const cptListValues = Object.fromEntries(cptRows.map(s => [s.id, s.callsPerTurn]))
+/* 逐条按 id 比（不拿 JSON.stringify 比整对象：键顺序不同会假红，那边只是对象构造顺序） */
+const cptSame = Object.keys(cptStatsValues).length === 3 && cptRows.length === 3
+  && Object.keys(cptStatsValues).every(id => cptStatsValues[id] === cptListValues[id])
+ok('跨端点一致：/sessions 清单的 callsPerTurn 与 /stats 顶层逐字相同（3/3 条比对）',
+  cptSame,
+  JSON.stringify({ list: cptListValues, stats: cptStatsValues }))
+
+// K6) 排序键真的可用（降序）：5 → 3.3 → null 在末尾
+const cptDesc = await call('/git-tree/sessions?q=sess-cpt&sort=callsPerTurn&order=desc')
+const cptDescIds = ((cptDesc.body || {}).sessions || []).map(s => s.id)
+ok('sort=callsPerTurn&order=desc：5 → 3.3 → null（null 排末尾）',
+  cptDesc.status === 200 && cptDescIds.length === 3
+  && cptDescIds[0] === 'sess-cpt-ten' && cptDescIds[1] === 'sess-cpt-third'
+  && cptDescIds[2] === 'sess-cpt-noturn'
+  && (cptById['sess-cpt-noturn'] || {}).callsPerTurn === null,
+  cptDescIds.join(','))
+
+// K7) 升序时 null 仍在末尾（它不是最小的数）
+const cptAsc = await call('/git-tree/sessions?q=sess-cpt&sort=callsPerTurn&order=asc')
+const cptAscIds = ((cptAsc.body || {}).sessions || []).map(s => s.id)
+ok('sort=callsPerTurn&order=asc：3.3 → 5，null 仍在末尾',
+  cptAsc.status === 200 && cptAscIds.length === 3
+  && cptAscIds[0] === 'sess-cpt-third' && cptAscIds[1] === 'sess-cpt-ten'
+  && cptAscIds[2] === 'sess-cpt-noturn',
+  cptAscIds.join(','))
+
+// K8) ⚠️ 直接断言返回值不是 Infinity / NaN：纯函数边界 + 清单实测值两条路都不许漏出去
+/* 真实会话的调用量到不了 1e308，所以 Infinity 那条双保险只能在纯函数上打得到：
+ * 1e308 / 0.0001 在 JS 里溢出成 Infinity，callsPerTurnOf 必须把它折成 null，
+ * 不能把 Infinity 放出去（JSON.stringify(Infinity) 是 null，症状是「静默变成 null」）。 */
+const cptOverflow = mod.callsPerTurnOf(1e308, 0.0001)
+const cptBad = [
+  mod.callsPerTurnOf(5, 0), mod.callsPerTurnOf(5, -1), mod.callsPerTurnOf(null, 2),
+  mod.callsPerTurnOf(undefined, 2), mod.callsPerTurnOf('10', 2), mod.callsPerTurnOf(10, NaN),
+  mod.callsPerTurnOf(10, Infinity), mod.callsPerTurnOf(10, null),
+]
+ok('callsPerTurnOf 绝不出 Infinity/NaN：溢出与坏输入一律 null，正常值 5 / 3.3 照常',
+  cptOverflow === null && cptBad.every(v => v === null)
+  && mod.callsPerTurnOf(10, 2) === 5 && mod.callsPerTurnOf(10, 3) === 3.3
+  && cptRows.filter(s => s.callsPerTurn !== null).every(s => Number.isFinite(s.callsPerTurn)),
+  JSON.stringify({ overflow: cptOverflow, bad: cptBad }))
 
 /* ===== /git-tree/stats 的重试结构：retries / kinds / byCode =====
  * 为什么要有：43 个真实会话里「出现过几种不同的失败原因」取值 1/2/3/4 种（14/11/8/2），

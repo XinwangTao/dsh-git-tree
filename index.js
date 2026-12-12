@@ -425,7 +425,10 @@ const SESSIONS_MAX_OFFSET = 100000
  *  同样是「后半程更密」，一个会话机械地每 N 条调一次（CV 接近 0），一个忽而连发忽而长歇
  *  （CV 大）。实测与 callDensityTrend 的 ρ 只有 0.3153，两者不重合。
  *  **波动大不代表坏**（先想很久再连着做，是正常的阵发式工作方式），所以名字只描述离散度。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callGapCv']
+/* callsPerTurn 插在 callGapCv **之前**（不是追加到末尾）：末尾那一格是 373 号用例的
+ * 现场锚点（缺陷里用户选的正是「列表最后一个键」= callGapCv），追加会把那个历史锚点挪走。
+ * 键的顺序不影响排序语义，只影响下拉框里的位置。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -506,6 +509,10 @@ function makeSession(id, project, dir, files) {
     /* 用户消息占比（4 位小数）：null = 没统计出来；**0 是有效观测**（这个会话真的一条用户消息
      * 都没有，全自动运行），与「没量到」不是一回事 —— 这里初始值是 null，量到之后才可能是 0。 */
     userMessageShare: null,
+    /* 每轮工具调用数（1 位小数）：null = 没量到 / 可配对回合为 0（分母无定义）。
+     * **0 是有效观测**（有回合、但这几轮里一次工具都没调），与「没量到」不是一回事 ——
+     * 这里初始值只能是 null，量到之后才可能是 0。 */
+    callsPerTurn: null,
   }
 }
 
@@ -856,6 +863,11 @@ function publicSession(session, burn) {
      * **0 会原样发出去** —— 它是有效观测（人一次都没说话），不是「没量到」；
      * null 只表示 0 条事件 / 没统计到 / 算不出来。绝不把 null 折成 0、也不把 0 折成 null。 */
     userMessageShare: typeof session.userMessageShare === 'number' ? session.userMessageShare : null,
+    /* 每轮工具调用数（1 位小数）：同一条 measureSession 一次除法算好（分子是同一趟数出来的
+     * toolCalls，分母是同一趟配出来的 turns.count）。null = 可配对回合为 0（分母无定义）/
+     * 没量到 —— 绝不退回 0 或 Infinity。**0 会原样发出去**（有回合但一次工具没调），
+     * 那是量出来的 0，不是「没量到」。列表与 /stats 共用这一份投影，两边逐字相同。 */
+    callsPerTurn: typeof session.callsPerTurn === 'number' ? session.callsPerTurn : null,
   }
 }
 
@@ -1714,20 +1726,36 @@ function turnDurationStats(starts, ends) {
 }
 
 /**
- * 每轮工具调用数：calls 复用 measureSession 里已经数好的 toolCalls（同一次流式扫描，
- * 不为这个字段再读一遍会话文件），分母复用已发布的 turns.count —— 两边都不新算。
- *   · callsPerTurn = round(calls / turns.count * 10) / 10，1 位小数；
- *   · turns 缺失 / count 为 0（没有可配对回合）→ callsPerTurn = null，绝不给 0.0；
- *   · calls 解不出来（空目录 / 本机解不动 zstd / 超预算）→ 两个都 null。
+ * 每轮工具调用数：一轮里平均调几次工具。**分母是回合数，不是工具调用数**
+ * （与 eventsPerCall 完全相反，别混：那个问「每次调用之间有多少件事」）。
+ *
+ * 计算位置在 **measureSession 那一趟流式扫描里**（v1.59.0 之前它是在 /stats 的 handler 里
+ * 现算的 —— 那样 /sessions 清单就没有这个字段，列表便无法按它排序；为了排序再解压一遍
+ * 用户会话是不可接受的，所以必须复用同一趟扫描）：
+ *   · 分子 = 同一趟数出来的 toolCalls，分母 = 同一趟配出来的 turns.count，两边都不新算；
+ *   · callsPerTurn = round(calls / turns.count * 10) / 10，**1 位小数**
+ *     （实测 p50 = 52、p10 = 37、p90 = 95 —— 1 位足够，别照抄别的指标的位数）；
+ *   · 可配对回合为 0 / turns 缺失（分母无定义）→ null，绝不给 0.0；
+ *   · calls 解不出来（空目录 / 本机解不动 zstd / 超预算）→ null。
  * 「没量到」与「真的 0 次调用」是两件事：量到 0 就是 0，量不到才是 null。
+ *
+ * 导出给自测：Infinity 那条双保险只有在纯函数上才测得到（真实会话数的调用量到不了 1e308）。
  */
+export function callsPerTurnOf(calls, turnCount) {
+  const numerator = typeof calls === 'number' && Number.isFinite(calls) ? calls : null
+  const denominator = typeof turnCount === 'number' && Number.isFinite(turnCount) ? turnCount : 0
+  // 分母 <= 0 就是「没有可配对回合」：比值无定义 → null，绝不退回 0.0
+  if (numerator === null || denominator <= 0) return null
+  const value = Math.round(numerator / denominator * 10) / 10
+  /* 双保险：上面已经挡掉 0 分母，但将来若有人放宽判据，这一行仍然不会把 Infinity 放出去
+   * （JSON.stringify(Infinity) 是 null，漏出去的症状是「静默变成 null」，极难查）。 */
+  return Number.isFinite(value) ? value : null
+}
+
 function callsStats(toolCalls, turns) {
   const calls = typeof toolCalls === 'number' && Number.isFinite(toolCalls) ? toolCalls : null
   const turnCount = turns && typeof turns.count === 'number' && Number.isFinite(turns.count) ? turns.count : 0
-  return {
-    calls,
-    callsPerTurn: calls === null || turnCount <= 0 ? null : Math.round(calls / turnCount * 10) / 10,
-  }
+  return { calls, callsPerTurn: callsPerTurnOf(calls, turnCount) }
 }
 
 /**
@@ -1766,6 +1794,8 @@ const NO_STATS = {
   // ⚠️ 注意：NO_STATS 里的 userMessageShare 只能是 null（没测到）；真实的 0 是**量出来的**
   // 0，由 measureSession 给，两者在 publicSession 出口靠 null/0 区分，绝不能互相顶替。
   userMessageShare: null,
+  // 每轮调用次数同理：没量到只能是 null；有回合但 0 次调用才是真实的 0（由 measureSession 给）
+  callsPerTurn: null,
 }
 
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
@@ -1815,6 +1845,12 @@ async function measureSession(session, deadline) {
   /* 调用间隔变异系数：与 callDensityTrend 共用同一份 callPositions（不新增状态、不重读文件），
    * 算完就丢 —— 间隔数组不进 session，/sessions 的 200 条清单只带一个 3 位小数。 */
   const callGapCv = callGapCvOf(counter.callPositions)
+  /* 回合耗时：同一趟扫描里收齐的 turn/start + turn/end 配对结果。提到外面是因为
+   * callsPerTurn 的分母就是它的 count —— 分母必须是**同一个**回合口径，不许另算一套。 */
+  const turns = turnDurationStats(counter.turnStarts, counter.turnEnds)
+  /* 每轮工具调用数：分子是同一趟数出来的 toolCalls，分母是上面那份 turns.count。
+   * 清单与 /stats 都从这一趟拿值，两端口径逐字相同（可配对回合为 0 → null）。 */
+  const callsPerTurn = callsPerTurnOf(counter.toolCalls, turns.count)
   /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
@@ -1839,8 +1875,10 @@ async function measureSession(session, deadline) {
     effectiveness: compactionEffectiveness(counter.compactionSeqs, compactTokens, rhythm),
     // 派发结构：与 toolCalls 同一次流式扫描里收齐，不额外读盘
     dispatch: subagentDispatchStats(counter.dispatchCalls, counter.waitCalls),
+    // 每轮工具调用数（1 位小数）：分子分母都来自上面那一趟扫描，不额外读盘
+    callsPerTurn,
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
-    turns: turnDurationStats(counter.turnStarts, counter.turnEnds),
+    turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
     retries: retriesStats(counter.retryCodes),
   }
@@ -1995,6 +2033,10 @@ function sortValue(session, key, scores) {
    * 只有 null（0 条事件 / 没统计到）交给末尾规则。把 0 也当 null 会让全自动会话
    * 在所有排序下都沉到末尾，看起来像「没测过」。 */
   if (key === 'userMessageShare') return typeof session.userMessageShare === 'number' ? session.userMessageShare : null
+  /* 每轮工具调用数：与 publicSession 同一个字段（已经 1 位小数）。null（可配对回合为 0 /
+   * 没量到）交给末尾规则 —— 拿 0 顶替会在升序里排最前，冒充「每轮零次调用」。
+   * 真实的 0（有回合、一次工具没调）在这里是普通数字 0，照常参与排序。 */
+  if (key === 'callsPerTurn') return typeof session.callsPerTurn === 'number' ? session.callsPerTurn : null
   if (key === 'mtime' || key === 'bytes') return session[key] // 扫盘时就一定有，不会 null
   return typeof session[key] === 'number' ? session[key] : null
 }
@@ -2260,11 +2302,13 @@ export function apply(ctx) {
       /* 回合耗时：同样出自那一条 measureSession（同一份磁盘历史）。
        * 没量过就是 null —— 不伪造成「0 个回合 / 0 毫秒」。 */
       const turns = found.turns === undefined ? null : found.turns
-      /* 工具调用数 / 每轮工具调用数：calls 就是同一份 measureSession 里数好的 toolCalls
-       * （不为了这两个字段再读一遍会话文件，30MB 大会话读一次 ~0.85s）；
-       * 分母直接复用上面已发布的 turns.count，不新算一个「回合数」。
+      /* 工具调用数 / 每轮工具调用数：两个字段都来自同一份 measureSession（不为了这两个字段
+       * 再读一遍会话文件，30MB 大会话读一次 ~0.85s）。callsPerTurn **不再在这里现算** ——
+       * 从 v1.59.0 起它由 measureSession 那一趟算好，/sessions 清单读同一个值，
+       * 两个端点因此逐字相同（现算会随 turns 取法漂移，那是两套口径）。
        * 没量到就是 null —— 不伪造成「0 次调用 / 0.0 次每轮」。 */
-      const { calls, callsPerTurn } = callsStats(found.toolCalls, turns)
+      const { calls } = callsStats(found.toolCalls, turns)
+      const callsPerTurn = typeof found.callsPerTurn === 'number' ? found.callsPerTurn : null
       /* 重试结构：同样出自那一条 measureSession（同一份磁盘历史）。
        * 没量到（空目录 / 本机解不动 zstd / 超预算）就是 null；量到了但一次没重试是
        * { total: 0, kinds: 0, byCode: {} } —— 量到 0 是 0，量不到才是 null。 */

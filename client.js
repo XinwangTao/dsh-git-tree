@@ -262,6 +262,9 @@
       /* 只描述「人推还是自动跑」：占比低不代表坏，所以不带任何方向词。
        * 6 个字，能放进 144px 的下拉框（同 283 那条尺子）。 */
       sessionsSortUserMessageShare: '用户消息占比',
+      /* 一轮里平均调几次工具（/sessions 清单的 callsPerTurn，分母是回合数）。
+       * 只描述次数，不判好坏：调用多可能是反复试错，绝不用「效率 / 积极度 / 勤奋」。 */
+      sessionsSortCallsPerTurn: '每轮调用次数',
       /* 调用间隔变异系数（3 位小数）：也只描述、不评价 —— 波动大不代表坏
        * （先想很久再连着做，是正常的阵发式工作方式），所以绝不用「规律性」「节奏感」
        * 「稳定性」这类词。与「工具密度趋势（方向）」区分：那个问方向，这个问波动大小。 */
@@ -329,6 +332,9 @@
       sessionsValueEventsPerCallNote: '事件总数 ÷ 工具调用数（越大 = 调用之间的空隙越大；只描述比值，不作评价）',
       sessionsValueTokenInputPerEventNote: '输入 token 总数 ÷ 事件数（每件事吃掉多少上下文；token 多不代表坏）',
       sessionsValueOutputInputRatioNote: '输出 token ÷ 输入 token（这个会话在读还是在写；比值低可能正是对的）',
+      /* 值格（排序键 = callsPerTurn 时占趋势格的位置）：Host 已舍到 1 位小数，这里补零到 1 位，
+       * 让一列数字小数点对齐（同 callGapCv 补 3 位）。⚠️ 0 是有效观测，必须显示成 0.0。 */
+      sessionsValueCallsPerTurn: '每轮 {value} 次调用',
       /* 4 位小数、**补零**：0 在这里是真实的观测（一条用户消息都没有 = 全自动运行），
        * 必须显示成 0.0000 而不是空串/「—」（与其它三个值格相反，见 userMessageShareText）。 */
       sessionsValueUserMessageShare: '用户消息占比 {value}',
@@ -338,6 +344,7 @@
        * 文案只描述波动大小，不评价 —— 波动大可能是先想很久再连着做，那是正常的。 */
       sessionsValueCallGapCv: '调用间隔波动 {value}',
       sessionsValueCallGapCvNote: '相邻工具调用间隔的标准差 ÷ 平均值（只描述波动大小，不作评价）',
+      sessionsValueCallsPerTurnNote: '工具调用条数 ÷ 可配对回合数（一轮里平均调几次工具；调用多不代表好，可能是反复试错）',
       sessionsCurrent: '当前',
       sessionsSearch: '搜索会话（标题或 id）…',
       /* 这里曾经写「Enter 打开」，但 DSH 没有切换会话的接口（详见 openSessionRow 的注释）。
@@ -619,6 +626,9 @@
       sessionsSortOutputInputRatio: 'output / input tokens',
       // Same caliber as zh: descriptive only (user messages ÷ events), no verdict.
       sessionsSortUserMessageShare: 'user message share',
+      /* average tool calls in one turn (callsPerTurn in the /sessions list; the denominator is turns).
+       * Count only, no verdict: many calls can mean repeated trial and error, never "efficiency". */
+      sessionsSortCallsPerTurn: 'calls per turn',
       // Same caliber as zh: spread only, no verdict (bursty calls can be exactly right).
       sessionsSortCallGapCv: 'call gap variability',
       sessionsLoading: 'Loading…',
@@ -659,12 +669,16 @@
       sessionsValueEventsPerCallNote: 'total events ÷ tool calls (larger = wider gaps between calls; describes the ratio only, no verdict)',
       sessionsValueTokenInputPerEventNote: 'input tokens ÷ events (how much context each event consumed; more tokens is not worse)',
       sessionsValueOutputInputRatioNote: 'output tokens ÷ input tokens (whether the session read or wrote; a low ratio can be exactly right)',
+      /* value cell when the sort key is callsPerTurn: padded to 1 decimal (Host already rounds to 1).
+       * 0 is a real observation here, so it must render as 0.0 rather than an empty cell. */
+      sessionsValueCallsPerTurn: '{value} calls/turn',
       // 4 decimals, trailing zeros kept: 0 here is a real observation (no user messages at all), not "not measured".
       sessionsValueUserMessageShare: 'user msg share {value}',
       sessionsValueUserMessageShareNote: 'user messages ÷ total events (whether a human drove the session or an agent ran on its own; a low share can just mean long autonomous runs, no verdict)',
       // 3 decimals, zero-padded: 0 is a real reading (every gap equal = mechanical cadence).
       sessionsValueCallGapCv: 'call gap variability {value}',
       sessionsValueCallGapCvNote: 'standard deviation ÷ mean of the gaps between adjacent tool calls (spread only, no verdict)',
+      sessionsValueCallsPerTurnNote: 'tool calls ÷ paired turns (average tool calls per turn; more calls is not better — it can be repeated trial and error)',
       sessionsCurrent: 'current',
       sessionsSearch: 'Search sessions (title or id)…',
       sessionsSelfHint: 'The current session already shows its live tree, so there is nothing to preview here — select another row and press Enter to see that read-only tree',
@@ -908,7 +922,11 @@
    * 少一条 = 行上有数字、下拉框不给入口（v1.19.0 的反面缺陷，本仓库已记过两次）。
    * 两份表必须逐字一致（test/logic.mjs 278 号断言逐项 deepEqual）。 */
   /* callGapCv 同理也必须在这份表里（Host 已列进去、sortValue 有显式分支，reason 见上） */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callGapCv'];
+  /* callsPerTurn 也必须在这份表里（v1.59.0）：Host 把它列进 SESSION_SORT_KEYS、sortValue 有
+   * 显式分支（null 排末尾），/sessions 清单也带这个值 —— 客户端少一条 = 行上有数字、下拉框
+   * 不给入口（v1.19.0 的反面缺陷，本仓库已记过多次）。位置与 Host 逐字一致：插在 callGapCv
+   * 之前，不挪走 373 号用例的现场锚点（列表最后一个键仍是 callGapCv）。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -938,6 +956,10 @@
      * 所以绝不用「自主性 / 依赖度 / 人机协作度」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
     userMessageShare: 'sessionsSortUserMessageShare',
+    /* 每轮工具调用数：一轮里平均调几次工具。分母是**回合数**，与 eventsPerCall（每次调用之间
+     * 有多少件事）是两个方向完全不同的量，别混。只描述次数 —— **调用多不代表好**
+     * （可能是反复试错），所以绝不用「效率 / 积极度 / 勤奋」这类评价词。 */
+    callsPerTurn: 'sessionsSortCallsPerTurn',
     /* 调用间隔变异系数：也只描述、不评价 —— 波动大可能正是「先想很久再连着做」，
      * 那是正常的工作方式，所以绝不用「规律性 / 节奏感 / 稳定性」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
@@ -1692,6 +1714,19 @@
     return t(isLang(lang) ? lang : 'zh', 'sessionsValueCallGapCv', { value: v.toFixed(3) });
   }
 
+  /* 每轮工具调用数（Host：callsPerTurn = 工具调用条数 ÷ 可配对回合数，**1 位**小数）。
+   *
+   * ⚠️ 判空与 eventsPerCallText **相反**：这里是 v < 0 才判空，不要照抄 v <= 0 ——
+   * 「有回合、但这几轮里一次工具都没调」是量出来的真实 0，必须显示成 0.0；
+   * 只有 null / 非数字 / 负数 / 非有限数才是「没量到」→ 空串（整格不渲染）。
+   * 分母是**回合数**，与 eventsPerCall 不是一回事（那个的分母是工具调用数）。
+   * 补零到 1 位：Host 侧已经 Math.round(*10)/10，所以这不虚报精度，只是让一列数字对齐。
+   * 文案只描述次数：调用多可能是反复试错，**不代表好**，所以不写「效率 / 积极度」。 */
+  function callsPerTurnCellText(v, lang) {
+    if (typeof v !== 'number' || !isFinite(v) || v < 0) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsValueCallsPerTurn', { value: v.toFixed(1) });
+  }
+
   /* 排序键 → 行上那一格的值：**这是方案 C 的核心机制**（纯函数，可直接断言）。
    *
    * 只有五个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
@@ -1709,6 +1744,7 @@
     if (key === 'outputInputRatio') return outputInputRatioText(session.outputInputRatio, lang);
     if (key === 'userMessageShare') return userMessageShareText(session.userMessageShare, lang);
     if (key === 'callGapCv') return callGapCvText(session.callGapCv, lang);
+    if (key === 'callsPerTurn') return callsPerTurnCellText(session.callsPerTurn, lang);
     return '';
   }
 
@@ -1722,6 +1758,8 @@
     userMessageShare: 'sessionsValueUserMessageShareNote',
     // 同理：0 = 每个间隔都相等（机械式节奏），且波动大小不作评价
     callGapCv: 'sessionsValueCallGapCvNote',
+    // 每轮调用次数：写清分母是回合数，且调用多不代表好
+    callsPerTurn: 'sessionsValueCallsPerTurnNote',
   };
 
   /** 相对时间：nowMs 必须可传（否则自测没法写死）；未来时间返回「刚刚」。 */
@@ -8423,6 +8461,8 @@
       userMessageShareText: userMessageShareText,
       // v1.54.0：调用间隔变异系数的格式化（0 也是有效观测，3 位小数补零）
       callGapCvText: callGapCvText,
+      // v1.59.0：每轮调用次数的值格（0 也是有效观测，1 位小数补零）
+      callsPerTurnCellText: callsPerTurnCellText,
       sessionSortKeyValueText: sessionSortKeyValueText,
       SESSION_SORT_VALUE_NOTES: SESSION_SORT_VALUE_NOTES,
       relativeTime: relativeTime,

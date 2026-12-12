@@ -1108,7 +1108,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 379;
+const EXTRA_TOTAL = 383;
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -6896,6 +6896,88 @@ testExtra('379 回归：readPrefs/readViewKey 不变，排序读写接线正确�
   // 取值归一化仍是原来那一个表达式（持久化不许在 onChange 里另立一套口径）
   assert.ok(src.indexOf("setSessSort(isSessionSortKey(next) ? next : 'burn')") >= 0,
     'onChange 的取值逻辑被改成了另一套口径');
+});
+
+/* ===== 380–383 每轮调用次数（callsPerTurn）成为排序键（v1.59.0）=====
+ * 背景：Host 一直只在 /stats 里现算这个数（/sessions 清单没有它）。v1.59.0 把它挪进
+ * measureSession、加进 SESSION_SORT_KEYS 与 publicSession 投影，客户端这一侧必须跟上，
+ * 否则又是「Host 能排、下拉框不给入口」那类缺陷（本仓库已记过多次）。
+ *
+ * 口径（三条硬纪律）：
+ *   · **1 位小数**：实测 p50 = 52、p10 = 37、p90 = 95，一位足够；Host 已舍到 1 位，这里补零对齐；
+ *   · **0 是有效观测**：有回合、但这几轮里一次工具都没调 → 必须显示 0.0，
+ *     所以判空是 v < 0，**不是** eventsPerCall 那种 v <= 0（照抄会把真实零画成「没量到」）；
+ *   · **不判好坏**：调用多可能是反复试错，文案里绝不许出现「效率 / 积极度 / 勤奋」。 */
+
+/* 380 值格：1 位小数补零 + 0 是有效观测 + 中英双语 */
+testExtra('380 值格 callsPerTurn：1 位小数补零，0 显成 0.0（有效观测），中英一致', () => {
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: 52.3 }, 'callsPerTurn', 'zh'),
+    '每轮 52.3 次调用');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: 5 }, 'callsPerTurn', 'zh'),
+    '每轮 5.0 次调用', '整数也要补到 1 位（Host 已舍到 1 位，不算虚报精度）');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: 0 }, 'callsPerTurn', 'zh'),
+    '每轮 0.0 次调用', '有回合但一次工具没调 = 量出来的 0，不许当「没量到」');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: 52.3 }, 'callsPerTurn', 'en'),
+    '52.3 calls/turn');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: 0 }, 'callsPerTurn', 'en'),
+    '0.0 calls/turn');
+  // 直接用格式化函数打：两者必须一致（渲染处与自测同一条路径）
+  assert.strictEqual(X.callsPerTurnCellText(52.3, 'zh'), '每轮 52.3 次调用');
+  assert.strictEqual(X.callsPerTurnCellText(3.3, 'en'), '3.3 calls/turn');
+});
+
+/* 381 null / 坏形状 → 空串（整格不渲染，不画「—」也不画 0） */
+testExtra('381 值格 callsPerTurn：null / 缺失 / 负数 / 非有限 / 非数字 → 空串', () => {
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: null }, 'callsPerTurn', 'zh'), '');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's' }, 'callsPerTurn', 'zh'), '');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: -1 }, 'callsPerTurn', 'zh'), '');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: Infinity }, 'callsPerTurn', 'zh'), '');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: NaN }, 'callsPerTurn', 'zh'), '');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', callsPerTurn: '5' }, 'callsPerTurn', 'zh'), '');
+  // 其余键不受影响：eventsPerCall 的值格仍走自己那条（两个口径不能互相顶替）
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 's', eventsPerCall: 3.42 }, 'eventsPerCall', 'zh'),
+    '事件/调用 3.42');
+});
+
+/* 382 排序键在表里 + 文案严格（每轮调用次数 / calls per turn），且不出现评价词 */
+testExtra('382 callsPerTurn 是排序键：中英文案严格、无「效率/积极度」类评价词', () => {
+  assert.ok(X.SESSION_SORT_KEYS.indexOf('callsPerTurn') >= 0,
+    '客户端缺 callsPerTurn: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(X.isSessionSortKey('callsPerTurn'), true,
+    'isSessionSortKey 拒了 callsPerTurn（onChange 会把用户的选项打回 burn）');
+  assert.strictEqual(X.SESSION_SORT_LABELS.callsPerTurn, 'sessionsSortCallsPerTurn');
+  assert.strictEqual(X.STRINGS.zh.sessionsSortCallsPerTurn, '每轮调用次数');
+  assert.strictEqual(X.STRINGS.en.sessionsSortCallsPerTurn, 'calls per turn');
+  // 值格与悬停说明的双语文案都要有（漏一条 = 出现空白格 / title="undefined"）
+  ['zh', 'en'].forEach((lang) => {
+    ['sessionsValueCallsPerTurn', 'sessionsValueCallsPerTurnNote'].forEach((key) => {
+      assert.strictEqual(typeof X.STRINGS[lang][key], 'string', lang + ' 缺 ' + key);
+      assert.ok(X.STRINGS[lang][key].trim().length > 0, lang + ' 的 ' + key + ' 是空串');
+    });
+  });
+  assert.strictEqual(X.SESSION_SORT_VALUE_NOTES.callsPerTurn, 'sessionsValueCallsPerTurnNote');
+  // 措辞纪律：调用多不代表好（可能是反复试错），绝不许出现这三类评价词
+  const zhText = [X.STRINGS.zh.sessionsSortCallsPerTurn, X.STRINGS.zh.sessionsValueCallsPerTurn,
+    X.STRINGS.zh.sessionsValueCallsPerTurnNote].join(' ');
+  ['效率', '积极', '勤奋'].forEach((word) => {
+    assert.strictEqual(zhText.indexOf(word), -1, '文案里出现了评价词「' + word + '」: ' + zhText);
+  });
+});
+
+/* 383 客户端兜底排序：sortSessions 按 callsPerTurn 生效，null 在 desc/asc 下都排末尾 */
+testExtra('383 sortSessions 按 callsPerTurn 排序：降序 / 升序，null 都在末尾且不改入参', () => {
+  const list = [
+    { id: 'none', callsPerTurn: null },
+    { id: 'low', callsPerTurn: 3.3 },
+    { id: 'high', callsPerTurn: 52.3 },
+    { id: 'zero', callsPerTurn: 0 },
+  ];
+  const before = JSON.stringify(list);
+  const desc = X.sortSessions(list, 'callsPerTurn', 'desc').map((s) => s.id).join(',');
+  assert.strictEqual(desc, 'high,low,zero,none', '降序：52.3 → 3.3 → 0 → null，实际 ' + desc);
+  const asc = X.sortSessions(list, 'callsPerTurn', 'asc').map((s) => s.id).join(',');
+  assert.strictEqual(asc, 'zero,low,high,none', '升序：0 → 3.3 → 52.3，null 仍在末尾，实际 ' + asc);
+  assert.strictEqual(JSON.stringify(list), before, 'sortSessions 不许修改入参数组');
 });
 
 if (extraFailures.length) {
