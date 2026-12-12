@@ -539,6 +539,10 @@ function makeSession(id, project, dir, files) {
      * 这里初始值只能是 null，量到之后才可能是 0。分母为 0 时给 0 会伪造「完美」，
      * 那正是本项目铁律里点名禁止的一类谎。 */
     toolFailRatio: null,
+    /* 这一行的统计算出来了没有（布尔）：这里初始值是 false（还没量），
+     * 由 enrichSessions 在真的跑完 measureSession 之后改写。宁可先说「没算」，
+     * 也不要让一个没量过的会话在出口冒充「算过了」。 */
+    statsReady: false,
   }
 }
 
@@ -922,6 +926,12 @@ function publicSession(session, burn) {
      * 超预算）**或一条 tool/result 都没有（分母为 0）**；**0 会原样发出去** ——
      * 那是「有结果、一条失败都没有」这个有效观测，不是「没量到」。绝不把 null 折成 0。 */
     toolFailRatio: typeof session.toolFailRatio === 'number' ? session.toolFailRatio : null,
+    /* 这一行的统计到底算出来了没有（布尔，永远有值，不是 null）：
+     *   true  = 字段是量出来的结论 —— toolCalls 的 0 就是真的 0 次调用；
+     *   false = 超预算 / 本机解不动 .zstd / 解压失败，字段被 NO_STATS 顶成 null。
+     * 用户按某个指标排序看到空白时靠它区分「真的是 0」与「没算」，
+     * 而不是靠「某个字段是不是 null」去猜（records=null 有两种成因，猜不准）。 */
+    statsReady: session.statsReady === true,
   }
 }
 
@@ -1922,6 +1932,22 @@ const NO_STATS = {
   toolFailRatio: null,
 }
 
+/**
+ * 这一行的统计到底算出来了没有 —— 「算不出来给 null」之后缺的那半句话。
+ * 只认 measureSession 的返回值，**不认字段的 null**：
+ *   · null（超预算，调用方会用 NO_STATS 顶替）→ false；
+ *   · { degraded: true }（含 .zstd 但本机解不动）→ false；
+ *   · 其余 → true：这一趟真的跑完了，字段里的 null / 0 都是量出来的结论。
+ * 为什么不能从出口反推：records=null 既可能是超预算、也可能是空目录，
+ * 而 toolCalls=0 是**量出来的真 0**（一次工具都没调）。拿「某个字段是不是 null」
+ * 当判据，会把「真 0」和「没算」再次混成一件事 —— 那正是这个字段要分开的两件事。
+ * 导出给自测：degraded 分支在装了 zstd 的 Node 上不可达，函数契约可以直接钉死。
+ */
+export function statsReadyOf(measured) {
+  if (measured === null || measured === undefined) return false
+  return !(typeof measured === 'object' && measured.degraded === true)
+}
+
 /** 算一个会话的统计。null = 超预算（调用方据此置 partial），不是「0 条」。 */
 async function measureSession(session, deadline) {
   if (!session.files.length) return { ...NO_STATS } // 空目录：没有可读文件，不伪造成 0
@@ -2029,11 +2055,14 @@ async function measureSession(session, deadline) {
   }
 }
 
-/** 并发上限 4 + 总预算：超时的会话保留 null 并置 partial。 */
-async function enrichSessions(list, budgetMs) {
+/** 并发上限 4 + 总预算：超时的会话保留 null 并置 partial；同时逐行记下「算没算出来」。
+ *  返回值从布尔改成 { partial, statsMissing }：光说「有不完整的」不够，
+ *  还要说「有几行」—— 用户看到的空白行数量必须和这个数字对得上。 */
+export async function enrichSessions(list, budgetMs) {
   const deadline = Date.now() + budgetMs
   let cursor = 0
   let partial = false
+  let statsMissing = 0
   const worker = async () => {
     for (;;) {
       const index = cursor
@@ -2041,9 +2070,13 @@ async function enrichSessions(list, budgetMs) {
       if (index >= list.length) return
       const session = list[index]
       const measured = await measureSession(session, deadline)
+      /* 先记「这一行算没算出来」，再决定往里填什么值：两件事分开写。
+       * 反过来做（先填 NO_STATS 再靠字段猜）就会把「真 0」和「没算」混回一件事。 */
+      session.statsReady = statsReadyOf(measured)
+      if (!session.statsReady) statsMissing += 1
       if (measured === null) {
         partial = true
-        Object.assign(session, NO_STATS) // 超预算：绝不填 0
+        Object.assign(session, NO_STATS) // 超预算：绝不填 0；statsReady 已在上面置 false
       } else {
         if (measured.degraded) partial = true // 含 .zstd 但本机解不动：数据不完整，如实标 partial
         const { degraded, ...rest } = measured
@@ -2054,7 +2087,7 @@ async function enrichSessions(list, budgetMs) {
   const workers = []
   for (let i = 0; i < Math.min(SESSIONS_CONCURRENCY, list.length); i += 1) workers.push(worker())
   await Promise.all(workers)
-  return partial
+  return { partial, statsMissing }
 }
 
 /**
@@ -2127,9 +2160,10 @@ async function scanSessions(root) {
   const top = list.slice(0, SESSIONS_LIMIT)
   /* 即使本机没有 zstd 也要跑 enrich：纯 .jsonl 会话本来就不需要解压，照样能统计。
    * 含 .zstd 的会话由 measureSession 自己降级为 null，partial 仍会如实为 true。 */
-  const partial = await enrichSessions(top, SESSIONS_BUDGET_MS)
+  const { partial, statsMissing } = await enrichSessions(top, SESSIONS_BUDGET_MS)
   // rootAbsent 就是「会话根还不存在」：ENOENT 才为 true，其余错误仍走 missing。
-  return { root, missing, rootAbsent: rootAbsent === true, total, truncated, partial, all: list, sessions: top }
+  // statsMissing 只数本次扫描窗口（top，最多 200 条）里统计没算出来的行数。
+  return { root, missing, rootAbsent: rootAbsent === true, total, truncated, partial, statsMissing, all: list, sessions: top }
 }
 
 async function sessionsSnapshot() {
@@ -2477,6 +2511,11 @@ export function apply(ctx) {
           scanned: countScanned(value.all), // 本次真统计出数字的会话数
           truncated: value.truncated,
           partial: value.partial,
+          /* 有几行的统计没算出来（整数）：partial 只说「有不完整的」，这个说「有几行」。
+           * 口径 = 本次扫描窗口（sessions 那 ≤200 条）里 statsReady === false 的行数，
+           * 与发出去的行共用同一份扫描结果；**不按 offset/limit 的页重算** ——
+           * 翻页是切片，不会改变「总共有几行没算出来」这件事。 */
+          statsMissing: Number.isInteger(value.statsMissing) ? value.statsMissing : 0,
           sessions: page.map(session => publicSession(session, scores.get(session))),
           /* 还能不能翻：offset + 本页实发条数 < 过滤排序后的总数。客户端不用自己算。
            * 注意 truncated 与 hasMore 讲的是两件事：truncated=「不是所有会话都有统计」，
@@ -2495,6 +2534,7 @@ export function apply(ctx) {
           scanned: 0,
           truncated: false,
           partial: true,
+          statsMissing: 0, // 一条清单都没发出去：没有可解释的空白行，0 是对的
           error: error instanceof Error ? error.message : String(error),
           sessions: [],
           hasMore: false, // 没有清单 = 翻不动，别让客户端以为还能再拉
@@ -2529,6 +2569,8 @@ export function apply(ctx) {
         // 上一轮因为超预算没算出来：这里单独补算一次，仍受同一份预算约束
         const measured = await measureSession(found, Date.now() + SESSIONS_BUDGET_MS)
         if (measured) Object.assign(found, measured)
+        // 补算成功了才转 true；仍是超预算（null）或降级（degraded）就保持 false
+        found.statsReady = statsReadyOf(measured)
       }
       /* 压缩节奏走的是同一条 measureSession：它解压的是**整份磁盘历史**，
        * 所以这里看到的是全会话上百次压缩，而不是面板窗口里的那几次。（实测最大会话 134 次）

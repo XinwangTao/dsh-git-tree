@@ -2,6 +2,49 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.83.0] - 2026-12-13
+
+**`/sessions` 的 8 秒解压预算永远不够 —— 无论 `limit` 是 20 还是 200，都在 8.2 秒处被截断，约 1/4 的行统计为空，而界面只留下一片空白或一个「—」，用户无法判断那是「这个会话真的 0 次调用」还是「没扫到」。** 本版**不改预算、也不改解压策略**（那是另一个量级的工作），只先做一件更小、也更该先做的事：**把「没算」变成一句说得清的话**。Host 给每行加 `statsReady`（布尔：这一行的统计到底算出来了没有）、给响应加 `statsMissing`（整数：本次窗口里有几行没算出来）；客户端把 `statsReady === false` 的行显示成 `—` 并挂上「未统计」标记，把「本次 N 行未统计」写在说明条里。要守的还是那条老线：**真 0 与没算必须分开** —— `statsReady === true` 且 `toolCalls === 0` 就是真 0（本机确实存在这样的会话），它与「没算」在屏幕上必然长得不一样。
+
+### Added
+
+- **`index.js`：`statsReadyOf(measured)` 纯函数并导出**：`null` / `undefined`（超预算那一支）→ `false`；`{ degraded: true }`（含 `.zstd` 但本机解不动）→ `false`；其余 → `true`。判据只认 `measureSession` 的返回值，**不认字段是不是 null** —— `records=null` 既可能是超预算、也可能是空目录，而 `toolCalls=0` 是量出来的真 0；拿字段反推会把这两件事重新混成一件，那正是这个字段要分开的东西。
+- **`index.js`：`enrichSessions` 返回值从布尔改成 `{ partial, statsMissing }`**，每行**先**写 `session.statsReady = statsReadyOf(measured)`、`statsMissing += 1`，**再**决定往里填什么值。顺序反了（先填 `NO_STATS` 再靠字段猜）就会丢掉「这一行算没算出来」这个独立事实。
+- **`index.js`：`publicSession` 与 `/sessions` / `/stats` 响应带 `statsReady`（布尔）/ `statsMissing`（整数，缺省 0）**。`statsMissing` 的口径 = 本次扫描窗口里 `statsReady === false` 的行数，**不按 `offset` / `limit` 的页重算** —— 翻页是切片，不改变「总共有几行没算出来」。
+- **`client.js`：`sessStatCell(session, value)` → `{ text, missing }`**：`statsReady === false` → 占位「—」且 `missing: true`（**哪怕字段里混进了数字也不当真** —— Host 已声明这一行没算，把数字当观测值显示出来就等于伪造）；`statsReady === true` 且值是有限数字 → 原样显示（0 就是 0）；其余 → 「—」。占位符收进模块常量 `SESS_STAT_PLACEHOLDER`，渲染处与自测打的是同一个函数。
+- **`client.js`：行级标记**：`sessStatsNotMeasured(session)` 只认布尔 `false`，命中时行上带 `data-stats="missing"`、三个统计值格带同一属性的 `title` 说明 —— 悬停看到的话与辅助技术读到的话是同一句。
+- **`client.js`：响应级说明条**：`sessionsStatsMissingNote(info, lang)` 只认 Host 的 `statsMissing`（整数且 > 0），缺失 / 0 / 负数 / 坏形状（字符串、`null`、`NaN`）一律返回空串、整条不渲染 —— 不知道几行没算就不解释，更不替 Host 编一个数字；`sessionsStatsMissingRow(h, text)` 是唯一构建入口，复用既有 `.gt-sessions-note` 灰字风格并带 `data-gt="sessions-stats-missing"`，不新增视觉语言。
+- **双语串 `sessionsStatsMissing` / `sessionsStatsMissingRow`**（内联 `STRINGS`，zh + en，说明含 `{n}`），文案直接把话说透：「显示为 —，不是 0」—— 用户第一眼就该知道这两者的区别。
+- **`test/logic.mjs` 新增 3 条**（399 → **402**）：`statsReady=false` 的行值格是「—」占位（不是 0、不是空白）且带未统计标记；`statsReady=true` 且值为 0 时渲染出真实的 0（不是占位）；响应级说明条只在 `statsMissing > 0` 时出现，中英文案都不判好坏，并复用既有说明条。
+- **`test/apps-host.mjs` 新增 7 条**（414 → **421 ok**）：每行都有 `statsReady` 且是布尔（不是 `undefined` / `null`）；正常会话 `true`、**真 0 次调用的会话**（`toolCalls=0`、`records=2`）也是 `true`；**坏 zstd 帧**（解压失败）的会话 `statsReady=false` 且统计字段仍是 `null`（不是 0）；响应级 `statsMissing` 是整数且**等于清单里 `false` 的行数**；超预算（`budget=-1` 真走 `enrichSessions`）`statsReady=false` 且字段仍是 `null`；正常预算下 `statsMissing=0`、`partial=false`；`statsReadyOf` 边界（`null` / `undefined` / `degraded` → `false`，量到全 0 的会话 → `true`）。
+
+### Changed
+
+- **判据从「字段是不是 null」换成「这一行算没算出来」**：这是本版唯一的口径改动，也是全部改动的理由。旧写法只能在统计字段上做文章，而 `records=null` 同时承载「超预算」「空目录」「解压失败」三种原因，没有一种能从字段本身分辨。
+- **`statsMissing` 只描述首页扫描窗口**：只在 `limit <= 200` 的那一批里数，且与发出去的行共用同一份扫描结果，**不做第二次扫盘**；翻页拉来的更早会话不计入这个数字，它们的行仍带 `statsReady=false`，行级占位照旧在。
+- **说明条不重复说话**：与既有的 `sessionBudgetNote`（讲「统计只覆盖最近 n 个会话」）分工 —— 两者都可能出现时只说 Host 给的那个数，免得同一件事说两遍。
+- **扫盘失败分支给 `statsMissing: 0` 是对的**：一条清单都没发出去时没有可解释的空白行，这个 0 不是「没量到」的伪装。
+- **老 Host 向后兼容**：响应里没有 `statsReady` 键（`undefined` / 坏形状）时退回逐字段判据，行 DOM 与升级前**逐字一致**，不额外长出一条解释 —— 升级客户端不会让旧 Host 的列表变样。
+
+### Verified
+
+- `node test/logic.mjs` → `PASS 7/7` + **`PASS extras 402/402`**（本版新增 3 条，原 399 条一条没删没改），exit 0。
+- `node test/apps-host.mjs` → **421 ok / 0 FAIL**（本版新增 7 条，原 414 条一条没删没改），`全部通过`，exit 0。
+- `node test/fresh.mjs` → **31** 条全过；`node test/examples.mjs` → **34** 条全过；`node scripts/audit-sort-keys.mjs --self-test` → **18/18 通过**，均 exit 0。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，失败 **0** / 警告 **1**（`docs/ARCHITECTURE.md:1229` 的「12 个排序键」是历史口径，本类只 WARN；本版不改文档）。
+- `node scripts/check-doc-refs.mjs` → 三类全绿（C1 引用 237 处 / 定义 79 节；C2 版本引用 1 处 / 定义 87 个版本；C3 文件引用 802 处），悬空 **0**。
+- `node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`；`node scripts/pii-scan.mjs` → `PII clean`。
+- **真实会话盘（缺陷证据）**：`/sessions` 在 `limit=20 / 50 / 100 / 200` 四档耗时 **8247 / 8269 / 8269 / 8248 ms**，四档一律 `partial=true` —— 预算在最少的 20 个会话上就已经耗尽。根因是会话体积：`p10=172KB` / `p50=372KB` / `p90=738KB` / `max=70.1MB`，前 200 大会话合计 **538.7 MB**，而 `measureSession` 是全量解压，`70MB / 38MB / 29MB` 这样的巨型会话**单个就能吃掉整个预算**。
+- **200 行真实数据**：`partial=true`、`statsMissing=50`；`statsReady=true` **150** 行 / `false` **50** 行（`statsMissing` 与实际 `false` 行数**完全一致**）；`false` 行的 `records` 全是 `null`；`statsReady=true` 且 `toolCalls=0` 的 **1** 行（21 条记录 / 0 次工具调用，真 0）；`statsReady=false` 且 `toolCalls=null` 的 **50** 行 —— 两者在数据里不再混淆。
+- **回退验证 ①**（Host 侧 `statsReadyOf` 恒 `true`）→ `test/apps-host.mjs` 变红 **3** 条，exit 1。**回退验证 ②**（客户端把占位改回显示 `0`）→ 变红 **1** 条 —— 把「没算」伪装成「真 0」必须被拦住。
+
+### 已知限制
+
+1. **本版没有改 8 秒预算，也没有改全量解压策略** ——「前 200 名里混着巨型会话时仍会有约 25% 的行未统计」是**已知且被显式标注**的行为，不是修复。要真正把它们算出来得动 `measureSession` 的策略（增量解压 / 抽样 / 缓存统计结果），留待后续版本。
+2. **`statsMissing` 只统计首页扫描窗口（≤200 行）** —— 翻页拉来的更早会话不计入这个数字；它们的行仍带 `statsReady=false`，行级会显示占位，但「本次 N 行未统计」这条说明条不覆盖它们。
+3. **`statsReady` 的判据是「解压有没有跑完」，不是「数据本身完不完整」** —— 预算内解压完但内容被截断的会话仍标 `true`，因为这一版没有第二条「截断」信号可用；把两者混成一个布尔会让它两边都不可信。
+4. **空目录会话**（有目录但无 `.zstd` / `.jsonl` 文件）目前判 `statsReady=true` 且统计字段为 `null` —— 它确实是「量完了、里面什么都没有」，但它与「真 0」在下游该怎么分，本版没有定论；真盘 200 行里出现 **0** 次，只在 fixture 里可见。
+
 ## [1.82.0] - 2026-12-13
 
 **会话列表有 17 个排序键，没有一个回答「这个会话里工具调用失败得多不多」—— 而失败正是「这一轮为什么看起来在动、其实白跑了」最直接的答案。** 本版加第 18 个键 `toolFailRatio`（工具调用失败率 = `isError` 的 `tool/result` 条数 ÷ `tool/result` 总条数）。准入先做数据、后写代码：本机 200 个真实会话里每会话失败**计数**有 7 档（0 次 112 / 1 次 52 / 2 次 18 / 3 次 7 / 4 次 2 / 5 次 1 / 6 次 2，非零 42.3%），而失败**率**有 **48 种取值** —— 比值比计数更有区分度（「4 次调用 2 次失败」与「400 次调用 2 次失败」都叫 2 次失败，但一个坏了、一个只是量大）；与已发布键的 `max|rho|` = **0.5405**（vs `compactions`），低于 0.8 冗余阈值，是独立维度。真正要守的还是那条老线：**0 与 null 必须分开** —— 有 N 条结果、一条 `isError` 都没有是 **0**（真的没失败）；一个文件都没读到（空目录 / 解压失败 / 超预算）是 **null**（没量到）；**读到了但一条 `tool/result` 都没有也是 null** —— 分母为 0 时给 0 会伪造「完美」，这是本键最容易写错、也最该被门禁钉住的一支。

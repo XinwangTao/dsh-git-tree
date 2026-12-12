@@ -4310,6 +4310,123 @@ ok('插键不倒退：清单行里 toolCalls / pressure / llmRetries / jobDurati
     Object.prototype.hasOwnProperty.call(frById['fr-two'] || {}, k)),
   JSON.stringify(Object.keys(frById['fr-two'] || {}).sort().join(',')))
 
+/* ===== statsReady / statsMissing：空白行必须有解释 =====
+ * 缺陷：/sessions 的 8 秒预算在最大的那几个会话上就耗尽（实测 limit=20 也是 8.2 秒），
+ * 真实盘上 24% 的行统计字段是 null。partial 只是个全局布尔 —— 用户按「工具失败率」
+ * 排序看到空白，分不清「这个会话真的 0 次工具调用」还是「压根没扫到」。
+ * 这里钉四件事：
+ *   ① 正常会话 statsReady=true（量出来了）；
+ *   ② **statsReady=true 且 toolCalls=0**（真 0 与「没算」必须可区分 —— 这是缺陷的本质）；
+ *   ③ 超预算 / 解压失败 → statsReady=false，且统计字段仍是 null（不是 0）；
+ *   ④ 响应里 statsMissing 是整数，且等于本次清单里 statsReady=false 的行数。
+ * 判据刻意不用「某个字段是不是 null」：sr-notools 的 toolCalls 是 0（真 0），
+ * sr-broken 的 records 是 null（没算），两者在出口必须给出不同的 statsReady。 */
+const SR_ROOT = join(FIXTURE_DIR, 'sessions-statsready')
+const SR_PROJECT = join(SR_ROOT, '--statsready-project--')
+mkdirSync(SR_PROJECT, { recursive: true })
+// 正常会话：1 次 tool/call + 1 条 tool/result → 统计量得出来
+writePlainSession(join(SR_PROJECT, 'sr-normal'), [
+  { type: 'session', version: 4 },
+  { type: 'user/message', data: { content: [{ type: 'text', text: '统计算出来了没有' }] } },
+  { type: 'tool/call', data: { tool: 'bash' } },
+  { type: 'tool/result', data: { isError: false } },
+], new Date(NOW - 9000))
+// ⚠️ 一次工具都没调：toolCalls 是**量出来的 0**，不是「没算」—— 这条钉的正是缺陷的本质
+writePlainSession(join(SR_PROJECT, 'sr-notools'), [
+  { type: 'session', version: 4 },
+  { type: 'user/message', data: { content: [{ type: 'text', text: '一句用户话' }] } },
+], new Date(NOW - 8000))
+// 魔数在、帧坏 → 解不出来 → 这一行的统计确实没算出来（不是「0 次调用」）
+mkdirSync(join(SR_PROJECT, 'sr-broken'), { recursive: true })
+writeFileSync(join(SR_PROJECT, 'sr-broken', 'session.v4.jsonl.zstd'),
+  Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('not-a-frame-at-all')]))
+utimesSync(join(SR_PROJECT, 'sr-broken'), new Date(NOW - 7000), new Date(NOW - 7000))
+process.env.GITTREE_SESSIONS_ROOT = SR_ROOT
+mod.resetSessionsCache()
+
+const srRes = await call('/git-tree/sessions')
+const srRows = (srRes.body || {}).sessions || []
+const srById = Object.fromEntries(srRows.map(s => [s.id, s]))
+
+// S1) 字段契约：每行都**有** statsReady，且是布尔（不是 undefined / null）
+ok('每行都有 statsReady（布尔，不是 undefined/null）',
+  srRows.length === 3 && srRows.every(s => Object.prototype.hasOwnProperty.call(s, 'statsReady')
+    && typeof s.statsReady === 'boolean'),
+  JSON.stringify(srRows.map(s => s.id + ':' + s.statsReady)))
+
+// S2) 正常会话 true；且「真 0 次调用」也是 true —— 0 是量出来的结论，不是「没量到」
+ok('正常会话 statsReady=true；**真 0 次调用**（sr-notools: toolCalls=0、records=2）也是 true',
+  (srById['sr-normal'] || {}).statsReady === true
+  && (srById['sr-notools'] || {}).statsReady === true
+  && Object.is((srById['sr-notools'] || {}).toolCalls, 0)
+  && (srById['sr-notools'] || {}).records === 2,
+  JSON.stringify({ normal: srById['sr-normal'], notools: srById['sr-notools'] }))
+
+// S3) 解压失败：false，且字段仍是 null —— 绝不拿 0 顶替「没算」
+ok('解压失败（坏 zstd 帧）的会话 statsReady=false 且统计字段仍是 null（不是 0）',
+  (srById['sr-broken'] || {}).statsReady === false
+  && (srById['sr-broken'] || {}).records === null
+  && (srById['sr-broken'] || {}).toolCalls === null
+  && (srById['sr-broken'] || {}).toolFailRatio === null,
+  JSON.stringify(srById['sr-broken']))
+
+// S4) partial 之外还有「几行没算」：整数，且与本次清单里 statsReady=false 的行数一致
+const srMissing = (srRes.body || {}).statsMissing
+ok('响应带 statsMissing（整数）且等于清单里 statsReady=false 的行数（=1），partial 仍为 true',
+  Number.isInteger(srMissing)
+  && srMissing === srRows.filter(s => s.statsReady === false).length
+  && srMissing === 1
+  && (srRes.body || {}).partial === true,
+  JSON.stringify({ statsMissing: srMissing, partial: (srRes.body || {}).partial }))
+
+/* S5) 超预算**真的走一遍**：预算设成 -1，deadline 就在过去，measureSession 在读到第一个文件前
+ * 返回 null —— 这是 /sessions 超预算分支的同一段代码，不是把断言复述一遍。
+ * 回退验证就是打这里：statsReady 恒置 true → 这条必红。 */
+const srOver = {
+  id: 'sr-over',
+  files: [{ path: join(SR_PROJECT, 'sr-notools', 'session.v1.jsonl'), size: 1, mtime: NOW, zstd: false }],
+  statsReady: true, // 先故意置 true：证明它真的是被判断逻辑改写的，不是初始值碰巧对
+}
+const srOverRun = await mod.enrichSessions([srOver], -1)
+ok('超预算（真实走 enrichSessions，budget=-1）：statsReady=false，records/toolCalls 仍是 null（不是 0）',
+  srOver.statsReady === false
+  && srOver.records === null
+  && srOver.toolCalls === null
+  && srOverRun.partial === true
+  && srOverRun.statsMissing === 1,
+  JSON.stringify({ statsReady: srOver.statsReady, records: srOver.records, toolCalls: srOver.toolCalls, run: srOverRun }))
+
+// S6) 同一条函数在正常预算下：量得出来 → true，工具调用是真 0，缺失计数归零
+const srUnder = {
+  id: 'sr-under',
+  files: [{ path: join(SR_PROJECT, 'sr-notools', 'session.v1.jsonl'), size: 1, mtime: NOW, zstd: false }],
+  statsReady: false, // 先故意置 false：证明 true 也是判断出来的
+}
+const srUnderRun = await mod.enrichSessions([srUnder], 60 * 1000)
+ok('正常预算（同一函数）：statsReady=true、toolCalls=0（真 0）、statsMissing=0、partial=false',
+  srUnder.statsReady === true
+  && Object.is(srUnder.toolCalls, 0)
+  && srUnder.records === 2
+  && srUnderRun.partial === false
+  && srUnderRun.statsMissing === 0,
+  JSON.stringify({ statsReady: srUnder.statsReady, toolCalls: srUnder.toolCalls, records: srUnder.records, run: srUnderRun }))
+
+/* S7) 纯函数边界：degraded 分支在装了 zstd 的 Node 上不可达（本机 Node 24 有 zstd），
+ * 所以按本项目惯例把契约钉在导出的纯函数上。**degraded 优先于「字段里有数字」**：
+ * 降级会话哪怕个别字段看起来有值，统计整体仍是不可信的。 */
+const srPure = [
+  mod.statsReadyOf(null),                              // 超预算 → false
+  mod.statsReadyOf(undefined),                         // 没有返回值 → false
+  mod.statsReadyOf({ degraded: true }),                // 本机解不动 zstd → false
+  mod.statsReadyOf({ degraded: true, records: 5, toolCalls: 0 }), // 降级优先，字段有值也算没算
+  mod.statsReadyOf({ records: 0, toolCalls: 0 }),      // 量到全 0 = 算出来了 → true
+  mod.statsReadyOf({ records: 2, toolCalls: 0 }),      // 同上，真 0 的典型形状 → true
+]
+ok('statsReadyOf 边界：null/undefined/degraded → false；量到全 0 的会话 → true（0 不等于没算）',
+  srPure[0] === false && srPure[1] === false && srPure[2] === false
+  && srPure[3] === false && srPure[4] === true && srPure[5] === true,
+  JSON.stringify(srPure))
+
 // 收尾：还原真配置（幂等）
 restoreConfig()
 ok('跑完后本机 apps.json 与开跑前一致', hadUserConfig

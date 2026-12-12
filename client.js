@@ -416,6 +416,12 @@
       /* 为什么这些会话是「未统计」：Host 只给最近 200 个会话算统计（解压预算有限），
        * 更早的行字段是 null。不解释的话，用户会把 null 误读成 0，或者以为功能坏了。 */
       sessionsBudgetNote: '统计只覆盖最近 {n} 个会话（解压预算有限）；更早的会话统计是 null，不是 0',
+      /* 响应级的「本次 n 行未统计」（Host 字段 statsMissing）：只描述、不判好坏。
+       * 与上面那条预算说明分工：这条是 Host 亲口给的数（本次窗口里几行没算到），
+       * 那条讲为什么会这样（只覆盖最近 n 个）。两条不会同时出现（见渲染处 sessBudgetText）。 */
+      sessionsStatsMissing: '本次 {n} 行未统计（超出解压预算）：这些行的记录/压缩/工具显示为 —，不是 0',
+      /* 行级：statsReady=false 的那一行，值格要能被认出来是「没算到」而不是「真的 0」。 */
+      sessionsStatsMissingRow: '这一行的记录/压缩/工具未统计（超出解压预算），显示为 —，不是 0',
       // 派发结构（/git-tree/stats 的 dispatch）：只在样本够（comparable）时上屏，不猜
       sessionsDispatch: '派发 {count} 次 · {batches} 批 · 并行 {parallelism}% · 最大并发 {maxConcurrency}',
       /* 每轮调用数（/stats 顶层 callsPerTurn）：null = 没测出来 → 整条不渲染。
@@ -753,6 +759,8 @@
       sessionsLoadMoreFailed: 'Could not load earlier sessions ({error})',
       sessionsLoadMoreStuck: 'That page added no new sessions (the host said there were more)',
       sessionsBudgetNote: 'Stats cover only the {n} most recent sessions (decoding budget is limited); older sessions are null, not zero',
+      sessionsStatsMissing: '{n} rows not measured (decoding budget reached): their records / compactions / tool calls show —, not 0',
+      sessionsStatsMissingRow: 'Records / compactions / tool calls of this row were not measured (decoding budget reached) and show —, not 0',
       sessionsDispatch: '{count} dispatches · {batches} batches · {parallelism}% parallel · max {maxConcurrency}',
       sessionsCallsPerTurn: '{callsPerTurn} calls/turn',
       sessionsRetriesCount: '{total} retries',
@@ -1126,6 +1134,58 @@
       ? t(lg, 'sessionsUncountedNote', { n: n })
       : t(lg, 'sessionsUncountedSort', { n: n });
     return ' · ' + note;
+  }
+
+  /* ===== 「这一行到底算没算出来」（v1.83.0）=====
+   * /sessions 只有 8 秒解压预算，前 200 名会话合计 538MB —— 超预算的行统计字段一律 null
+   * （Host 从不伪造 0）。但界面此前只留下空白 / 「—」，用户分不清两件事：
+   *   「这个会话真的 0 次工具调用」和「没扫到，不知道」。
+   * Host 现在给每行 statsReady（布尔：这一行的统计是否真的算出来了）与响应级 statsMissing
+   * （本次窗口里没算出来的行数）。判据只从这两个字段出发：
+   *  · statsReady === false → 占位「—」，**哪怕字段里混进了数字也不当真**（Host 已声明这一行
+   *    没算，把数字当观测值显示出来就等于伪造）；
+   *  · statsReady === true → 按值渲染：0 就是 0（真观测值，与「没算」必须长得不一样）；
+   *  · 老 Host 没有这个键（undefined / 坏形状）→ 退回逐字段判据（数字照显示、null 给「—」），
+   *    行的 DOM 与升级前逐字一致。 */
+  const SESS_STAT_PLACEHOLDER = '—';
+
+  /** 一行一个统计字段（records / compactions / toolCalls）的显示文本。
+   * 返回 { text, missing }：missing=true 表示这一格是「没算到」的占位，不是观测值。 */
+  function sessStatCell(session, value) {
+    const s = session && typeof session === 'object' ? session : null;
+    if (s && s.statsReady === false) return { text: SESS_STAT_PLACEHOLDER, missing: true };
+    if (typeof value === 'number' && isFinite(value)) return { text: String(value), missing: false };
+    return { text: SESS_STAT_PLACEHOLDER, missing: true };
+  }
+
+  /** 这一行是不是 Host 明确说「没算」的（行上的 data-stats / 值格 title 用）：
+   * 只认布尔 false —— 老 Host 没有这个键的 null 行仍走逐字段判据，不额外长出一条解释。 */
+  function sessStatsNotMeasured(session) {
+    return !!(session && typeof session === 'object' && session.statsReady === false);
+  }
+
+  /** 响应级说明「本次 n 行未统计」：只认 Host 的 statsMissing（整数且 > 0）。
+   * 缺失 / 0 / 负数 / 坏形状（"50" / null / NaN）→ 空串 → 整条不渲染：
+   * 不知道几行没算就不解释，更不替 Host 编一个数字。
+   * 与 sessionBudgetNote 分工：这条是 Host 给出的数（本次窗口几行没算到），
+   * 那条讲为什么会这样（统计只覆盖最近 n 个会话）。两者都在时只说前者，免得同一件事说两遍。 */
+  function sessionsStatsMissingNote(info, lang) {
+    if (!info || typeof info !== 'object') return '';
+    const n = info.statsMissing;
+    if (typeof n !== 'number' || !isFinite(n) || n <= 0) return '';
+    return t(isLang(lang) ? lang : 'zh', 'sessionsStatsMissing', { n: Math.floor(n) });
+  }
+
+  /** 说明条的唯一构建入口（与 sessionsMoreRow 同一种做法：渲染处与自测打同一个函数）。
+   * 返回 null = 整条不出现。复用现有 .gt-sessions-note 的灰字说明风格，不新增视觉语言。 */
+  function sessionsStatsMissingRow(h, text) {
+    const body = typeof text === 'string' ? text.trim() : '';
+    if (!body) return null;
+    return h('div', {
+      className: 'gt-sessions-note',
+      'data-gt': 'sessions-stats-missing',
+      role: 'status',
+    }, body);
   }
 
   /** 会话过滤（前端兜底）：title / id 大小写不敏感子串；空 query 返回全部。 */
@@ -5418,6 +5478,11 @@
                     /* 还有下一页吗：只认 Host 明确的 true。老 Host 没有这个键 →
                      * undefined → false → 按钮不出现（降级行为与改动前完全一致）。 */
                     hasMore: sessionsHasMore(data),
+                    /* 本次窗口里几行没统计（Host：statsMissing，整数）。原样存下来、
+                     * 判据只在 sessionsStatsMissingNote 一处做（缺失 / 坏形状一律不解释）。
+                     * 口径是**首页那一次扫描窗口**：翻页拉来的更早会话不在这个数里，
+                     * 那些行自己带 statsReady=false（见 sessStatCell），行级标号照样在。 */
+                    statsMissing: data.statsMissing,
                   });
                   writeSessionsCache(prefsStorage(), data.sessions);
                 })
@@ -7186,8 +7251,14 @@
            * 空行已经说了同一句时，下面的 missing 说明条不再重复一遍。 */
           const sessNotice = sessionsEmptyNotice(sessInfo, lang, sessSearching);
           const sessEmptyRowShown = !sessLoading && !sessError && sessVisible.length === 0;
-          /* 「这些没有统计」的解释条：只有真的存在未统计行、且 Host 报了预算数才出现 */
-          const sessBudgetText = sessionBudgetNote(sessInfo, sessBurnNullCount, lang);
+          /* 「这些行没统计」的说明条，两个来源、同一件事，只出一条：
+           *  · 新 Host 亲口给的 statsMissing > 0 → 「本次 n 行未统计」（数由 Host 说，最准）；
+           *  · 老 Host 没有这个键 → 退回原来的预算说明（只覆盖最近 n 个会话 + 为什么）。
+           * 两条都在时只出前者：同一件事说两遍会让「n 行没算」这个数变成两个来源。 */
+          const sessStatsNoteText = sessionsStatsMissingNote(sessInfo, lang);
+          const sessBudgetText = sessStatsNoteText
+            ? ''
+            : sessionBudgetNote(sessInfo, sessBurnNullCount, lang);
           const sessMoreEl = sessionsMoreRow(h, {
             hasMore: sessHasMore,
             loading: sessMoreLoading === true,
@@ -7307,10 +7378,9 @@
             startPreview(plan.id);
           };
 
-          // 统计字段为 null 时显示「—」（Host 没解出来就是没解出来，不显示成 0）
-          const sessNum = function (v) {
-            return typeof v === 'number' && isFinite(v) ? String(v) : '—';
-          };
+          /* 三个统计值格统一走 sessStatCell（模块级纯函数，自测直接打）：
+           * Host 说没算（statsReady=false）→ 「—」占位；算出来了就连 0 也照实显示。
+           * 这里不再有「null 就画 —」的独立实现，判据只有一处。 */
 
           /* 派发结构一句话：必须同时满足「选中的就是这一行」「拿到的 dispatch 属于它」
            * 且 comparable（样本够）才显示；其余一律空串 → 整条不渲染，不猜、不占位。 */
@@ -7336,13 +7406,20 @@
             ? retrySummaryText(sessDispatch.retries, lang)
             : '';
 
-          /* 行统计为 null 时显示「—」（见 sessNum），burn 同理：null = 未统计。
+          /* 行统计不是数字时显示「—」（见 sessStatCell），burn 同理：null = 未统计。
            * 这里不能用 num(s.burn, 0)：那会把「没算出来」画成「0 分，很轻」。 */
           const sessRowEls = sessVisible.map(function (s, i) {
             const id = s && typeof s.id === 'string' ? s.id : '';
             const burn = s ? s.burn : null;
             const level = burnLevel(burn);
             const burnNone = level === 'none';
+            /* 这一行的统计到底算没算出来（Host：statsReady）。这是本视图里
+             * 「真 0」与「没算到」唯一的分界：false → 三个值格都是「—」占位，
+             * 行上再打 data-stats="missing" 与值格 title；true → 连 0 也照实显示。 */
+            const statsMissingRow = sessStatsNotMeasured(s);
+            const recCell = sessStatCell(s, s && s.records);
+            const cmpCell = sessStatCell(s, s && s.compactions);
+            const toolCell = sessStatCell(s, s && s.toolCalls);
             /* 上下文压力（Host 契约：pressure / pressureHeavy）。老 Host 没有这两个字段 →
              * formatPressure 返回空串 → 这一格整条不渲染，行的 DOM 与改动前完全一致。 */
             const pressHeavy = !!(s && s.pressureHeavy === true);
@@ -7378,6 +7455,9 @@
               /* 有值格的行才带这个属性：CSS 靠它把趋势格撤掉（换格而不是叠加，见 .gt-session-sortval
                * 上方的注释）。没有值格时属性不渲染 → 行的 DOM/几何与 v1.51.0 完全一致。 */
               'data-sortval': sortValText ? sessSort : undefined,
+              /* Host 明确说这一行没算（statsReady=false）才带这个属性：
+               * 老 Host / 算出来了都不带，行 DOM 与升级前一致。 */
+              'data-stats': statsMissingRow ? 'missing' : undefined,
               role: 'option',
               'aria-selected': isSel ? 'true' : 'false',
               title: (s && typeof s.project === 'string' && s.project ? s.project + ' · ' : '') + id,
@@ -7385,10 +7465,17 @@
             },
               h('span', { className: 'gt-session-title' }, title),
               isCur ? h('span', { className: 'gt-session-cur' }, tt('sessionsCurrent')) : null,
-              h('span', { className: 'gt-session-meta' }, tt('sessionsMeta', {
-                records: sessNum(s && s.records),
-                compactions: sessNum(s && s.compactions),
-                toolCalls: sessNum(s && s.toolCalls),
+              /* 值格：没算的行给「—」并带一句解释（title），算出来的 0 就写 0。
+               * 两者在屏上长得不一样 —— 这正是「真 0」与「没算到」此前分不清的那一格。 */
+              h('span', Object.assign({
+                className: 'gt-session-meta',
+                'data-gt': 'session-meta',
+              }, statsMissingRow
+                ? { 'data-stats': 'missing', title: tt('sessionsStatsMissingRow') }
+                : {}), tt('sessionsMeta', {
+                records: recCell.text,
+                compactions: cmpCell.text,
+                toolCalls: toolCell.text,
               })),
               // 会话体积：中性色、只描述事实（大不代表差），所以同样没有 data-level 变体
               bytesText
@@ -7564,6 +7651,9 @@
                 className: 'gt-sessions-note', 'data-gt': 'sessions-missing',
               }, sessNotice.text)
               : null,
+            /* 响应级「本次 n 行未统计」：Host 的 statsMissing > 0 才出现（唯一判据在
+             * sessionsStatsMissingNote，构建入口在 sessionsStatsMissingRow）。 */
+            sessionsStatsMissingRow(h, sessStatsNoteText),
             /* 翻出来的更早会话没有统计：说明**为什么**（Host 只给最近 n 个会话算统计，
              * 解压预算有限），别让 null 被读成 0。没有未统计行时整条不出现。 */
             sessBudgetText
@@ -8552,6 +8642,12 @@
       sessSortValueMissing: sessSortValueMissing,
       sessSortMissingCount: sessSortMissingCount,
       sessUncountedSuffix: sessUncountedSuffix,
+      // 「这一行算没算出来」（Host：statsReady / statsMissing）：纯函数与说明条构建器给自测直接打
+      sessStatCell: sessStatCell,
+      sessStatsNotMeasured: sessStatsNotMeasured,
+      sessionsStatsMissingNote: sessionsStatsMissingNote,
+      sessionsStatsMissingRow: sessionsStatsMissingRow,
+      SESS_STAT_PLACEHOLDER: SESS_STAT_PLACEHOLDER,
       // 会话列表翻页（Host：offset / hasMore）：纯函数给自测直接打
       sessionsHasMore: sessionsHasMore,
       mergeSessionPages: mergeSessionPages,

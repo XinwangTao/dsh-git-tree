@@ -1728,3 +1728,28 @@ HEAD v1.30.0（已发布版）：preview-load-earlier 在代码里命中 0 次 �
 **当时的现状（v1.80.0）**：`index.js` 的 `SESSION_SORT_KEYS` 与 `client.js` 的下拉框都是 16 键、同序（`llmRetries` 在 `callsPerTurn` 之后），`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 同序、`--self-test` 仍是 18 条。`docs/APPS.md`「哪些排序键真的有信息」的汇总与前 10 名判据已按本次重跑写回，第 16 个键的逐项实测单独成段；那张逐键表仍是 v1.66.0 的 15 行快照（已标注不要当成现状）。**键数只在 WARN 级别有人看**：`scripts/docs-check.mjs` 第 8 类会读 `index.js` 的 `SESSION_SORT_KEYS`、逐行比对文档里的「N 个排序键」/「N 个键」，不一致**只 WARN 不 FAIL**（同一行带版本号、或计数前写着「其它 / 其余」的，分别按历史口径与子集豁免）—— 最终仍要靠人读上下文。
 
 **v1.81.0 起为 17 键，本版起为 18 键**：`SESSION_SORT_KEYS` 与下拉框都是 **18 键**（`toolFailRatio` 在 `llmRetries` 与 `jobDurationMs` 之间），`docs/APPS.md` 的枚举、汇总与第 18 个键的实测、`README.md` 的自测说明都已跟上；`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 是**另一份手抄表**，**本版仍停在 17 键（缺 `toolFailRatio`）** —— 本版实测复跑打出来只有 17 行，补齐这个键不在文档的写范围，记在这里等代码侧跟进。另外，`toolFailRatio` 是第 7 个「按它排序才出现值格」的键（前六个是 `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callGapCv` / `callsPerTurn`，见第 59 节），`README.md` 的值格计数已同步成 7 个。
+
+## 80. `null` 是对的，不解释 `null` 才是缺陷 / A null is honest; an unexplained null is the defect
+
+**现象**：`/sessions` 的解压预算是 8 秒（`index.js` 的 `SESSIONS_BUDGET_MS`），实测四个 `limit` 全部跑满：`limit=20` 8247ms / `limit=50` 8269ms / `limit=100` 8269ms / `limit=200` 8248ms，四个都是 `partial=true`。**不是参数选大了，是预算永远不够。** 根因在文件大小的分布：本机会话文件 p10=172KB、p50=372KB、p90=738KB、max=70.1MB，前 200 大的会话合计 538.7MB，而 `measureSession` 要**全量解压** `.zstd` —— 前 200 名里混着的巨型会话，**单个就能吃掉整个预算**。于是约 25% 的行统计字段是 `null`。
+
+**这一步没有写错。** 它遵守的是本仓库的铁律：算不出来就给 `null`，绝不伪造成 `0`。
+
+**但用户看见的是一排空白**，而且分不出两件完全不同的事：
+
+- 「这个会话真的 0 次工具调用」；
+- 「这个会话没扫到，我不知道」。
+
+**这两者在界面上长得一模一样。**
+
+**为什么这是缺陷而不是取舍**：
+> `null` 只在**代码里**是诚实的。**到用户眼前，一个不解释的 `null` 和一个伪造的 `0` 效果相同** —— 都是「没有信息」，区别只是姿态更好看。
+> **诚实不是一个值，是一条链：算不出来 → 给 `null` → 告诉用户哪一行没算。断了最后一环，前两环白做。**
+
+**修法不是加预算，也不是换解压策略**（这两样一个字没动，`null` 该给还是给），而是把最后一环接上：Host 每行加 `statsReady`（布尔），响应级加 `statsMissing`（整数）；客户端对 `statsReady=false` 的行值格给占位 `—`，真 `0` 照样显示 `0` —— 两者必然不同；老 Host 没有这个键时退回逐字段判据，行的 DOM 与升级前逐字一致。真实数据：`statsReady=true` 150 行 / `false` 50 行，`statsMissing=50` 与 `false` 的计数一致；`true` 且 `toolCalls=0` 有 1 行（**真 0**），`false` 且 `toolCalls=null` 有 50 行。字段说明见 `docs/APPS.md`。
+
+**可复用的判据**：
+> **任何「全局布尔」（`partial: true`）都在丢信息。** 它说的是「有东西不完整」，而用户要的是「**哪几行**不完整」。
+> 一个布尔能表达 1 bit，「哪几行」需要 N bit —— **拿 1 bit 去覆盖 N bit 的地方，用户就必然要猜。**
+
+**已知限制**：`statsMissing` 只统计首页扫描窗口（`SESSIONS_LIMIT`，≤200 行），翻页翻出来的更早会话不计入 —— 那些行的 `statsReady` 仍是 `false`，但不在这个数里。

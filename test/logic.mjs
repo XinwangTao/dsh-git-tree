@@ -919,6 +919,32 @@ function fakeRuntimeSmoke() {
   // 排序偏好别泄漏到后面的用例：删掉后 readSortKey 回到默认 burn
   store.delete('dsh-git-tree:sort.v1');
 
+  /* (k4f) 「这一行到底算没算出来」（Host 契约：行级 statsReady 布尔 + 响应级 statsMissing 整数）。
+   *      预算必然不够（前 200 名合计 538MB / 8 秒解压）：超预算的行统计字段一律 null。
+   *      屏幕上必须分得清两件事 ——
+   *        · sess-stats-real-zero：statsReady=true、records=21（真的扫到了）但 toolCalls=0
+   *          → 值格写「0」，这是**真观测值**；
+   *        · sess-stats-missing：statsReady=false、字段全 null → 值格写「—」占位，
+   *          行上带 data-stats="missing" 与一句 title，**不许画成 0**（那就是把「没算」说成「真的 0」）。
+   *      这条是端到端看门狗：把 sessStatCell 里的 statsReady 分支删掉，纯函数的坏形状断言
+   *      仍然绿，只有渲染能拦住「未统计被画成 0」。 */
+  store.set('dsh-git-tree:sessions.v1', JSON.stringify({
+    at: 1,
+    sessions: [
+      { id: 'sess-stats-real-zero', project: 'p1', title: '真的 0 次调用', mtime: 2000, bytes: 8000, records: 21, compactions: 0, toolCalls: 0, burn: 30, statsReady: true },
+      { id: 'sess-stats-missing', project: 'p1', title: '超预算没算的会话', mtime: 1000, bytes: 9000, records: null, compactions: null, toolCalls: null, burn: null, statsReady: false },
+    ],
+  }));
+  captured.nodes = [];
+  captured.text = [];
+  renderEl(React.createElement(pane.component, {
+    sessionId: 'sess-stats-ready',
+    useChat: (selector) => selector({ legacy: { nodes: plainNodes, runningCalls: [] } }),
+    useProjection: () => [],
+    useTabInfo: () => ({ sidebar: { expanded: true }, panel: {}, tab: {} }),
+  }));
+  const sessionsStatsCapture = { nodes: captured.nodes, text: captured.text };
+
   /* (k5) 插件已更新但没重启（GET /git-tree/health 的 stale / repoVersion / version）：
    *      磁盘 1.12.1、运行中 1.9.0 → 提示条出现且两个版本号都在；同一份数据 stale=false →
    *      整条不渲染（老 Host 没有这两个字段时行为与升级前一致）。health 走 props 注入：
@@ -1049,6 +1075,7 @@ function fakeRuntimeSmoke() {
     sessionsTrendCapture: sessionsTrendCapture,
     sessionsBytesCapture: sessionsBytesCapture,
     sessionsToolFailCapture: sessionsToolFailCapture,
+    sessionsStatsCapture: sessionsStatsCapture,
     staleCapture: staleCapture, staleDiag: staleDiag,
     noStaleCapture: noStaleCapture, noStaleDiag: noStaleDiag,
     staleDismissedCapture: staleDismissedCapture,
@@ -1137,7 +1164,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 399; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏） */
+const EXTRA_TOTAL = 402; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -7580,6 +7607,130 @@ testExtra('399 值格 toolFailRatio：4 位小数补零，0.0735 上屏不被压
   assert.strictEqual(X.isSessionSortKey('toolFailRatio'), true, 'isSessionSortKey 拒了它（onChange 会打回 burn）');
   assert.strictEqual(X.SESSION_SORT_KEYS[X.SESSION_SORT_KEYS.length - 1], 'callGapCv',
     '列表最后一个键必须仍是 callGapCv');
+});
+
+
+/* ===== 400–402 哪些行没统计（v1.83.0）= stata 类缺陷：真 0 与「没算」长得一样 =====
+ * /sessions 只有 8 秒解压预算，会话 p50=372KB / p90=738KB / 前 200 名合计 538MB —— 预算必然不够。
+ * 超预算的行统计字段一律 null（Host 绝不伪造 0，这是对的），但界面此前只留空白 / 「—」，
+ * 用户分不清「这个会话真的 0 次工具调用」和「没扫到，不知道」。
+ * Host 现在给行级 statsReady（布尔）与响应级 statsMissing（整数）—— 下面三条把它们钉死。 */
+
+/** 取某一行的值格（gt-session-meta）：缺行直接抛，断言不许空转。 */
+function sessMetaOf(cap, id) {
+  assert.ok(cap, '缺少会话视图渲染捕获');
+  const row = cap.nodes.find((n) => n.props && n.props['data-session'] === id);
+  assert.ok(row, '会话行没画出来：' + id);
+  const kids = Array.isArray(row.props.children) ? row.props.children : [row.props.children];
+  const meta = kids.find((c) => c && c.props && c.props.className === 'gt-session-meta');
+  assert.ok(meta, id + ' 缺少值格（gt-session-meta）');
+  return { row: row, meta: meta, text: String(meta.props.children) };
+}
+
+/* 400 行级：statsReady=false → 值格是「—」占位（不是 0、也不是空白），并带未统计标记 */
+testExtra('400 statsReady=false 的行值格是「—」占位（不是 0、不是空白），且带未统计标记', () => {
+  // ① 纯函数：Host 说没算 → 占位；哪怕字段里混进了数字也不当真（不把「没算」伪装成观测值）
+  assert.deepEqual(X.sessStatCell({ statsReady: false }, null), { text: '—', missing: true });
+  assert.deepEqual(X.sessStatCell({ statsReady: false }, 0), { text: '—', missing: true },
+    'statsReady=false 的行哪怕字段里是 0 也不许当真（Host 已声明这一行没算）');
+  assert.deepEqual(X.sessStatCell({ statsReady: false }, 21), { text: '—', missing: true });
+  // ② 老 Host 没有 statsReady：退回逐字段判据，行为与升级前逐字一致
+  assert.deepEqual(X.sessStatCell({}, null), { text: '—', missing: true });
+  assert.deepEqual(X.sessStatCell({}, 0), { text: '0', missing: false }, '老 Host 的 0 仍是真 0');
+  assert.deepEqual(X.sessStatCell(null, null), { text: '—', missing: true });
+  assert.deepEqual(X.sessStatCell(undefined, 5), { text: '5', missing: false });
+  // ③ 标记只认布尔 false（"false" / 0 / null 都不算「没算」）
+  assert.strictEqual(X.sessStatsNotMeasured({ statsReady: false }), true);
+  assert.strictEqual(X.sessStatsNotMeasured({ statsReady: true }), false);
+  assert.strictEqual(X.sessStatsNotMeasured({}), false);
+  assert.strictEqual(X.sessStatsNotMeasured({ statsReady: 'false' }), false, '坏形状不当真');
+  assert.strictEqual(X.sessStatsNotMeasured(null), false);
+  // ④ 端到端：渲染出来的那一格就是「—」，不是 0、也不是空白
+  const cap = smokeResult && smokeResult.sessionsStatsCapture;
+  const m = sessMetaOf(cap, 'sess-stats-missing');
+  assert.strictEqual(m.text, '记录 — · 压缩 — · 工具 —',
+    '未统计的行应显示占位，实际 ' + JSON.stringify(m.text));
+  assert.strictEqual(m.text.indexOf('0'), -1, '未统计的行被画出了 0：' + m.text);
+  assert.ok(m.text.trim().length > 0, '未统计的行是空白（用户看不出发生了什么）');
+  assert.strictEqual(m.row.props['data-stats'], 'missing', '行上缺 data-stats="missing"');
+  assert.strictEqual(m.meta.props['data-stats'], 'missing', '值格上缺 data-stats="missing"');
+  assert.ok(typeof m.meta.props.title === 'string' && m.meta.props.title.indexOf('未统计') >= 0,
+    '值格缺「未统计」的解释：' + JSON.stringify(m.meta.props.title));
+  assert.strictEqual(X.SESS_STAT_PLACEHOLDER, '—', '占位符被改成别的了（不是现有视觉语言）');
+});
+
+/* 401 行级：statsReady=true 且值 0 → 真实 0 上屏（不是占位）。与 400 合起来钉的就是本缺陷 */
+testExtra('401 statsReady=true 且值为 0 的行渲染出真实的 0（不是占位）', () => {
+  assert.deepEqual(X.sessStatCell({ statsReady: true }, 0), { text: '0', missing: false },
+    '真 0 必须是 "0"，不是占位');
+  assert.deepEqual(X.sessStatCell({ statsReady: true }, 21), { text: '21', missing: false });
+  const cap = smokeResult && smokeResult.sessionsStatsCapture;
+  const m = sessMetaOf(cap, 'sess-stats-real-zero');
+  assert.strictEqual(m.text, '记录 21 · 压缩 0 · 工具 0', '真 0 应上屏，实际 ' + JSON.stringify(m.text));
+  assert.strictEqual(m.text.indexOf('—'), -1, '真 0 的行冒出了占位符：' + m.text);
+  assert.strictEqual(m.row.props['data-stats'], undefined, '真 0 的行不该带未统计标记');
+  assert.strictEqual(m.meta.props['data-stats'], undefined);
+  assert.ok(m.text.indexOf('工具 0') >= 0, '「0 次工具调用」必须看得见');
+  // 两者必须长得不一样 —— 这正是本缺陷的核心
+  const miss = sessMetaOf(cap, 'sess-stats-missing');
+  assert.notStrictEqual(m.text, miss.text, '「真 0」与「没算」渲染成了同一串文本（缺陷未修）');
+});
+
+/* 402 响应级：statsMissing>0 才出「N 行未统计」，文案只描述不判好坏，且复用现有说明条 */
+testExtra('402 响应级 statsMissing>0 才出「N 行未统计」说明，中英都不判好坏且复用现有说明条', () => {
+  // ① 判据：只认整数且 > 0；缺失 / 0 / 坏形状一律不解释（不替 Host 编数字）
+  const zh = X.sessionsStatsMissingNote({ statsMissing: 3 }, 'zh');
+  assert.ok(zh.indexOf('3') >= 0, '中文没带行数: ' + zh);
+  assert.ok(zh.indexOf('未统计') >= 0, '中文没说「未统计」: ' + zh);
+  assert.ok(zh.indexOf('不是 0') >= 0, '中文要说清占位不是 0: ' + zh);
+  const en = X.sessionsStatsMissingNote({ statsMissing: 3 }, 'en');
+  assert.ok(en.indexOf('3') >= 0 && /not measured/i.test(en), 'en 文案不对: ' + en);
+  assert.strictEqual(X.sessionsStatsMissingNote({ statsMissing: 3 }),
+    X.sessionsStatsMissingNote({ statsMissing: 3 }, 'zh'), 'lang 缺省应回落 zh');
+  [0, -1, null, undefined, '3', NaN, Infinity, {}].forEach((v) => {
+    assert.strictEqual(X.sessionsStatsMissingNote({ statsMissing: v }, 'zh'), '',
+      '坏形状 / 0 不该出说明：' + String(v));
+  });
+  assert.strictEqual(X.sessionsStatsMissingNote(null, 'zh'), '');
+  assert.strictEqual(X.sessionsStatsMissingNote({}, 'zh'), '');
+  // ② 中英双语文案齐备、都只描述不判好坏
+  ['zh', 'en'].forEach((lg) => {
+    ['sessionsStatsMissing', 'sessionsStatsMissingRow'].forEach((key) => {
+      const s = X.STRINGS[lg][key];
+      assert.ok(typeof s === 'string' && s.trim().length > 0, lg + ' 缺 ' + key);
+    });
+    assert.ok(X.STRINGS[lg].sessionsStatsMissing.indexOf('{n}') >= 0, lg + ' 的说明缺 {n}');
+  });
+  const badZh = /失败|错误|损坏|异常|坏掉/;
+  const badEn = /failed|failure|error|corrupt|broken|damaged/i;
+  assert.strictEqual(badZh.test(X.STRINGS.zh.sessionsStatsMissing), false,
+    'zh 说明在判好坏: ' + X.STRINGS.zh.sessionsStatsMissing);
+  assert.strictEqual(badEn.test(X.STRINGS.en.sessionsStatsMissing), false,
+    'en 说明在判好坏: ' + X.STRINGS.en.sessionsStatsMissing);
+  assert.strictEqual(badZh.test(X.STRINGS.zh.sessionsStatsMissingRow), false,
+    'zh 行级解释在判好坏: ' + X.STRINGS.zh.sessionsStatsMissingRow);
+  assert.strictEqual(badEn.test(X.STRINGS.en.sessionsStatsMissingRow), false,
+    'en 行级解释在判好坏: ' + X.STRINGS.en.sessionsStatsMissingRow);
+  // ③ 构建入口：复用现有 .gt-sessions-note（灰字说明），空串 → 整条不出现
+  const stub = (type, props, ...kids) => ({ type: type, props: Object.assign({}, props, { children: kids.length === 1 ? kids[0] : kids }) });
+  const el = X.sessionsStatsMissingRow(stub, zh);
+  assert.ok(el, '有行数时没产出说明条');
+  assert.strictEqual(el.props['data-gt'], 'sessions-stats-missing');
+  assert.strictEqual(el.props.className, 'gt-sessions-note',
+    '没复用现有说明条样式（发明了新视觉语言）');
+  assert.strictEqual(el.props.role, 'status');
+  assert.strictEqual(el.props.children, zh);
+  assert.strictEqual(X.sessionsStatsMissingRow(stub, ''), null, '空串必须整条不出现');
+  assert.strictEqual(X.sessionsStatsMissingRow(stub, null), null);
+  assert.strictEqual(X.sessionsStatsMissingRow(stub, undefined), null);
+  // ④ 接线：渲染处打同一个函数 / 同一个文本；statsMissing 真的存进 sessInfo；预算说明让位
+  assert.ok(src.indexOf('sessionsStatsMissingRow(h, sessStatsNoteText)') >= 0,
+    '说明条没有接进渲染（纯函数再好也不上屏）');
+  assert.ok(/const sessStatsNoteText = sessionsStatsMissingNote\(sessInfo, lang\);/.test(src),
+    '说明条的判据不是 statsMissing');
+  assert.ok(/statsMissing: data\.statsMissing/.test(src), 'statsMissing 没从响应里存下来');
+  assert.ok(/const sessBudgetText = sessStatsNoteText[\s\S]{0,120}sessionBudgetNote\(sessInfo, sessBurnNullCount, lang\);/.test(src),
+    '新 Host 上预算说明没有让位（同一件事会说两遍）');
 });
 
 if (extraFailures.length) {
