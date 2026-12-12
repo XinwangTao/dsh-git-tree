@@ -546,7 +546,7 @@ export function pressureOf(session) {
 }
 
 /**
- * 工具分布均匀度 = 香农熵 / log2(唯一工具名数)，保留 1 位小数。
+ * 工具分布均匀度 = 香农熵 / log2(唯一工具名数)，保留 2 位小数。
  *   H = -Σ(p_i · log2 p_i)，p_i = 该工具调用次数 / 工具调用总数。
  *
  * 为什么除掉 log2(唯一工具名数)：原始熵会随「有几种工具」一起长，
@@ -581,8 +581,11 @@ export function toolEvennessOf(counts) {
   }
   const norm = Math.log2(values.length)
   if (!(norm > 0) || !Number.isFinite(entropy)) return null
-  // 1 位小数：与 pressure / callsPerTurn 同一个口径，不把浮点尾巴甩给界面
-  return Math.round(entropy / norm * 10) / 10
+  /* 2 位小数：与 callDensityTrend 同一个口径（pressure / callsPerTurn 仍是 1 位，因为那两个
+   * 量本身就粗）。1 位在这里不够用 —— 实测 200 个会话只有 7 个不同取值，前 10 名只剩
+   * 0.9 / 0.8 两个值，排序等于没有；2 位把取值数拉到 40 左右，前 10 名有 7 个不同值。
+   * 界面侧 client.js 的 toolEvennessText 本来就按 Math.round(x*100)/100 显示，精度一步到位。 */
+  return Math.round(entropy / norm * 100) / 100
 }
 
 /* ── 工具调用密度趋势 callDensityTrend = 会话内部「在加速还是减速」的方向量 ────────
@@ -618,7 +621,7 @@ export function callDensityTrendOf(events, callsFirst, callsSecond) {
   const value = (callsSecond / second) / (callsFirst / half)
   if (!Number.isFinite(value)) return null
   /* 2 位小数：这个量实测集中在 0.85~1.2，1 位会把绝大多数会话挤成 0.9/1.0/1.2，
-   * 等于把方向量又拍回水平量（同 toolEvenness 用 1 位、这里必须更细的理由）。 */
+   * 等于把方向量又拍回水平量（toolEvenness 也已从 1 位提到 2 位，同一个理由）。 */
   return Math.round(value * 100) / 100
 }
 

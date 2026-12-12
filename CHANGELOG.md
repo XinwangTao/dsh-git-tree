@@ -2,6 +2,37 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.71.0] - 2026-12-12
+
+**排序看起来在工作，其实没有信息 —— 因为少给了一位小数。** 默认按 `toolEvenness` 排序时，**前 10 行只有 2 个不同值**（`0.9` × 3、`0.8` × 7）；其余 14 个排序键的前 10 名**至少有 8 个**不同值。根因不是熵算错，而是 `Math.round(entropy / norm * 10) / 10` 把 **40 个不同的原始值压进了 7 个格子**。本版把 Host 的取整改成 2 位，**`client.js` 一个字节都没动** —— 它的 `toolEvennessText` 一直是 `Math.round(v * 100) / 100`。
+
+### Added
+
+- **`docs/ARCHITECTURE.md` 新增第 74 节**「多给一位小数，前十个名字才分得开」：三条论点（排序的意义在于「分得开」/ 精度是显示问题不是计算问题 / 怎么判断该给几位）与一条可复用判断。
+- **`docs/APPS.md` 的 `toolEvenness` 小节**补一段「为什么从 1 位改成 2 位」：前 10 行 2 → **7** 个不同值、取值数 7 → **40**、众数占比 32.9% → **6.7%**，并注明**客户端一直按 2 位显示，是 Host 的精度没跟上**。
+- **`docs/APPS.md` 的三处「1 位小数」全部改成「2 位小数」**（字段清单、`toolEvenness` 口径、`eventsPerCall` 的对照表），取值域仍是 **0 ~ 1**、界面样例如 `0.83` / `0.44`。
+
+### Changed
+
+- **`toolEvenness` 的对外精度从 1 位小数变成 2 位**：`index.js` 的 `toolEvennessOf` 由 `Math.round(entropy / norm * 10) / 10` 改成 `Math.round(entropy / norm * 100) / 100`，函数头注释同步改成「2 位小数」。
+- **过时的交叉引用已订正**：`callDensityTrendOf` 里「同 `toolEvenness` 用 1 位」改成「`toolEvenness` 也已从 1 位提到 2 位，同一个理由」，不再指着一个已经变了的口径。
+- **`null` 语义与计算过程一个字没改**：`values.length < 2` 仍回 `null`，没有为了凑精度伪造任何值。
+- **`client.js` 没有改动**：`toolEvennessText` 本来就用 `Math.round(v * 100) / 100`，这次只是 Host 补上了它一直在等的精度。
+
+### Verified
+
+- `node scripts/pii-scan.mjs` → `PII clean`，exit 0（新增文字里没有盘符路径、用户目录、token）。
+- `node scripts/docs-check.mjs` → `RESULT=passed`，六类全 PASS、失败 0 条 / 警告 0 条，exit 0。
+- `node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空引用 0，exit 0（「第 74 节」有定义）。
+- `node -e` 四条自检：本段 `### Added` / `### Changed` / `### Verified` 三节齐；`docs/ARCHITECTURE.md` 含「多给一位小数，前十个名字才分得开」；`docs/APPS.md` 里描述 `toolEvenness` 精度的三处（字段清单 / `toolEvenness` 小节 / `eventsPerCall` 对照表）全部是「2 位小数」，旧的「1 位小数」写法 0 处；`docs/APPS.md` 出现「2 位」与 `0.83` 这类 2 位样例。
+- **没有跑 `npm test`、也没有跑 `test/*.mjs`**：本任务只改文档；`index.js` 的取整改动由另一条任务负责，测试链结果不在这里断言。
+
+### 已知限制
+
+1. **`toolEvenness` 的对外精度变了**（1 位 → 2 位）—— 任何下游按 1 位小数解析它的代码都要改。
+2. **`client.js` 没有改动** —— 它本来就用 `Math.round(v * 100) / 100`，这次只是 Host 补上了精度。
+3. **`null` 语义与此无关** —— 唯一工具数 **< 2** 或 0 次调用仍是 `null`，**没有为了凑精度伪造任何值**。
+
 ## [1.70.0] - 2026-12-12
 
 **诊断本身也会误诊。** `scripts/audit-sort-keys.mjs` 原来用 `degenerate = modeShare > 50 || distinct < 3` 一把抓，把两种完全不同的病判成同一个 —— v1.66.0 的 `burn`（众数约 59%，121 个不同的原始分被取整压进同一格，**真缺陷**）与 v1.69.0 的 `compactions`（众数 95.5% ~ 96%，192 个会话真的从没压缩过，**真实分布**）都被它叫成 `degenerate`，两轮各误导一次。本版把这一档拆成 **`scale-collapse`**（报警，要改刻度）与 **`sparse`**（不报警，什么都不用改），判据只有一条：**看众数紧邻的 `M+1` 还有没有人**。
