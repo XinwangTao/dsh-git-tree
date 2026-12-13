@@ -5558,6 +5558,82 @@ ok('跑完后本机 apps.json 与开跑前一致', hadUserConfig
   : !existsSync(CONFIG),
   hadUserConfig ? 'had user config' : 'no user config')
 
+/* ===== 工具结果行的 kind 闸门：真喂三种「会被整行丢掉」的 kind =====
+ * index.js:1752-1755 的注释写着「无 kind / 'tool' / 'tool-call' 会被整行丢掉」，并声称
+ * 「同一条断言在 test/apps-host.mjs 里也跑」。审计前**两处都没真喂过**这三种 kind：
+ * 上面那条 ok() 只断言产出节点的 kind === 'tool-result'，从不走丢弃路径。
+ * 闸门在 client.js:3827-3828 的兜底（`if (kind !== 'turn-max-tokens' && kind !== 'unknown') return;`）：
+ * 无 kind / 'tool' / 'tool-call' 都不匹配前面任何一个 kind 分支，落到这一行**整行被丢掉**；
+ * 'command' 能出一行但渲染成 xref，argsRaw 与 isError 全丢（只留 node.command/name）。
+ * 这里用 node:vm 把 client.js 当经典脚本跑起来真喂一遍（与 test/logic.mjs 435 同一条断言）：
+ * 放宽 3828 的判定时这条会红。正对照（tool-result 出 1 行）先立住，否则「0 行」可能只是用例写坏。 */
+{
+  const vmMod = await import('node:vm')
+  const kindStorage = new Map()
+  const kindWin = {
+    __ModuleLoader__: { load() {} },
+    matchMedia: () => ({ matches: false }),
+    innerWidth: 400,
+    innerHeight: 800,
+    localStorage: {
+      getItem: (k) => (kindStorage.has(k) ? kindStorage.get(k) : null),
+      setItem: (k, v) => { kindStorage.set(k, String(v)) },
+    },
+  }
+  const kindBox = {
+    window: kindWin,
+    navigator: { language: 'zh-CN' },
+    console,
+    setTimeout,
+    clearTimeout,
+    Date,
+    JSON,
+    Math,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Error,
+    RegExp,
+    Map,
+    Set,
+    Promise,
+    parseInt,
+    parseFloat,
+    isFinite,
+    isNaN,
+  }
+  kindBox.globalThis = kindBox
+  vmMod.createContext(kindBox)
+  vmMod.runInContext(readFileSync(CLIENT_JS, 'utf8'), kindBox, { filename: 'client.js' })
+  const KIND = kindWin.__DSH_GITTREE_DEBUG__
+  ok('kind 闸门：client.js 在 vm 沙箱里挂出 __DSH_GITTREE_DEBUG__.buildRelayTree',
+    Boolean(KIND && typeof KIND.buildRelayTree === 'function'))
+  const rowsForKind = (kind) => {
+    const node = { seq: 5, time: 1000, callId: 'c-5', name: 'read', argsRaw: '{"path":"a.txt"}', isError: true }
+    if (kind !== undefined) node.kind = kind
+    return KIND.buildRelayTree([node], [], []).rows
+  }
+  // 正对照：只有 'tool-result' 才出行，且 name / isError 原样带到行上
+  const kindOk = rowsForKind('tool-result')
+  ok('kind 闸门正对照：kind=tool-result 出 1 行，name / isError 原样带到行上',
+    kindOk.length === 1 && kindOk[0].name === 'read' && kindOk[0].isError === true,
+    JSON.stringify(kindOk.map((r) => [r.name, r.isError])))
+  // 三种「被整行丢掉」的 kind：无 kind / 'tool' / 'tool-call'
+  const KIND_DROPPED = [[undefined, '无 kind'], ['tool', "kind:'tool'"], ['tool-call', "kind:'tool-call'"]]
+  const kindDroppedCounts = KIND_DROPPED.map(([k]) => rowsForKind(k).length)
+  ok("kind 闸门：无 kind / 'tool' / 'tool-call' 三种 kind 都整行丢掉（rows 全是 0）",
+    kindDroppedCounts.every((n) => n === 0),
+    KIND_DROPPED.map(([, label], i) => label + '=' + kindDroppedCounts[i]).join(' '))
+  // 'command' 能出行，但走 xref 分支、丢掉 argsRaw 与 isError —— 与 tool-result 不是同一条路
+  const kindCmd = rowsForKind('command')
+  ok("kind 闸门：kind='command' 出 1 行但渲染成 xref，且丢掉 isError / argsRaw（与 tool-result 不是同一条路）",
+    kindCmd.length === 1 && kindCmd[0].glyph === 'xref' && kindCmd[0].isError === false
+    && kindCmd[0].detail === '',
+    JSON.stringify(kindCmd.map((r) => [r.glyph, r.isError, r.detail])))
+}
+
 console.log('')
 if (failures) {
   console.log(failures + ' 条断言失败')

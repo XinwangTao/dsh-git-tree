@@ -1166,7 +1166,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 432; /* 426 / 427 / 428 / 429 / 430 / 431 / 432（v1.96.0 边界补钉：60 秒/分两侧 + ratio 0.67 / 1.5 + successRate 0.7 + kinds 1 + count 3 + 两位数补零 10 + 空转 tokenRatio 0.7）+ 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增） */
+const EXTRA_TOTAL = 435; /* 426 / 427 / 428 / 429 / 430 / 431 / 432（v1.96.0 边界补钉：60 秒/分两侧 + ratio 0.67 / 1.5 + successRate 0.7 + kinds 1 + count 3 + 两位数补零 10 + 空转 tokenRatio 0.7）+ 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增）+ 433 / 434 / 435（v1.97.0 失效哨兵补钉：.gt-sessions-list:focus-visible 与 .gt-row:focus-visible 的「不占空间 + offset 负值」契约各自单独钉住（它们没有 all:unset，319–323 扫不到）+ 工具结果行 kind 闸门真喂无 kind / tool / tool-call 三种 kind 各自整行丢掉、command 走 xref 且丢 argsRaw/isError） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -8893,6 +8893,96 @@ testExtra('432 compactionEffectiveness 空转判定 tokenRatio 0.7 边界两侧'
   const at060 = X.compactionEffectiveness(starts, [1000, 1000, 1000, 600, 600, 600], rhythm);
   assert.equal(at060.tokenRatio, 0.6, '收益比只有一位小数：0.6 是 0.7 的下一档');
   assert.equal(at060.verdict, 'churning', '0.6 < 0.7 且在加速 → 空转');
+});
+
+
+/* ===== 失效哨兵补钉：两条 :focus-visible 规则此前零断言（v1.97.0 审计）=====
+ * 这两条规则**不**经过 all:unset，所以 319–323 的扫描集合（allUnsetClasses()）里根本没有它们：
+ *   · .gt-sessions-list —— 只有 flex/overflow/padding/container-type，没有 all:unset；
+ *   · .gt-row          —— 绝对定位 + 固定 height:26px + padding-right:8px，也没有 all:unset。
+ * 而 client.js:4749-4752 的注释却声称「test 323 是这条的哨兵」。隔离副本实测四种变异
+ * （删 outline-offset:-2px / 改 :2px / 加 padding:2px / 整条规则删除）全部 PASS 432/432
+ * —— 注释是假哨兵。323 的 ALLOW 白名单本身没错，缺口在「被扫的集合」不含这两个类。
+ * 修法（二选一里选第二种）：**不**把这两个类塞进 allUnsetClasses()（那会改掉 319 的语义，
+ * 而且这两个类本来就没有 all:unset，塞进去等于撒谎），改为对这两条规则单独钉同一套契约。
+ */
+function assertNonLayoutFocusRing(selector) {
+  const ALLOW = ['outline', 'outline-width', 'outline-style', 'outline-color', 'outline-offset', 'box-shadow'];
+  const bodies = cssRuleBodies(selector);
+  assert.ok(bodies.length >= 1,
+    selector + ' 规则不存在 —— 键盘焦点完全不可见（整条规则被删这里就红）');
+  bodies.forEach((body) => {
+    const decls = body.split(';').map((d) => d.trim()).filter(Boolean);
+    assert.ok(decls.length >= 2,
+      selector + ' 至少要有「环可见」+「offset 负值」两条声明（少一条就是被改瘦了）: ' + body.trim());
+    decls.forEach((d) => {
+      const prop = d.split(':')[0].trim().toLowerCase();
+      assert.ok(ALLOW.indexOf(prop) >= 0,
+        selector + ' 用了占空间的属性 ' + prop + '（聚焦时元素会变形/挤动相邻元素）: ' + d);
+    });
+    // 环必须真的看得见：outline 有宽度，或 box-shadow 非 none
+    const hasOutline = /(?:^|;|\s)outline\s*:\s*\d+(?:\.\d+)?px\s+(?:solid|dashed|dotted|double)\b/.test(body)
+      || /(?:^|;|\s)outline-width\s*:\s*[1-9]/.test(body);
+    const hasShadow = /(?:^|;|\s)box-shadow\s*:\s*(?!none\b)\S/.test(body);
+    assert.ok(hasOutline || hasShadow,
+      selector + ' 既没有带宽度 > 0 的 outline，也没有 box-shadow —— 环等于不存在: ' + body.trim());
+    // 颜色必须走 --dsw- 变量：深浅主题下硬编码颜色必有一边看不清
+    assert.ok(/var\(--dsw-[A-Za-z0-9-]+/.test(body),
+      selector + ' 的焦点环没走 --dsw- 变量（硬编码颜色在深浅主题下必有一边看不清）: ' + body.trim());
+    // offset 必须取负值：环画在盒内，不撑破相邻元素、不引出滚动条
+    const off = /(?:^|;|\s)outline-offset\s*:\s*(-?\d+(?:\.\d+)?)(?:px)?\s*(?:;|$)/.exec(body);
+    assert.ok(off, selector + ' 没有 outline-offset —— 焦点环会画到盒外（删掉 outline-offset 这里就红）: ' + body.trim());
+    assert.ok(parseFloat(off[1]) < 0,
+      selector + ' 的 outline-offset 必须取负值（环画在盒内，不挤动任何一行），实际 ' + off[1] + 'px（改成正值这里就红）');
+  });
+}
+
+/* 433 .gt-sessions-list:focus-visible（client.js:4751）—— 列表本体有 padding:2px 0（4748），
+ * 焦点规则里再加 padding / 改 width 会把行挤动；offset 取正数则环画到盒外、卖进滚动条。 */
+testExtra('433 .gt-sessions-list:focus-visible 只改不占空间的属性，outline-offset 为负', () => {
+  assertNonLayoutFocusRing('.gt-sessions-list:focus-visible');
+});
+
+/* 434 .gt-row:focus-visible（client.js:4576）—— 审计顺带发现的同类缺口（**没有**哨兵注释）。
+ * 行是绝对定位 + 固定 height:26px + padding-right:8px（4572）：焦点规则里加 padding 会把
+ * 26px 的行撑开、与相邻行错位；改 width/margin 同理。 */
+testExtra('434 .gt-row:focus-visible 只改不占空间的属性，outline-offset 为负', () => {
+  assertNonLayoutFocusRing('.gt-row:focus-visible');
+});
+
+/* 435 工具结果行的 kind 闸门：node.kind 必须**正好**是 'tool-result'。
+ * 闸门在 client.js:3827-3828 的兜底（`if (kind !== 'turn-max-tokens' && kind !== 'unknown') return;`）：
+ * 无 kind / 'tool' / 'tool-call' 都不匹配前面任何一个 kind 分支（3607 的 'tool-result'、3704 的
+ * 'user'、3722 的 'assistant'、3779 的 'turn-end'、3818 的 'command' …），落到这一行**整行被丢掉**；
+ * 'command' 能出一行但渲染成 xref，argsRaw 与 isError 全丢（只留 node.command/name）。
+ * index.js:1752-1755 的注释就是这么写的（「无 kind / tool / tool-call 会被整行丢掉」），
+ * 而审计前**没有任何用例真喂过这三种 kind**（grep 只命中注释本身）。放宽 3828 的判定时
+ * logic 432/432 + apps-host 534 ok 全绿 —— 所以这里真喂一遍。
+ * 正对照（kind:'tool-result' 出 1 行）必须先立住，否则「0 行」也可能只是用例自己写坏了。 */
+testExtra('435 工具结果行的 kind 闸门：无 kind / tool / tool-call 整行丢掉，tool-result 出 1 行', () => {
+  const mk = (kind) => {
+    const node = { seq: 5, time: 1000, callId: 'c-5', name: 'read', argsRaw: '{"path":"a.txt"}', isError: true };
+    if (kind !== undefined) node.kind = kind;
+    return node;
+  };
+  const rowsFor = (kind) => X.buildRelayTree([mk(kind)], [], []).rows;
+  // 正对照：只有 'tool-result' 才出行，且 argsRaw / isError 必须原样带到行上
+  const hit = rowsFor('tool-result');
+  assert.equal(hit.length, 1, 'kind:tool-result 必须出 1 行（正对照不成立 = 本用例写坏了）');
+  assert.equal(hit[0].name, 'read');
+  assert.strictEqual(hit[0].isError, true, 'isError 必须原样带到行上（丢了说明配对路径被改坏）');
+  // 三种「被整行丢掉」的 kind
+  [[undefined, '无 kind'], ['tool', "kind:'tool'"], ['tool-call', "kind:'tool-call'"]].forEach(([k, label]) => {
+    assert.equal(rowsFor(k).length, 0,
+      label + ' 必须整行丢掉（放宽 client.js:3828 的 kind 判定这里就红）');
+  });
+  // 'command' 能出行，但走的是 xref 分支、丢掉 argsRaw 与 isError —— 与 tool-result 不是同一条路
+  const cmd = rowsFor('command');
+  assert.equal(cmd.length, 1, "kind:'command' 能出 1 行");
+  assert.equal(cmd[0].glyph, 'xref', "kind:'command' 必须走 xref 分支");
+  assert.notEqual(cmd[0].glyph, hit[0].glyph, 'command 与 tool-result 的 glyph 必须不同（否则两种 kind 无法从行上区分）');
+  assert.strictEqual(cmd[0].isError, false, "kind:'command' 丢掉 isError（恒 false）");
+  assert.equal(cmd[0].detail, '', "kind:'command' 丢掉 argsRaw（detail 取 node.command/message，不取 argsRaw）");
 });
 
 if (extraFailures.length) {
