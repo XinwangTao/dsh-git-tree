@@ -23,16 +23,34 @@
 // 退出码：0 = 所有候选都通过（或输入为空）；1 = 有候选被驳回（这是结论为否，不是程序出错）；
 //         2 = 输入文件不存在 / JSON 坏了 / 形状不对 / 参数错误。
 //
-// 输入形状：
+// 7) **单口径输入不给结论（exit 2）** —— 这是本文件最重要的一条防线。
+//    G2 的 rho 取决于「你数了谁」：连续两版各在一个方向上出过假阴性
+//    （v1.102 某指标 全量 0.724 通过 / 其他窗口 0.839 翻脸；v1.103 stepP90Ms 窗口 0.6726 通过 /
+//    全量 0.8066 翻脸）。本脚本是**判定入口**，不是测量入口（测量入口是 scripts/audit-sort-keys.mjs），
+//    所以它要求输入里 >= 2 个口径（lens），每个口径各跑一遍五道门槛，**任一否决即整体否决**；
+//    只有 1 个口径时一个 PASS / REJECT 都不打印、直接 exit 2。
+//    G2 的 SKIP（没给参照值 / 参照值算不出 rho）在双口径下也按「没查冗余」处理 → INSUFFICIENT，
+//    因为它正是这条判定存在的理由：不能把「没查」当「通过」。
+//
+// 输入形状（双口径，本版起是**唯一**能被判定的形状）：
 //   {
-//     "published": ["burn", "records"],           // 已发布指标名（可选）
-//     "publishedValues": { "burn": [12, 30] },    // 参照值，长度须与候选 values 一致（可选）
-//     "candidates": [{ "name": "x", "values": [0, 0.5, null],
-//                      "denominator": [1, 2, null],     // denominator 可选，长度必须一致
-//                      "sizes": [40, 900, null],        // sizes 可选：每条的规模量，G5 用它排序切段
-//                      "sizesKind": "content",          // 切段量种类：content（默认）/ external
-//                      "sizesName": "records" }]        // 切段量叫什么（可选，只进报告）
+//     "published": ["burn"],                              // 已发布指标名（可选）
+//     "lenses": {                                         // >= 2 个口径，每个口径自带一份参照值
+//       "window": { "publishedValues": { "burn": [12, 30, ...] } },
+//       "full":   { "publishedValues": { "burn": [12, 30, ...] } }
+//     },
+//     "candidates": [{
+//       "name": "x",
+//       "values": { "window": [0, 0.5, null], "full": [0, 0.4, null] },   // 每个口径一份，长度按该口径的参照值
+//       "denominator": { "window": [1, 2, null], "full": [1, 2, null] },  // 可选；也可单口径给数组
+//       "sizes": { "window": [40, 900, null], "full": [40, 900, null] },  // 可选：G5 的切段量
+//       "sizesKind": "content",                            // 不分口径：两个口径必须同一套测法
+//       "sizesName": "records"
+//     }]
 //   }
+//
+// 老的单口径形状（values 是数组、没有 lenses）仍然能**解析**，但主入口会拒绝判定并 exit 2；
+// 它存在的意义只剩「让 --self-test 与历史输入能读到一份明确的拒绝」，而不是静默按单口径通过。
 // sizesKind：content = records / bytes / toolCalls 这类内容规模（masked 可报警）；
 //            external = mtime 这类纯外部量 → G5 verdict 恒为 inapplicable（不否决）。
 // 相关一律用 tie-aware Spearman（并列取平均秩，再算 Pearson）；null 成对剔除，绝不当 0。
@@ -190,6 +208,52 @@ function assertFiniteOrNull(v, where) {
   throw new InputError(where + " 必须是数字或 null（拿到 " + JSON.stringify(v) + "）");
 }
 
+/** 老输入（没有 lenses）被当成这个口径：它必须被主入口**拒绝**，而不是悄悄按单口径出一个 PASS。 */
+const LEGACY_LENS = "single";
+
+/** 校验一个口径的 publishedValues，返回参照数组（[{ name, series | null }]）。 */
+function parseRefs(published, publishedValues, where) {
+  if (publishedValues === null || typeof publishedValues !== "object" || Array.isArray(publishedValues)) {
+    throw new InputError(where + " 必须是对象（指标名 -> 数组）");
+  }
+  const refs = [];
+  const refNames = [...published, ...Object.keys(publishedValues)];
+  for (const name of new Set(refNames)) {
+    const series = publishedValues[name];
+    if (series === undefined) { refs.push({ name, series: null }); continue; }
+    if (!Array.isArray(series)) throw new InputError(where + "." + name + " 必须是数组");
+    refs.push({
+      name,
+      series: series.map((v, i) => assertFiniteOrNull(v, where + "." + name + "[" + i + "]")),
+    });
+  }
+  return refs;
+}
+
+/** 一个观测数组：允许 null，不允许别的。 */
+function seriesArray(raw, where) {
+  if (!Array.isArray(raw)) throw new InputError(where + " 必须是数组");
+  return raw.map((v, i) => assertFiniteOrNull(v, where + "[" + i + "]"));
+}
+
+/** 取某个口径的一份数组字段（denominator / sizes）：
+ *  双口径时字段本身是「口径 -> 数组」，单口径时就是数组。返回 null（没给）或已校验的数组。 */
+function lensArrayField(raw, lens, dual, where, lensNames) {
+  if (raw === undefined || raw === null) return null;
+  if (!dual) return seriesArray(raw, where);
+  /* 数组 = 所有口径共用同一份（长度随后按各自 values 校验：两个口径样本数不同会自然报错，
+   *  不在这里猜「该用谁的」）。 */
+  if (Array.isArray(raw)) return seriesArray(raw, where);
+  if (typeof raw !== "object") {
+    throw new InputError(where + " 双口径下必须是对象（口径 -> 数组）或数组：" + lensNames.join(" / "));
+  }
+  for (const key of Object.keys(raw)) {
+    if (!lensNames.includes(key)) throw new InputError(where + " 里有未在 lenses 声明的口径 " + JSON.stringify(key));
+  }
+  if (raw[lens] === undefined) return null;
+  return seriesArray(raw[lens], where + "." + lens);
+}
+
 function normalizeInput(raw) {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new InputError("输入顶层必须是一个对象");
@@ -198,55 +262,59 @@ function normalizeInput(raw) {
   if (!Array.isArray(published) || published.some((n) => typeof n !== "string" || !n)) {
     throw new InputError("published 必须是字符串数组");
   }
-  const publishedValues = raw.publishedValues === undefined ? {} : raw.publishedValues;
-  if (publishedValues === null || typeof publishedValues !== "object" || Array.isArray(publishedValues)) {
-    throw new InputError("publishedValues 必须是对象（指标名 -> 数组）");
-  }
   const candidates = raw.candidates;
   if (!Array.isArray(candidates)) throw new InputError("candidates 必须是数组");
 
-  const refs = [];
-  const refNames = [...published, ...Object.keys(publishedValues)];
-  for (const name of new Set(refNames)) {
-    const series = publishedValues[name];
-    if (series === undefined) { refs.push({ name, series: null }); continue; }
-    if (!Array.isArray(series)) throw new InputError("publishedValues." + name + " 必须是数组");
-    refs.push({
-      name,
-      series: series.map((v, i) => assertFiniteOrNull(v, "publishedValues." + name + "[" + i + "]")),
-    });
+  /* ---- 口径集合 ----
+   * 有顶层 lenses = 双口径（判据只对 >= 2 个口径有意义），每个口径自带一份参照值；
+   * 没有 = 老的单口径输入，口径名记成 LEGACY_LENS —— 主入口据此**拒绝判定**（见 main）。
+   * 为什么口径在这里就拆开：G2 的 rho 是在「样本集」上算的，两个口径的样本不同，
+   * 参照值与候选值都必须各有一份，否则第二个口径是拿 A 的候选去对 B 的参照。 */
+  const dual = raw.lenses !== undefined && raw.lenses !== null;
+  const lensNames = [];
+  const refsByLens = {};
+  if (dual) {
+    if (typeof raw.lenses !== "object" || Array.isArray(raw.lenses)) {
+      throw new InputError("lenses 必须是对象（口径名 -> { publishedValues }）");
+    }
+    if (raw.publishedValues !== undefined && raw.publishedValues !== null) {
+      throw new InputError("双口径输入请把参照值放进 lenses.<口径>.publishedValues；顶层 publishedValues 只属于单口径老形状");
+    }
+    for (const name of Object.keys(raw.lenses)) {
+      if (!name) throw new InputError("lenses 的口径名不能是空串");
+      const conf = raw.lenses[name];
+      if (conf === null || typeof conf !== "object" || Array.isArray(conf)) {
+        throw new InputError("lenses." + name + " 必须是对象");
+      }
+      lensNames.push(name);
+      refsByLens[name] = parseRefs(
+        published,
+        conf.publishedValues === undefined ? {} : conf.publishedValues,
+        "lenses." + name + ".publishedValues"
+      );
+    }
+    if (lensNames.length === 0) throw new InputError("lenses 里一个口径都没有");
+  } else {
+    lensNames.push(LEGACY_LENS);
+    refsByLens[LEGACY_LENS] = parseRefs(
+      published,
+      raw.publishedValues === undefined ? {} : raw.publishedValues,
+      "publishedValues"
+    );
   }
 
-  const parsed = candidates.map((c, ci) => {
+  const viewsByLens = {};
+  for (const lens of lensNames) viewsByLens[lens] = [];
+  const missingByCandidate = []; // [{ index, name, missing: [口径...] }]：缺口径 = 不给结论
+
+  candidates.forEach((c, ci) => {
     if (c === null || typeof c !== "object" || Array.isArray(c)) {
       throw new InputError("candidates[" + ci + "] 必须是对象");
     }
     if (typeof c.name !== "string" || !c.name) throw new InputError("candidates[" + ci + "].name 必须是非空字符串");
     const label = c.name;
-    if (!Array.isArray(c.values)) throw new InputError(label + ".values 必须是数组");
-    const values = c.values.map((v, i) => assertFiniteOrNull(v, label + ".values[" + i + "]"));
-    let denominator = null;
-    if (c.denominator !== undefined && c.denominator !== null) {
-      if (!Array.isArray(c.denominator)) throw new InputError(label + ".denominator 必须是数组");
-      if (c.denominator.length !== values.length) {
-        throw new InputError(label + ".denominator 长度 " + c.denominator.length + " 与 values 长度 " + values.length + " 不一致");
-      }
-      denominator = c.denominator.map((v, i) => assertFiniteOrNull(v, label + ".denominator[" + i + "]"));
-    }
-    /* sizes 可选：与 values 等长，代表每条样本的规模量（records / bytes …）。
-     * 只接受有限数字或 null —— null 表示这条的规模不知道，G5 会把它排到段尾，
-     * 绝不猜成 0（猜 0 会让它插到最"小"那一段，等于伪造分层）。 */
-    let sizes = null;
-    if (c.sizes !== undefined && c.sizes !== null) {
-      if (!Array.isArray(c.sizes)) throw new InputError(label + ".sizes 必须是数组");
-      if (c.sizes.length !== values.length) {
-        throw new InputError(label + ".sizes 长度 " + c.sizes.length + " 与 values 长度 " + values.length + " 不一致");
-      }
-      sizes = c.sizes.map((v, i) => assertFiniteOrNull(v, label + ".sizes[" + i + "]"));
-    }
-    /* sizesKind 可选，默认 content（向后兼容：老输入不带这个键）。
-     * external = mtime 这类纯外部量，G5 对它一律判 inapplicable —— 结论依赖切段量种类，
-     * 所以这个键决定的是「能不能用这些段判退化」，不是格式偏好。 */
+    /* sizesKind / sizesName 描述「这个指标怎么测」，**不分口径**：两个口径必须是同一套测法，
+     * 否则两个 rho 不可比 —— 那不是双口径，是两个指标。 */
     let sizesKind = "content";
     if (c.sizesKind !== undefined && c.sizesKind !== null) {
       if (typeof c.sizesKind !== "string" || !G5_SIZES_KINDS.has(c.sizesKind)) {
@@ -256,8 +324,6 @@ function normalizeInput(raw) {
       }
       sizesKind = c.sizesKind;
     }
-    /* sizesName 可选：切段量叫什么（records / bytes / mtime …）。只进报告，不参与判定 ——
-     * 但报告必须带上它：G5 的结论完全取决于你按什么切段，不写切段量的 rho 等于没报。 */
     let sizesName = null;
     if (c.sizesName !== undefined && c.sizesName !== null) {
       if (typeof c.sizesName !== "string" || !c.sizesName) {
@@ -265,21 +331,80 @@ function normalizeInput(raw) {
       }
       sizesName = c.sizesName;
     }
-    return { name: label, values, denominator, sizes, sizesKind, sizesName };
-  });
 
-  for (const ref of refs) {
-    if (ref.series === null) continue;
-    for (const cand of parsed) {
-      if (ref.series.length !== cand.values.length) {
+    const valuesByLens = {};
+    const missing = [];
+    if (dual) {
+      if (c.values === null || typeof c.values !== "object" || Array.isArray(c.values)) {
         throw new InputError(
-          "参照值 publishedValues." + ref.name + " 长度 " + ref.series.length +
-          " 与候选 " + cand.name + ".values 长度 " + cand.values.length + " 不一致"
+          label + ".values 必须是对象（口径 -> 数组）：双口径输入要给「" + lensNames.join(" / ") + "」每个口径各一份"
         );
       }
+      for (const key of Object.keys(c.values)) {
+        if (!lensNames.includes(key)) {
+          throw new InputError(label + ".values 里有未在 lenses 声明的口径 " + JSON.stringify(key));
+        }
+      }
+      for (const lens of lensNames) {
+        if (c.values[lens] === undefined) { missing.push(lens); continue; }
+        valuesByLens[lens] = seriesArray(c.values[lens], label + ".values." + lens);
+      }
+    } else {
+      if (c.values !== null && typeof c.values === "object" && !Array.isArray(c.values)) {
+        throw new InputError(
+          label + ".values 是对象（口径 -> 数组），但顶层没有 lenses：请声明 lenses 与每个口径的 publishedValues"
+        );
+      }
+      valuesByLens[LEGACY_LENS] = seriesArray(c.values, label + ".values");
     }
-  }
-  return { refs, candidates: parsed };
+    /* 缺口径：这个候选一条结论都不给 —— 不是「单口径通过」，是「判不了」。 */
+    if (missing.length > 0) {
+      missingByCandidate.push({ index: ci, name: label, missing });
+      return;
+    }
+    for (const lens of lensNames) {
+      const values = valuesByLens[lens];
+      const denominator = lensArrayField(c.denominator, lens, dual, label + ".denominator", lensNames);
+      if (denominator !== null && denominator.length !== values.length) {
+        throw new InputError(
+          label + ".denominator" + (dual ? "." + lens : "") + " 长度 " + denominator.length +
+          " 与 values 长度 " + values.length + " 不一致"
+        );
+      }
+      const sizes = lensArrayField(c.sizes, lens, dual, label + ".sizes", lensNames);
+      if (sizes !== null && sizes.length !== values.length) {
+        throw new InputError(
+          label + ".sizes" + (dual ? "." + lens : "") + " 长度 " + sizes.length +
+          " 与 values 长度 " + values.length + " 不一致"
+        );
+      }
+      for (const ref of refsByLens[lens]) {
+        if (ref.series === null) continue;
+        if (ref.series.length !== values.length) {
+          throw new InputError(
+            "参照值 " + (dual ? "lenses." + lens + ".publishedValues." : "publishedValues.") + ref.name +
+            " 长度 " + ref.series.length + " 与候选 " + label + (dual ? ".values." + lens : ".values") +
+            " 长度 " + values.length + " 不一致"
+          );
+        }
+      }
+      /* index = 候选在**输入数组里的原始位置**：主口径那列视图因此能按名字/位置回到原候选，
+       *  缺某个口径的候选不会把后面的编号挤乱。 */
+      viewsByLens[lens].push({ name: label, lens, index: ci, values, denominator, sizes, sizesKind, sizesName });
+    }
+  });
+
+  const refs = refsByLens[lensNames[0]];
+  return {
+    dual,
+    lenses: lensNames,
+    refs,
+    refsByLens,
+    /* candidates = 主口径那一列视图：老调用方（--self-test 的 reviewCandidate(cand, refs)）照旧能用。 */
+    candidates: viewsByLens[lensNames[0]],
+    viewsByLens,
+    missingByCandidate,
+  };
 }
 
 /* ---------- 四道门槛（各自独立判定，互不短路） ---------- */
@@ -609,15 +734,52 @@ function reviewCandidate(cand, refs) {
   return { name: cand.name, gates, verdict: reasons.length > 0 ? "REJECT" : "PASS", reasons };
 }
 
+/**
+ * 双口径审查：**每个口径各跑一遍五道门槛，任一档否决即整体否决**。
+ *
+ * 为什么不是只把 G2 算两遍：G2 是「共线」这一条判据，但同一个「数了谁」的问题也适用于
+ * G1（取值数）/ G3（分母污染）/ G4（假零）/ G5（跨段稳定性）—— 它们的 rho 都是在同一个
+ * 样本集上算的。只双算 G2、其余单算，等于只修了一半，而输出会让人以为整条结论都是双口径的。
+ *
+ * G2 的 SKIP 在双口径下**不算通过**：SKIP 的语义是「没查冗余」，而这条判据存在的全部意义
+ * 就是查冗余。单口径老形状里 SKIP 仍按 PASS 读（历史口径不变），双口径里它必须是 insufficient
+ * —— 否则「少给一份参照值」就能让一个候选静默通过，那正是本版要堵的洞。
+ */
+function reviewCandidateDual(primaryView, lenses, viewsByLens, refsByLens, index) {
+  const lensReviews = [];
+  const reasons = [];
+  let insufficient = null;
+  for (const lens of lenses) {
+    const view = viewsByLens[lens][index];
+    const rev = reviewCandidate(view, refsByLens[lens]);
+    lensReviews.push({ lens, gates: rev.gates, verdict: rev.verdict, reasons: rev.reasons });
+    if (rev.verdict === "REJECT") {
+      for (const g of rev.gates.filter((gate) => BLOCKING_STATUS.has(gate.status))) {
+        reasons.push("[" + lens + "] " + g.id + " " + (g.reason ? g.reason : g.detail));
+      }
+      continue;
+    }
+    const skip = rev.gates.find((g) => g.id === "G2" && g.status === "SKIP");
+    if (skip && insufficient === null) {
+      insufficient = "[" + lens + "] G2 SKIP：" + skip.detail + " —— 没查冗余不能当通过";
+    }
+  }
+  const verdict = reasons.length > 0 ? "REJECT" : (insufficient !== null ? "INSUFFICIENT" : "PASS");
+  return { name: primaryView.name, verdict, reasons, lensReviews, insufficient };
+}
+
 /* ---------- 输出 ---------- */
 
 const displayWidth = (s) => [...s].reduce((w, ch) => w + (ch.codePointAt(0) > 0x2e7f ? 2 : 1), 0);
 const padRight = (s, w) => s + " ".repeat(Math.max(0, w - displayWidth(s)));
 
-function gateLine(g) {
+function gateLine(g, lens) {
   // 状态列按最长结论定宽（insufficient / inapplicable 都是 12 字），再接一个空格再写 detail ——
-  // 少了这个空格，正好 12 字的状态会与 detail 粘成 "inapplicable切段量"。G1–G4 的状态与 detail 文本一个字都没改。
-  return "    " + padRight(g.id, 3) + " " + padRight(g.status, 12) + " " + g.detail;
+  // 少了这个空格，正好 12 字的状态会与 detail 粘成 "inapplicable切段量"。
+  // 双口径时在 G1..G5 之后插一列**口径名**：只说「G2 REJECT」看不出是哪个口径驳回的。
+  // 不传 lens（单口径老路径）时输出与历史逐字一致。
+  const head = "    " + padRight(g.id, 3) + " " + (lens === undefined ? "" : padRight(lens, 10) + " ");
+  return head + padRight(g.status, 12) + " " + g.detail;
 }
 
 function report(input, reviews, label) {
@@ -627,10 +789,21 @@ function report(input, reviews, label) {
   lines.push("  输入 " + label);
   const refNames = input.refs.map((r) => (Array.isArray(r.series) ? r.name : r.name + "(无参照值)"));
   lines.push("  已发布参照 " + (refNames.length === 0 ? "（无）" : refNames.join(", ")));
+  lines.push("  口径 " + input.lenses.join(" / ") +
+    (input.dual ? "（每个口径各算一遍五道门槛，任一否决即整体否决）" : "（单口径：不判定）"));
   lines.push("");
   if (reviews.length === 0) lines.push("  （没有候选）");
   reviews.forEach((rev, i) => {
-    const cand = input.candidates[i];
+    /* 缺某个口径的候选没有视图（normalizeInput 不给它建），必须也能渲染 —— 它同样占一个编号，
+     * 而且它的结论是 INSUFFICIENT（不给 PASS / REJECT），不能悄悄从报告里消失。 */
+    const cand = input.candidates.find((view) => view.name === rev.name);
+    if (!cand) {
+      lines.push("[" + (i + 1) + "] " + rev.name);
+      lines.push("    值   （口径不齐：这个候选没有可用的视图）");
+      lines.push("    => INSUFFICIENT（" + (rev.insufficient || "口径不齐，不予结论") + "）");
+      lines.push("");
+      return;
+    }
     const present = cand.values.filter((v) => v !== null);
     const den = cand.denominator ? cand.denominator.filter((v) => v !== null).sort((a, b) => a - b) : null;
     lines.push("[" + (i + 1) + "] " + rev.name);
@@ -647,18 +820,34 @@ function report(input, reviews, label) {
       ? "    规模 非 null " + size.length + " 条，最小 " + size[0] + "，median " + quantile(size, 0.5) +
         "，最大 " + size[size.length - 1] + "（G5 切段量 " + segLabel + "，升序切三段）"
       : "    规模 （未给 sizes：G5 按数组顺序切三段并注明 assumed-order；切段量 " + segLabel + "）");
-    for (const g of rev.gates) lines.push(gateLine(g));
+    if (Array.isArray(rev.lensReviews) && rev.lensReviews.length > 0) {
+      /* 逐口径成块：同一道门槛在两个口径上的结论可能相反（正是本版存在的理由），
+       * 并排混排会让人把 A 口径的 rho 与 B 口径的阈值对起来看。 */
+      for (const lr of rev.lensReviews) {
+        lines.push("  口径 " + lr.lens + " => " + lr.verdict);
+        for (const g of lr.gates) lines.push(gateLine(g, lr.lens));
+      }
+      if (rev.insufficient) lines.push("    · " + rev.insufficient);
+    } else {
+      for (const g of rev.gates) lines.push(gateLine(g));
+    }
     lines.push("    => " + rev.verdict +
-      (rev.reasons.length ? "（" + rev.reasons.join("；") + "）" : "（五道门槛未发现该驳回的问题）"));
+      (rev.verdict === "INSUFFICIENT"
+        ? "（" + (rev.insufficient || "口径不齐") + "；不给结论，退出码 2）"
+        : (rev.reasons.length ? "（" + rev.reasons.join("；") + "）" : "（五道门槛未发现该驳回的问题）")));
     lines.push("");
   });
   const pass = reviews.filter((r) => r.verdict === "PASS").length;
-  const reject = reviews.length - pass;
+  const reject = reviews.filter((r) => r.verdict === "REJECT").length;
+  const insufficient = reviews.length - pass - reject;
   if (reviews.length === 0) {
     lines.push("汇总：0 条候选 | PASS 0 | REJECT 0 | 审查结论：输入为空，按约定视作通过（exit 0）");
   } else {
-    lines.push("汇总：" + reviews.length + " 条候选 | PASS " + pass + " | REJECT " + reject + " | 审查结论：" +
-      (reject === 0 ? "全部通过（exit 0）" : "有 " + reject + " 条被驳回（exit 1）"));
+    lines.push("汇总：" + reviews.length + " 条候选（口径 " + input.lenses.join(" / ") + "）| PASS " + pass +
+      " | REJECT " + reject + (insufficient > 0 ? " | INSUFFICIENT " + insufficient : "") + " | 审查结论：" +
+      (insufficient > 0
+        ? "有 " + insufficient + " 条口径不齐 / 没查冗余，不给结论（exit 2）"
+        : (reject === 0 ? "全部通过（exit 0）" : "有 " + reject + " 条被驳回（exit 1）")));
   }
   return lines.join("\n");
 }
@@ -1055,18 +1244,32 @@ function printHelp() {
     "               unstable 与 insufficient 否决；observe / inapplicable 不否决。",
     "               报告里逐条写出切段量（sizesName）与种类（sizesKind）—— 结论依赖它们。",
     "",
-    "输入形状：",
-    '  { "published": ["burn"], "publishedValues": { "burn": [12, 30] },',
-    '    "candidates": [{ "name": "x", "values": [0, 0.5, null], "denominator": [1, 2, null],',
-    '                     "sizes": [40, 900, null],',
+    "口径（lens）：输入必须 >= 2 个口径，否则**不给结论**（exit 2）。",
+    "  G2 的 |rho| 取决于「数了谁」，连续两版各在一个方向上出过假阴性：",
+    "    v1.102 某指标    全量 0.724（通过）/ 200 窗口 0.839（翻脸）",
+    "    v1.103 stepP90Ms 窗口 0.6726（通过）/ 全量 0.8066（翻脸）",
+    "  每个口径各跑一遍五道门槛，**任一否决即整体否决**；报告里逐口径写清是谁驳回的。",
+    "  G2 在某个口径上 SKIP（没给参照值 / 算不出 rho）= 没查冗余 → INSUFFICIENT，不算通过。",
+    "",
+    "输入形状（双口径）：",
+    '  { "published": ["burn"],',
+    '    "lenses": {',
+    '      "window": { "publishedValues": { "burn": [12, 30, ...] } },',
+    '      "full":   { "publishedValues": { "burn": [12, 30, ...] } } },',
+    '    "candidates": [{ "name": "x",',
+    '                     "values": { "window": [0, 0.5, null], "full": [0, 0.4, null] },',
+    '                     "denominator": { "window": [1, 2, null], "full": [1, 2, null] },',
+    '                     "sizes": { "window": [40, 900, null], "full": [40, 900, null] },',
     '                     "sizesKind": "content",',
     '                     "sizesName": "records" }] }',
     "  values 与 denominator 的 null 成对剔除；相关一律 tie-aware Spearman（并列取平均秩）。",
-    "  sizes 可选：与 values 等长，每条样本的规模量（records / bytes …）。null = 规模未知，排在段尾。",
+    "  denominator / sizes 可整份给数组（两个口径共用）或逐口径给对象；null = 规模未知，排在段尾。",
     "  sizesKind 可选：content（默认，records / bytes / toolCalls 这类内容量）/ external（mtime 这类纯外部量）。",
     "  sizesName 可选：切段量叫什么（records / mtime …），只进报告 —— G5 的结论依赖它。",
+    "  老的单口径形状（values 是数组、没有 lenses）仍能解析，但主入口**拒绝判定**并 exit 2。",
     "",
-    "退出码：0 全部通过（或输入为空）；1 有候选被驳回（结论为否，不是出错）；2 输入/参数错误。",
+    "退出码：0 全部通过（或输入为空）；1 有候选被驳回（结论为否，不是出错）；",
+    "        2 输入/参数错误，或口径不足 / 缺口径（不给结论）。",
   ].join("\n"));
 }
 
@@ -1115,8 +1318,51 @@ function main(argv) {
     }
     const path = resolve(inputPath);
     const input = loadInputFile(path);
-    const reviews = input.candidates.map((cand) => reviewCandidate(cand, input.refs));
+
+    /* 没有候选 = 没有判定要给：沿用既有约定「输入为空视作通过」（exit 0）。
+     * 双口径强制针对的是**判定**本身，空输入里一个判定都没有。 */
+    if (input.candidates.length === 0 && input.missingByCandidate.length === 0) {
+      console.log(report(input, [], path));
+      return 0;
+    }
+
+    /* ---- 单口径输入：拒绝判定，exit 2 ----
+     * 这是唯一真正能强制的地方：audit 是**测量**入口（可以只跑一个口径），本脚本是**判定**入口。
+     * 只给一个口径时**一个 PASS / REJECT 都不打印** —— 那会是一条无法复核的结论。 */
+    if (!input.dual || input.lenses.length < 2) {
+      console.error("拒绝判定：输入只有一个口径（" + input.lenses.join(" / ") + "）。");
+      console.error("「与已发布指标 |rho| > " + G2_MAX_ABS_RHO + " 即驳回」这条判据取决于**数了谁** —— 连续两版各在一个方向上出过假阴性：");
+      console.error("  v1.102 某指标    全量 0.724（通过）/ 200 窗口 0.839（翻脸）");
+      console.error("  v1.103 stepP90Ms 窗口 0.6726（通过）/ 全量 0.8066（翻脸）");
+      console.error("本脚本要求 >= 2 个口径：单口径**不给任何 PASS / REJECT 结论**，退出码 2。");
+      console.error("输入形状：");
+      console.error('  { "lenses": { "window": { "publishedValues": { "burn": [..] } },');
+      console.error('                "full":   { "publishedValues": { "burn": [..] } } },');
+      console.error('    "candidates": [{ "name": "x", "values": { "window": [..], "full": [..] } }] }');
+      console.error("--help 有完整说明。");
+      return 2;
+    }
+
+    const reviews = input.candidates.map((cand, index) => {
+      const rev = reviewCandidateDual(cand, input.lenses, input.viewsByLens, input.refsByLens, index);
+      return { ...rev, order: cand.index };
+    });
+    /* 缺某个口径的候选：**不给结论**（INSUFFICIENT），整份输入按「参数/输入不对」处理（exit 2）。
+     * 不能拿它的 PASS 去凑数 —— 那等于用「少给一份数据」换通过。 */
+    for (const miss of input.missingByCandidate) {
+      reviews.push({
+        name: miss.name,
+        verdict: "INSUFFICIENT",
+        reasons: [],
+        lensReviews: [],
+        insufficient: "缺少口径 " + miss.missing.join(" / ") + " 的数据 —— 缺口径就不给结论",
+        order: miss.index,
+      });
+    }
+    reviews.sort((left, right) => left.order - right.order);
     console.log(report(input, reviews, path));
+    /* exit 2 优先于 exit 1：输入不齐时，连「有结论的那几条」也不该被当成一份可用的判定。 */
+    if (reviews.some((r) => r.verdict === "INSUFFICIENT")) return 2;
     return reviews.some((r) => r.verdict === "REJECT") ? 1 : 0;
   } catch (err) {
     if (err instanceof InputError) {

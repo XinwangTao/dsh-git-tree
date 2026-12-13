@@ -2,6 +2,134 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.104.0] - 2026-12-13
+
+**这一版做两件事：把上一版留下的「已知可落地」4 个候选落地，以及把「双口径」从一条已知限制变成一道机制。** 前者是常规活，后者才是重点 —— **「与已发布键的最高 |rho| > 0.8 即驳回」这条判据取决于「你数了谁」**，v1.102 与 v1.103 各在一个方向上出过假阴性（一次「全量通过、窗口翻脸」，一次「窗口通过、全量翻脸」），而这条此前**只写在已知限制里，没有任何机制保证下次会把两个口径都算一遍**。本版把强制点放在**判定入口**而不是测量入口：`scripts/check-metric-candidates.mjs` 拿到单口径输入直接 `exit 2`，一个 PASS / REJECT 都不打印。另外，核实字段假设时**第 4 次被字段名打脸**（`data.arguments` / `data.message.content[]` / `data.usage.outputTokens` / `data.stream`），四条都是「先穷举再写代码」才发现的，不是靠记性。
+
+### Added
+
+- **4 个新维度只算值、进 `/sessions` 响应，不进 `SESSION_SORT_KEYS`**（与上一版同样的两段式：加排序键要同时改 3 份手抄表 + 12 条中英文案，是独立的一步）：
+
+  ```
+  argsCharsPerCall     每次工具调用的参数平均字符数（整数）
+  asstCharsPerMsg      每条助手消息的平均正文长度（整数，含 reasoning 块）
+  outputTokensPerMsg   每条助手消息的平均输出 token 数（整数）
+  streamElsPerMsg      每条助手消息的流式元素个数（2 位小数）
+  ```
+
+- **核实阶段纠正了 4 处字段假设** —— 这是这个仓库第 4 次被字段名打脸；每一条读错都会让指标静默变成 `0` 或 `null`（而表面看上去「算完了」）：
+
+  ```
+  ① tool/call 的参数在 data.arguments（3307/3307 全命中）
+     data.argsRaw / data.args / data.input 各 0 次
+
+  ② assistant/message 的正文在 data.message.content[]，块型三类：
+     text 470 / reasoning 2964 / tool-call 3307
+     -> reasoning 的 text 必须算进正文，tool-call 块不算（它的 arguments 已归 ①）
+     -> 原先按「三种块都算」写，实测 reasoning 占绝大多数 —— 这一条是被数据推翻的
+
+  ③ usage 在 data.usage.outputTokens（3070/3070），不在 data.message.usage 下
+  ④ stream 是 data.stream **数组的元素个数**（5~20 个/条），不是字符串长度
+  ```
+
+- **铁律执行：算不出来给 `null`，不伪造 `0`。** 四处属于「不可知」：`readFiles=0`（一条文件都没读到）/ 分母为 0（一条 `tool/call` 或 `assistant/message` 都没有）/ `usageHits=0`（有消息但一条 `usage` 都没有）/ `streamHits=0`（有消息但一条 `stream` 都没有）。反过来，**有数据算出来的真 0 保持 `0`** —— 参数全是空串、正文全空、`outputTokens` 全 0、`stream` 是空数组，都是有效观测，不是「算不出来」。
+
+- **8 个变异各红 1~6 条断言**（`test/apps-host.mjs` +19 条，557 → 576）：
+
+  ```
+  参数读错字段（data.input）          -> 4 红
+  漏算 reasoning 块                  -> 2 红
+  usage 读错层（data.message.usage） -> 6 红
+  stream 读成字符串长度              -> 6 红
+  铁律伪造 0（三处分别）              -> 2 / 3 / 3 红
+  streamElsPerMsg 少 2 位小数         -> 1 红
+  ```
+
+### Changed
+
+- **① 要修的是判据本身：同一个口径问题，两个方向都栽过。**
+
+  ```
+  v1.102  某指标      全量 0.724（通过）/ 200 窗口 0.839（翻脸）
+          -> 只看全量，会放走已在生产窗口里共线的候选
+
+  v1.103  stepP90Ms   200 窗口 0.6726（通过）/ 全量 0.8066（翻脸）
+          -> 只看窗口，会放走全量上已共线的候选
+  ```
+
+- **② 先实测「取最保守会不会误杀」，再动刀。** 全量 1360 会话上把 20 个键按两个口径各算一遍：
+
+  ```
+  BOTH-PASS 12 / FAIL-BOTH 7 / WIN-ONLY 1（llmRetries）/ FULL-ONLY 0
+  ```
+
+  **20 个键里 12 个在两个口径上都 < 0.8，取「任一超标即驳回」不会误杀。** 翻脸只有 `llmRetries` 那一对（~`compactions` / ~`pressure`，0.289 → 0.821），而它本来就因 scale-collapse / sparse 不合格 —— 规则取最保守，代价为零。
+
+- **③ 一个关键反证，否掉了「加第三口径」的方案。** 第三口径（「全量里按 burn 取前 200」）把 `callsPerTurn` 从 0.9389 / 0.8860 拉到 **0.4922**，于是判 ok：
+
+  ```
+  同一候选 callsPerTurn：window 0.9389 / full 0.8860 / 「全量前 200」0.4922
+  ```
+
+  等于**洗白一个已经共线的键**。**结论不是「样本量不够」，而是「选择规则比样本量更 dominant」** —— 第三口径能给出干净的 rho，但它数的是「最重的前 200 个会话」，既不是生产窗口也不是全量。多口径的价值在「多个视角互相兜底」，不在「挑一个能通过的」。
+
+- **④ 三处改动，全部保持默认行为不变。** 强制点落在判定入口，测量入口保持可只跑一个口径：
+
+  ```
+  index.js                            加 GITTREE_SESSIONS_LIMIT / GITTREE_SESSIONS_BUDGET_MS
+                                      缺省仍 200 / 8s；读数函数**每次调用读环境**（不是模块常量），
+                                      同一进程内能切口径
+                                      三个夹子（扫盘 limit / 返回 maxLimit / 8s 预算）都要抬，
+                                      只抬一个会退化成同一个残缺窗口 —— 实测过，没用
+
+  scripts/audit-sort-keys.mjs         加 --lens window|full|both
+                                      双口径合并规则 = 任一 max|rho| > 0.8 即判 collinear
+                                      逐口径打印 rho 与 n；JSON 只在双口径下带 lensRho
+                                      【默认输出逐字节不变】
+
+  scripts/check-metric-candidates.mjs 输入必须含 >= 2 个口径
+                                      单口径 -> exit 2，【不给任何 PASS / REJECT 结论】
+                                      任一口径驳回 -> REJECT 并标出是哪个口径（[window] / [full] 前缀）
+  ```
+
+  **第二条是「测量」，第三条才是唯一真正能强制的地方** —— 它是判定入口。缺一个口径的候选按 `INSUFFICIENT` 处理并整份 `exit 2`（`exit 2` 优先于 `exit 1`：输入不齐时，有结论的那几条也不该被当成一份可用的判定）；双口径下 G2 的 `SKIP` 也不再按通过读 —— 「没查冗余」正是这条判据的全部意义，少给一份参照值不能换通过。
+
+- **⑤ 变异验证（前两个用 `sha256` 还原，工作区文件未动）**：
+
+  ```
+  删掉 env 设置           -> 全量口径塌回 200（0 样本差异）
+  lenses.slice(0,1)       -> 全量驳回消失（exit 0 而非 1）
+  SESSIONS_LIMIT=3        -> scanned=3
+  SESSIONS_BUDGET_MS=1    -> scanned=0 + partial
+  ```
+
+- **⑥ 双口径实跑**：`--lens both --skip-overlap` → 60.8s：
+
+  ```
+  window 200（scanned 176，partial）/ full 1361（scanned 1361）
+  20 键：ok 10 / collinear 5 / sparse 4 / low-coverage 1
+  llmRetries    window 0.8211 / full 0.5462  -> 判 sparse（本来就不合格）
+  callsPerTurn  window 0.9389 / full 0.8860  -> 两口径都 > 0.8，正确判共线
+  ```
+
+### Verified
+
+- **`node test/apps-host.mjs` → 576 ok**（557 → 576，+19 条断言；exit 0）。
+- **`node test/logic.mjs` → `PASS extras 451/451`**（本段写入之前；本版没动 `test/logic.mjs`）。
+- **`node scripts/audit-sort-keys.mjs --self-test` 18/18、`node scripts/check-metric-candidates.mjs --self-test` 15/15**（新增的 `--lens` 与双口径判定都带自测）。
+- **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条**；**`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（0 条警告）**；**`node scripts/pii-scan.mjs` → `PII clean`**。
+- **`node test/fresh.mjs` 31、`node test/examples.mjs` 34 全过。**
+- **默认行为逐字节不变**：不加 `--lens` 时表格与 `--json` 输出与历史一致，默认 `--json` 里没有 `lensRho` 字段，分布与历次普查数字可比。
+- **`npm run changelog:pre-tag` → `PRE-TAG=PASS`**：P1–P3 全过；F1 / F3 按 pre-tag 语义跳过（tag 还没打），F4 版本降序成立。`P4` 只提示不挡：`package.json` 还停在上一版，所以它检查的是 1.103.0，而顶部已是 1.104.0 —— 那正是「升 `package.json`」这一发布步骤还没做的信号。
+- **写入本段之后，`node test/logic.mjs` → `FAIL extras 450/451`、exit 1，红的是 424 这一条**（它真跑 CHANGELOG 闸门并要求 exit 0，而闸门的 F3 判据是「顶部版本 == `package.json` 版本 == 最新 tag」）。实测三个值是 `topVersion 1.104.0` / `pkgVersion 1.103.0` / `latestTag v1.103.0` —— **这是发布流程的预期中间态：本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段挪到别处。**
+
+### 已知限制
+
+1. **4 个新维度仍没进排序键** —— 与上一版同样的两段式，加排序键要同时改 3 份手抄表 + 12 条中英文案；它们现在只是「已落地算值」，不是「已可选排序」。
+2. **`check-metric-candidates` 的输入形状变了**（现在必须带 `lenses` + 每口径 `values`，参照值放进 `lenses.<口径>.publishedValues`）—— 已有调用方的 fixture 必须迁移，否则会 `exit 2`；老的单口径形状仍能**解析**，但只用来打印一份明确的拒绝。
+3. **窗口口径的 n 随机器负载浮动**（实测 176 / 182 / 185），`partial` 标记也随之出现；临界键（`userMessageShare` 0.775~0.788，距 0.8 仅 1.2~2.5pp）会跨天抖动，同一个键今天判 ok、明天可能判 collinear。
+4. **全量口径慢**（单次 60.8s，不含 overlap 判据），不适合放进每次 CI；它只在评估新维度时跑。
+
 ## [1.103.0] - 2026-12-13
 
 **上一版落地的两个维度只算了值、进了 `/sessions` 响应，故意没加进排序键 —— 这一版把它们接通，18 → 20 键。** 加键本身不难，难的是它要同时动 3 份手抄表、12 条中英文案、3 条把「18 个键」写死在断言里的注释；而这一版真正值得记的不是加了键，是**一次放行被数据推翻**：`stepP90Ms` 在 200 会话口径上 |ρ| = **0.6726**（通过），按全量算是 **0.8066**，已经越过 0.8 共线线。**「ρ 取决于你数了谁」第二次印证，而且方向与上一版相反** —— 上一版是「全量通过、窗口翻脸」，这次是「窗口通过、全量翻脸」，**所以两个口径都必须看，不能只信一个**。

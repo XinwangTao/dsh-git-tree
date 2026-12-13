@@ -497,10 +497,20 @@ function runApp(app, context, payload) {
  * 要更快只剩两条路，它们都**不在**这里：降低窗口里单个会话的测量成本（例如把解压结果落盘
  * 缓存），或者改变 /sessions 的统计契约。别在 parse / decompress 上再抠了。 */
 const SESSIONS_CACHE_MS = 30 * 1000                 // 结果缓存 30 秒（键是 root）
+/* 扫盘窗口 / 返回上限 / 解压预算的**默认值**。两个环境变量可以把它们抬高（不设时逐字不变，
+ * 读数见下面的 sessionsLimit / sessionsMaxLimit / sessionsBudgetMs）：
+ *   GITTREE_SESSIONS_LIMIT      扫盘窗口 + /sessions 返回行数上限（正整数；缺省 / 非法 → 200）
+ *   GITTREE_SESSIONS_BUDGET_MS  解压总预算毫秒（正整数；缺省 / 非法 → 8000）
+ * 为什么要能抬高：「与已发布键的 |rho| > 0.8 即共线」这条判据取决于**数了谁** —— 连续两版
+ * 各在一个方向上出过假阴性（v1.102 某指标全量 0.724 通过 / 窗口 0.839 翻脸；v1.103 stepP90Ms
+ * 窗口 0.6726 通过 / 全量 0.8066 翻脸）。双口径审计（scripts/audit-sort-keys.mjs --lens both）
+ * 必须能真的扫一遍全量盘，而这里三个夹子里的 200 / 8s 会把它退化成同一个残缺窗口 ——
+ * 只抬 limit 不抬预算，审计者实测过，没用。生产路径不设这两个变量，/sessions 一个字都不改。 */
 const SESSIONS_LIMIT = 200                          // 扫盘最多给 200 个会话做统计（解压预算有限）
 const SESSIONS_DEFAULT_LIMIT = 200                  // /sessions 默认返回条数（与扫盘上限同量级）
-/* /sessions 返回上限：与 SESSIONS_LIMIT 一致 —— 只有前 SESSIONS_LIMIT 个会话会被统计（解压预算有限），
- * 再往后返回的行统计字段全是 null，既渲染不动也没有信息量。limit 超过它按它处理，不报错。 */
+/* /sessions 返回上限的默认值：与 SESSIONS_LIMIT 一致 —— 只有前 SESSIONS_LIMIT 个会话会被统计
+ * （解压预算有限），再往后返回的行统计字段全是 null，既渲染不动也没有信息量。limit 超过它按它处理，
+ * 不报错。实际生效值是 sessionsMaxLimit()：抬了扫盘窗口就一起抬，缺省时仍是这里的 200。 */
 const SESSIONS_MAX_LIMIT = 200
 /* offset 上限：只是防 Math.floor(1e15) 这种荒谬值把 slice 参数撑爆，
  * 不是「最多能翻到这里」。真实边界是 picked.length，超出就返回空数组（不报错）。 */
@@ -558,6 +568,27 @@ const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls
 const PRESSURE_HEAVY = 20
 const SESSIONS_BUDGET_MS = 8 * 1000                 // 解压总预算；超时的会话字段一律 null
 const SESSIONS_CONCURRENCY = 4                      // 同时处理的会话数上限
+/** 读一个正整数环境变量：缺省 / 空串 / 非数字 / 0 / 负数 / 小数一律回落 fallback（不报错、不静默成 0）。 */
+function envPositiveInt(name, fallback) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback
+  const value = Number(raw)
+  return Number.isInteger(value) && value > 0 ? value : fallback
+}
+/** 本次扫盘窗口上限（缺省 200）。**每次调用都读环境变量** —— 审计要在同一个进程里切换
+ *  「窗口 200 / 全量」两个口径；写成模块级常量会在 import 时被冻住，第二个口径根本不生效。 */
+function sessionsLimit() {
+  return envPositiveInt('GITTREE_SESSIONS_LIMIT', SESSIONS_LIMIT)
+}
+/** /sessions 返回行数上限（缺省 200）：抬了窗口就必须一起抬，否则扫全量却只发得回 200 行，
+ *  第二个口径拿到的是「全量算分、窗口发数」，等于假的。只涨不跌（Math.max）保证 clamp 语义不变。 */
+function sessionsMaxLimit() {
+  return Math.max(SESSIONS_MAX_LIMIT, sessionsLimit())
+}
+/** 解压总预算毫秒（缺省 8 秒）。只抬窗口不抬预算 = 同一个残缺窗口（实测过），两个必须一起抬。 */
+function sessionsBudgetMs() {
+  return envPositiveInt('GITTREE_SESSIONS_BUDGET_MS', SESSIONS_BUDGET_MS)
+}
 const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/           // 防目录穿越：sessionId 只允许这几种字符
 const SESSION_FILE_RE = /^session.*\.jsonl(?:\.zstd)?$/i
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
@@ -671,6 +702,29 @@ function makeSession(id, project, dir, files) {
     /* 步骤耗时中位数（毫秒，v1.83.0）：null = 没量到 / 一对都配不上；
      * **0 是有效观测**（这一步耗时 0 毫秒），与「没量到」不是一回事 —— 初始值只能是 null。 */
     stepMedianMs: null,
+    /* 每次工具调用平均带多少字参数（整数，v1.84.0，本版只算值、不进 SESSION_SORT_KEYS）：
+     * 该会话所有 tool/call 的 data.arguments 字符数之和 ÷ tool/call 条数。
+     * null = 没量到 / **一条 tool/call 都没有（分母为 0，均值无定义）**；
+     * **0 是有效观测**（有调用、参数是空串），与「没量到」不是一回事 —— 初始值只能是 null。 */
+    argsCharsPerCall: null,
+    /* 每条 assistant 消息平均多少字正文（整数，**含 reasoning 块**，v1.84.0）：
+     * 分子是 data.message.content[] 里 type:'text' 与 type:'reasoning' 的 text 字数之和，
+     * tool-call 块不是正文（它的 arguments 已经算进 argsCharsPerCall），整块跳过；
+     * 图片/二进制块一律跳过不计数（铁律）。
+     * null = 没量到 / 一条 assistant/message 都没有；**0 是有效观测**（有消息、正文全空）。 */
+    asstCharsPerMsg: null,
+    /* 每条 assistant 消息平均多少 output token（整数，v1.84.0，本版只算值、不进排序键）：
+     * 分子是 **data.usage.outputTokens** 之和（在 data.usage 下，不在 data.message.usage 下 ——
+     * 实测 3070/3070 条 assistant/message 都是 data.usage）。
+     * null = 没量到 / 没有 assistant/message / **一条带 usage 的消息都没有（输出量不可知，
+     * 不拿 0 冒充）**；usage 齐备而 outputTokens 全为 0 → 真实的 0。 */
+    outputTokensPerMsg: null,
+    /* 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0，本版只算值、不进排序键）：
+     * 分子是 **data.stream 数组的元素个数**（数长度，不是数字符串字数；实测元素是
+     * { type:'chunk'|'text-chunks', … } 对象，一条消息 5~20 个）。
+     * null = 没量到 / 没有 assistant/message / **一条带 stream 数组的消息都没有**；
+     * 有消息、stream 是空数组 → 真实的 0。 */
+    streamElsPerMsg: null,
     /* 这一行的统计算出来了没有（布尔）：这里初始值是 false（还没量），
      * 由 enrichSessions 在真的跑完 measureSession 之后改写。宁可先说「没算」，
      * 也不要让一个没量过的会话在出口冒充「算过了」。 */
@@ -1070,6 +1124,25 @@ function publicSession(session, burn) {
      * null = 没量到 / 一对都配不上（没有 step 事件，或只有 start 没有 end）/ 耗时全坏；
      * **0 会原样发出去** —— 那是「这一步真的在同一毫秒内结束」这个有效观测。 */
     stepMedianMs: typeof session.stepMedianMs === 'number' ? session.stepMedianMs : null,
+    /* 每次工具调用平均带多少字参数（整数，v1.84.0，本版只算值、不当排序键）：
+     * 同一个 measureSession 在同一趟扫描里累加的 data.arguments 字数 ÷ tool/call 条数。
+     * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）**或一条 tool/call 都没有
+     * （分母为 0）**；**0 会原样发出去** —— 那是「有调用、参数全是空串」这个有效观测。 */
+    argsCharsPerCall: typeof session.argsCharsPerCall === 'number' ? session.argsCharsPerCall : null,
+    /* 每条 assistant 消息平均多少字正文（整数，含 reasoning 块，v1.84.0，本版只算值、不当排序键）：
+     * 同一个 measureSession 里累加的 content[text|reasoning].text 字数 ÷ assistant/message 条数。
+     * null = 没量到 / 一条 assistant/message 都没有；**0 会原样发出去**（有消息、正文全空）。 */
+    asstCharsPerMsg: typeof session.asstCharsPerMsg === 'number' ? session.asstCharsPerMsg : null,
+    /* 每条 assistant 消息平均多少 output token（整数，v1.84.0，本版只算值、不当排序键）：
+     * Σ data.usage.outputTokens ÷ assistant/message 条数。
+     * null = 没量到 / 没有消息 / **一条带 usage 的消息都没有（输出量不可知）**；
+     * usage 齐备而全 0 → **0 会原样发出去**。 */
+    outputTokensPerMsg: typeof session.outputTokensPerMsg === 'number' ? session.outputTokensPerMsg : null,
+    /* 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0，本版只算值、不当排序键）：
+     * Σ data.stream.length ÷ assistant/message 条数。
+     * null = 没量到 / 没有消息 / **一条带 stream 数组的消息都没有**；
+     * 有消息而 stream 全空 → **0 会原样发出去**。 */
+    streamElsPerMsg: typeof session.streamElsPerMsg === 'number' ? session.streamElsPerMsg : null,
     /* 这一行的统计到底算出来了没有（布尔，永远有值，不是 null）：
      *   true  = 字段是量出来的结论 —— toolCalls 的 0 就是真的 0 次调用；
      *   false = 超预算 / 本机解不动 .zstd / 解压失败，字段被 NO_STATS 顶成 null。
@@ -1356,6 +1429,28 @@ function makeCounter() {
      * 扫码顺序不保证等于 seq 顺序，边扫边配会把「先 end 后 start」的拼法算成配对失败。 */
     stepStarts: [],
     stepEnds: [],
+    /* 每次工具调用平均带多少字参数（argsCharsPerCall，v1.84.0）的分子：该会话所有 tool/call
+     * 的 **data.arguments** 字符数之和。分母复用 toolCalls（同一条 tool/call 记录）——
+     * 不另起「调用数」口径，否则同一个会话的两个比率会各算各的分母。
+     * 实测（1352 个会话 / 128762 条 tool/call）参数 100% 挂在 data.arguments 的字符串上，
+     * data.argsRaw / data.args 在 tool/call 上出现 0 次；由 toolArgsChars 认全几种写法，
+     * 别在这里另写一套判据（本仓库被字段名坑过三次）。 */
+    toolArgChars: 0,
+    /* 三条 assistant/message 口径（asstCharsPerMsg / outputTokensPerMsg / streamElsPerMsg，
+     * v1.84.0）的原料：与 usage.inputTokens 那一支**共用同一次解析**，不为这三个数再 parse
+     * 一遍 3 万行的大会话。
+     *   asstMessages  = assistant/message 条数（三条口径共用的分母）；
+     *   asstChars     = type:'text' + type:'reasoning' 两种块的 text 字数之和
+     *     （tool-call 块不是正文；图片/二进制块整块跳过）；
+     *   asstOutTokens / asstUsageHits = data.usage.outputTokens 之和 / **带合法 usage 的消息条数**
+     *     —— 分子分母分开记：有消息但一条 usage 都没有 = 不可知，不是 0；
+     *   asstStreamEls / asstStreamHits = data.stream 数组长度之和 / **带 stream 数组的消息条数**。 */
+    asstMessages: 0,
+    asstChars: 0,
+    asstOutTokens: 0,
+    asstUsageHits: 0,
+    asstStreamEls: 0,
+    asstStreamHits: 0,
     carry: '',
     line(line) {
       /* records 的口径是「非空行」，**不能变**。大行上 line.trim() 会复制整个字符串
@@ -1386,6 +1481,9 @@ function makeCounter() {
             const toolName = data && typeof data.name === 'string' ? data.name : ''
             // 只收真名字：缺 name 的 tool/call 不进分布，也不发明一个 '' 桶冒充一种工具
             if (toolName) acc.toolNames.set(toolName, (acc.toolNames.get(toolName) || 0) + 1)
+            /* 参数字数（argsCharsPerCall，v1.84.0）与派发结构共用这次解析：一条调用一条地加，
+             * 不留参数正文（大会话 30MB，留下任何按条计的正文都是白烧内存）。 */
+            acc.toolArgChars += toolArgsChars(record)
             if (DISPATCH_TOOL_NAMES.has(toolName)) {
               acc.dispatchCalls.push({ turn: data.turn, step: data.step, name: toolName })
             } else if (toolName === WAIT_TOOL_NAME) {
@@ -1441,6 +1539,24 @@ function makeCounter() {
           if (usage && typeof usage === 'object') {
             if (Number.isFinite(usage.inputTokens)) acc.inputTokens += usage.inputTokens
             if (Number.isFinite(usage.outputTokens)) acc.outputTokens += usage.outputTokens
+          }
+          /* 三条 assistant/message 口径（asstCharsPerMsg / outputTokensPerMsg / streamElsPerMsg，
+           * v1.84.0）与上面那个 usage 分支**共用同一次解析** —— 都是同一条记录的属性，
+           * 再 parse 一遍等于把 3 万行白走一次。
+           * 必须自己判 type：上面那个闸门也放 compaction/summary 进来（它们的 usage 同样要累加）。 */
+          if (record && record.type === 'assistant/message') {
+            acc.asstMessages += 1
+            acc.asstChars += asstTextChars(record)
+            const outTokens = asstOutputTokens(record)
+            if (outTokens !== null) {
+              acc.asstOutTokens += outTokens
+              acc.asstUsageHits += 1
+            }
+            const streamEls = asstStreamEls(record)
+            if (streamEls !== null) {
+              acc.asstStreamEls += streamEls
+              acc.asstStreamHits += 1
+            }
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
@@ -1649,6 +1765,91 @@ function resultTextChars(record) {
     if (part.type === 'text' && typeof part.text === 'string') chars += part.text.length
   }
   return chars
+}
+
+/**
+ * 一条 tool/call 的**参数字符数**（argsCharsPerCall 的分子，v1.84.0）。
+ *
+ * ⚠️ 参数在 **data.arguments 的字符串上** —— 本文件被字段名坑过三次，所以去盘上穷举过：
+ * 全量实测（1352 个会话 / 128762 条 tool/call）**每一条**都带 data.arguments 字符串，
+ * data.argsRaw / data.args / data.input / data.parameters 在 tool/call 上出现 **0 次**。
+ * 判据与 client 的 toolArgsRaw 同源（argsRaw / arguments / args / 对象兜底），
+ * 只写一遍 —— 界面上显示的参数与这里量的字数必须是同一份。
+ * 缺失 → 0 字，但**该条仍进分母**：它是一次调用，只是没带参数。
+ * 直接把对象 stringify 成参数正文（toolArgsRaw 就是这么兜底的），算的是「线上那份 JSON 多长」。
+ */
+function toolArgsChars(record) {
+  const data = record && record.data && typeof record.data === 'object' ? record.data : null
+  if (!data) return 0
+  if (typeof data.argsRaw === 'string') return data.argsRaw.length
+  if (typeof data.arguments === 'string') return data.arguments.length
+  if (typeof data.args === 'string') return data.args.length
+  if (data.args != null) {
+    const text = safeStringify(data.args)
+    return typeof text === 'string' ? text.length : 0
+  }
+  return 0
+}
+
+/**
+ * 一条 assistant/message 的**正文字符数**（asstCharsPerMsg 的分子，v1.84.0）。
+ *
+ * ⚠️ 正文在 **data.message.content[] 里 type:'text' 与 type:'reasoning' 两种块的 text 上**
+ * （全量实测 3070 条 assistant/message：text 470 块 / reasoning 2964 块 / tool-call 3307 块，
+ * 块上只有 { type, text } 两个键，没有别的写法；data.result / data.content / data.text
+ * 在 assistant/message 上出现 0 次）。
+ * **reasoning 块必须算进来**：只说出口的那几个字（纯 text 块）丢掉了模型真正的产出量，
+ * 实测把 reasoning 排除后每会话均值从 ~1400 字掉到 ~54 字，区分度大幅退化。
+ * tool-call 块**不是正文**（它的 arguments 已经算进 argsCharsPerCall）——整块跳过，
+ * 否则同一份参数会被两个指标各数一遍。图片块同理整块跳过（铁律：清空二进制/图片内容）。
+ * 没有 content（坏记录）→ 0 字，但**该条仍进分母**：它是一条消息，只是正文为空。
+ */
+function asstTextChars(record) {
+  const data = record && record.data && typeof record.data === 'object' ? record.data : null
+  const message = data && data.message && typeof data.message === 'object' ? data.message : null
+  const content = message && Array.isArray(message.content) ? message.content : null
+  if (!content) return 0
+  let chars = 0
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue
+    if ((part.type === 'text' || part.type === 'reasoning') && typeof part.text === 'string') {
+      chars += part.text.length
+    }
+  }
+  return chars
+}
+
+/**
+ * 一条 assistant/message 的 **output token 数**（outputTokensPerMsg 的分子，v1.84.0）。
+ *
+ * ⚠️ 在 **data.usage.outputTokens** 上（实测 3070/3070 条 assistant/message 都是 data.usage；
+ * data.message.usage / record.usage 两个路径出现 0 次 —— 别按名字猜 0 次）。
+ * 只收有限非负数：缺字段 / 字符串 / null / 负数一律返回 **null**（这一条没量到），
+ * 由调用方把「带 usage 的消息条数」单独记 —— 有消息但一条 usage 都没有是**不可知**，
+ * 不是「0 个 token」（给 0 会把输出量静默调小）。
+ */
+function asstOutputTokens(record) {
+  const data = record && record.data && typeof record.data === 'object' ? record.data : null
+  const usage = data && data.usage && typeof data.usage === 'object' ? data.usage : null
+  if (!usage) return null
+  const tokens = usage.outputTokens
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0) return null
+  return tokens
+}
+
+/**
+ * 一条 assistant/message 的 **stream 元素个数**（streamElsPerMsg 的分子，v1.84.0）。
+ *
+ * ⚠️ 在 **data.stream 的数组长度**上（实测 3070/3070 条 assistant/message 都带数组，
+ * 元素是 { type:'chunk', time, chunk } / { type:'text-chunks', time0, index, dt, texts }
+ * 这类对象，一条消息 5~20 个；data.message.stream / record.stream 出现 0 次）。
+ * 「元素个数」不是「字符串长度」：把数组当字符串量会把整个 JSON 的长度算进去。
+ * 没有 stream 数组（坏记录）→ **null**（这一条没量到），空数组 → 真实的 0。
+ */
+function asstStreamEls(record) {
+  const data = record && record.data && typeof record.data === 'object' ? record.data : null
+  const stream = data && Array.isArray(data.stream) ? data.stream : null
+  return stream ? stream.length : null
 }
 
 /**
@@ -2249,6 +2450,18 @@ const NO_STATS = {
   /* 步骤耗时中位数（毫秒，v1.83.0，本版只算值不排序）同理：没量到只能是 null；
    * 一对 step/start+step/end 都配不上（或耗时全坏）也是 null，绝不拿 0 冒充「零耗时」。 */
   stepMedianMs: null,
+  /* 每次工具调用平均带多少字参数（v1.84.0，本版只算值不排序）同理：没量到只能是 null；
+   * 分母为 0（一条 tool/call 都没有）同样 null —— 空分母上的均值无定义，给 0 是伪造。 */
+  argsCharsPerCall: null,
+  /* 每条 assistant 消息平均多少字正文（含 reasoning 块）同理：没量到 / 一条消息都没有 → null。
+   * 有消息但正文全空是**量出来的 0**（由 measureSession 给），这里绝不顶替。 */
+  asstCharsPerMsg: null,
+  /* 每条 assistant 消息平均多少 output token 同理：没量到 / 没有消息 / 一条带 usage 的消息都没有
+   * → null（输出量不可知，给 0 会读成「消息不产 token」）。 */
+  outputTokensPerMsg: null,
+  /* 每条 assistant 消息平均几个 stream 元素同理：没量到 / 没有消息 / 一条带 stream 数组的消息都没有
+   * → null；有消息而 stream 为空数组才是真实的 0。 */
+  streamElsPerMsg: null,
 }
 
 /* /stats 响应里**原样发出去**的嵌套统计对象（其余统计字段都是标量）。
@@ -2335,6 +2548,18 @@ async function measureSession(session, deadline) {
   /* 一个推理步骤典型要多久（stepMedianMs，v1.83.0）：同一趟扫描收齐的 step/start + step/end，
    * 按 (turn, step) 配对后取耗时中位数。原始时间戳到这一行就折算掉，不进 /sessions 的清单。 */
   const stepMedianMs = stepMedianMsOf(counter.stepStarts, counter.stepEnds, readFiles)
+  /* 每次工具调用平均带多少字参数（argsCharsPerCall，v1.84.0）：分子是同一趟扫描累加的参数字数，
+   * 分母复用 toolCalls —— 与 eventsPerCall 共用「一次调用」这个单位，两个比率的分母逐字同源。 */
+  const argsCharsPerCall = argsCharsPerCallOf(counter.toolArgChars, counter.toolCalls, readFiles)
+  /* 每条 assistant 消息平均多少字正文（asstCharsPerMsg，v1.84.0）：分子是同一趟扫描累加的
+   * 正文块（text + reasoning）字数，分母是同一趟数出来的 assistant/message 条数。 */
+  const asstCharsPerMsg = asstCharsPerMsgOf(counter.asstChars, counter.asstMessages, readFiles)
+  /* 每条 assistant 消息平均多少 output token（outputTokensPerMsg，v1.84.0）：分子来自 data.usage，
+   * 所以除了条数分母还要带「带 usage 的条数」—— 有消息而 usage 全缺是**不可知**，不是 0。 */
+  const outputTokensPerMsg = outputTokensPerMsgOf(counter.asstOutTokens, counter.asstUsageHits, counter.asstMessages, readFiles)
+  /* 每条 assistant 消息平均几个 stream 元素（streamElsPerMsg，v1.84.0）：同理要带「带 stream 的
+   * 条数」，一条 stream 数组都没有 = 没观测到，不是「0 个元素」。 */
+  const streamElsPerMsg = streamElsPerMsgOf(counter.asstStreamEls, counter.asstStreamHits, counter.asstMessages, readFiles)
   /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
@@ -2386,6 +2611,20 @@ async function measureSession(session, deadline) {
      * ⚠️ 一组 (turn, step) 都配不上 → **null**，不是 0 —— 0 读起来是「每一步都是 0 毫秒」。
      * 本版起也是排序键（插在 jobDurationMs 之后、callGapCv 之前，与它同属墙钟耗时）。 */
     stepMedianMs,
+    /* 每次工具调用平均带多少字参数（整数，v1.84.0）：同一条扫描里累加的 data.arguments 字数 ÷ tool/call 条数。
+     * ⚠️ 一条 tool/call 都没有（分母为 0）→ **null**，不是 0 —— 0 读起来是「每次调用都不带参数」。
+     * 有调用、参数全是空串 → 真实的 0。本版只算值，不进 SESSION_SORT_KEYS。 */
+    argsCharsPerCall,
+    /* 每条 assistant 消息平均多少字正文（整数，含 reasoning 块，v1.84.0）：
+     * 同一条扫描里累加的 content[text|reasoning].text 字数 ÷ assistant/message 条数。
+     * ⚠️ 一条 assistant/message 都没有（分母为 0）→ **null**；有消息、正文全空 → 真实的 0。 */
+    asstCharsPerMsg,
+    /* 每条 assistant 消息平均多少 output token（整数，v1.84.0）：Σ data.usage.outputTokens ÷ 条数。
+     * ⚠️ 没有消息 / **一条带 usage 的消息都没有** → **null**（输出量不可知，绝不拿 0 冒充）。 */
+    outputTokensPerMsg,
+    /* 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0）：Σ data.stream.length ÷ 条数。
+     * ⚠️ 没有消息 / **一条带 stream 数组的消息都没有** → **null**；有消息而 stream 全空 → 真实的 0。 */
+    streamElsPerMsg,
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
@@ -2587,6 +2826,87 @@ export function stepMedianMsOf(starts, ends, readFiles) {
   return durations.length % 2 === 1 ? durations[mid] : (durations[mid - 1] + durations[mid]) / 2
 }
 
+/**
+ * 每次工具调用平均带多少字参数（整数，v1.84.0）：
+ *   argsCharsPerCall = 该会话所有 tool/call 的 data.arguments 字符数之和 ÷ tool/call 条数
+ * 换句话说「一次调用塞进去多少字」。区分度来自「有没有把大段内容写进参数」（整文件写入 / 长补丁 /
+ * 长命令），与 resultCharsPerCall（一次调用**拿回**多少字）是同一个单位的两个方向，不是同一条轴。
+ *   · readFiles === 0（空目录 / 全读不到 / 解压失败 / 超预算）→ null（没量到，绝不伪造 0）；
+ *   · callCount === 0（读到了、但一条 tool/call 都没有）→ **null**：分母为 0，均值无定义，
+ *     给 0 读起来是「每次调用都不带参数」= 伪造（与 toolFailRatio / resultCharsPerCall 同一条铁律）；
+ *   · callCount > 0 且 totalChars === 0 → **0** 是有效观测（有调用、参数全是空串）。
+ * 四舍五入到整数：单位是「字」，半字符没有意义；也避免把 1234.5678 这种长尾巴塞进清单。
+ * 导出给自测：「一条 tool/call 都没有」与「全读不到」两支都能直接钉死。
+ */
+export function argsCharsPerCallOf(totalChars, callCount, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof callCount === 'number' && Number.isFinite(callCount) && callCount > 0)) return null
+  if (!(typeof totalChars === 'number' && Number.isFinite(totalChars) && totalChars >= 0)) return null
+  return Math.round(totalChars / callCount)
+}
+
+/**
+ * 每条 assistant 消息平均多少字正文（整数，v1.84.0）：
+ *   asstCharsPerMsg = 该会话所有 assistant/message 的正文块（type:'text' + type:'reasoning'）
+ *                     字数之和 ÷ assistant/message 条数
+ * 口径里**含 reasoning**：reasoning 是模型真实的产出量（实测 reasoning 块 2964 个 / 纯 text
+ * 块只有 470 个，排除掉 reasoning 会让每会话均值从 ~1400 字掉到 ~54 字，正是这个维度要量的
+ * 那部分差异）。tool-call 块不是正文，整块跳过（它的 arguments 算进 argsCharsPerCall）。
+ *   · readFiles === 0（空目录 / 全读不到 / 解压失败 / 超预算）→ null（没量到，绝不伪造 0）；
+ *   · messageCount === 0（读到了、但一条 assistant/message 都没有）→ **null**：分母为 0，
+ *     给 0 读起来是「模型一个字都没说」= 伪造；
+ *   · messageCount > 0 且 totalChars === 0 → **0** 是有效观测（有消息、正文全是空串）。
+ * 四舍五入到整数（单位「字」，与 argsCharsPerCall 同一档）。
+ * 导出给自测：分母为 0 与「真的没字」两支都钉在这里。
+ */
+export function asstCharsPerMsgOf(totalChars, messageCount, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof messageCount === 'number' && Number.isFinite(messageCount) && messageCount > 0)) return null
+  if (!(typeof totalChars === 'number' && Number.isFinite(totalChars) && totalChars >= 0)) return null
+  return Math.round(totalChars / messageCount)
+}
+
+/**
+ * 每条 assistant 消息平均多少 output token（整数，v1.84.0）：
+ *   outputTokensPerMsg = Σ data.usage.outputTokens ÷ assistant/message 条数
+ *   · readFiles === 0（没量到）/ messageCount === 0（分母为 0）→ null；
+ *   · **usageHits === 0（有消息、但一条带合法 data.usage 的都没有）→ null**：
+ *     这是本函数比 asstCharsPerMsg 多出的一支 —— 输出 token 走的是**另一条通道**
+ *     （data.usage），它缺失说明这一趟没观测到输出量。给 0 会把「不知道」伪装成
+ *     「模型不产 token」（与 jobDurationMs 的 settled / timed 分工同一条理由）；
+ *   · usageHits > 0 且 totalTokens === 0 → **0** 是有效观测（真的一个 output token 都没产出）。
+ * 四舍五入到整数：token 本身是整数，均值取整与清单里其它 token 口径一致。
+ * 导出给自测：hits=0 → null 与 hits>0 且 0 → 真实 0 这两支相邻而行，变异必红。
+ */
+export function outputTokensPerMsgOf(totalTokens, usageHits, messageCount, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof messageCount === 'number' && Number.isFinite(messageCount) && messageCount > 0)) return null
+  if (!(typeof usageHits === 'number' && Number.isFinite(usageHits) && usageHits > 0)) return null
+  if (!(typeof totalTokens === 'number' && Number.isFinite(totalTokens) && totalTokens >= 0)) return null
+  return Math.round(totalTokens / messageCount)
+}
+
+/**
+ * 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0）：
+ *   streamElsPerMsg = Σ data.stream.length ÷ assistant/message 条数
+ * 量的是「一条消息的流式增量被切成几段」：机械式的短回复（每段一大块）与逐字流式的会话
+ * 元素数差很多，与消息字数不是同一条轴（实测对已发布 20 键 max|rho| 0.3052，最低的那个）。
+ *   · readFiles === 0（没量到）/ messageCount === 0（分母为 0）→ null；
+ *   · **streamHits === 0（有消息、但一条带 data.stream 数组的都没有）→ null**
+ *     （这一趟没观测到 stream，不是「0 个元素」）；
+ *   · streamHits > 0 且 totalEls === 0 → **0** 是有效观测（stream 全是空数组）。
+ * 2 位小数：元素个数是整数、均值会带长尾巴；2 位实测 85 种不同取值 / 众数 6.5%
+ * （200 会话窗口，最大众数在 8 个元素上）。**不多给位数**：再给一位只是把噪声当成分辨率。
+ * 导出给自测：hits=0 → null 与 hits>0 且 0 → 真实 0 都在这里钉。
+ */
+export function streamElsPerMsgOf(totalEls, streamHits, messageCount, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof messageCount === 'number' && Number.isFinite(messageCount) && messageCount > 0)) return null
+  if (!(typeof streamHits === 'number' && Number.isFinite(streamHits) && streamHits > 0)) return null
+  if (!(typeof totalEls === 'number' && Number.isFinite(totalEls) && totalEls >= 0)) return null
+  return Math.round((totalEls / messageCount) * 100) / 100
+}
+
 /** 30 秒缓存（键是 root）：/health 与 /stats 都读它，只有 /sessions 会触发扫盘。 */
 let sessionsCache = { root: null, at: 0, value: null }
 /** 正在跑的扫盘：**{ root, promise }，必须带 root**。并发请求共用一次，不要把 8 秒预算乘成 N 份。
@@ -2624,8 +2944,13 @@ export async function scanSessions(root) {
   const { list, missing, rootAbsent } = listSessionDirs(root)
   list.sort((a, b) => (b.mtime - a.mtime) || a.id.localeCompare(b.id))
   const total = list.length
-  const truncated = total > SESSIONS_LIMIT
-  /* 扫描窗口**固定** SESSIONS_LIMIT 行，不跟请求的 limit / offset 走 —— 这是契约，不是欠优化。
+  /* 窗口上限每次扫盘读一次环境变量（缺省 200 = 历史口径，不设变量时行为逐字不变）。
+   * 为什么是「读函数」而不是模块常量：审计要在**同一个进程**里先跑窗口口径、再跑全量口径，
+   * 常量在 import 时就被冻住，第二个口径会静默复用第一个的窗口 —— 那正是本版要修的病。 */
+  const limit = sessionsLimit()
+  const truncated = total > limit
+  /* 扫描窗口**固定**为窗口上限（缺省 SESSIONS_LIMIT = 200，可用 GITTREE_SESSIONS_LIMIT 抬高）行，
+   * 不跟请求的 limit / offset 走 —— 这是契约，不是欠优化。
    * 最直觉的「优化」（按 limit 取前几条再 enrich）会同时改坏三件事：
    *   ① 排序键全都要测完才有值：只测 limit 条，就没有「谁最烧」的依据，
    *      limit=1 会退化成「mtime 最新那条」而不是 burn 最高那条；
@@ -2637,10 +2962,12 @@ export async function scanSessions(root) {
    * **单个会话的测量成本**（或提高 SESSIONS_CONCURRENCY），不能减少窗口的行数。
    * 实测（本机 1247 个会话目录 / 窗口 200 / 冷缓存）：limit=1 与 limit=200 都是 ~6.1s ——
    * 同价不是 bug，是「limit=1 的答案同样需要测完 200 行」的必然结果。 */
-  const top = list.slice(0, SESSIONS_LIMIT)
+  const top = list.slice(0, limit)
   /* 即使本机没有 zstd 也要跑 enrich：纯 .jsonl 会话本来就不需要解压，照样能统计。
    * 含 .zstd 的会话由 measureSession 自己降级为 null，partial 仍会如实为 true。 */
-  const { partial, statsMissing } = await enrichSessions(top, SESSIONS_BUDGET_MS)
+  /* 预算与窗口必须一起抬（环境变量各给一个）：只抬窗口会让更多会话撞上同一个 8 秒墙，
+   * 全量口径拿到的仍是残缺统计。不设变量时这里是 8 秒，逐字不变。 */
+  const { partial, statsMissing } = await enrichSessions(top, sessionsBudgetMs())
   // rootAbsent 就是「会话根还不存在」：ENOENT 才为 true，其余错误仍走 missing。
   // statsMissing 只数本次扫描窗口（top，最多 200 条）里统计没算出来的行数。
   return { root, missing, rootAbsent: rootAbsent === true, total, truncated, partial, statsMissing, all: list, sessions: top }
@@ -2909,14 +3236,17 @@ function compareSessions(key, order, scores) {
 }
 
 /** 解析 /sessions 的查询参数：未知 sort 回落 burn（不报错），order 只认 asc，
- *  limit 夹在 1..SESSIONS_MAX_LIMIT，offset 夹在 0..SESSIONS_MAX_OFFSET（非法值一律当 0，与 limit 的宽容策略一致）。 */
+ *  limit 夹在 1..sessionsMaxLimit()（缺省 200），offset 夹在 0..SESSIONS_MAX_OFFSET（非法值一律当 0，
+ *  与 limit 的宽容策略一致）。 */
 function sessionsQuery(url) {
   const sortRaw = url.searchParams.get('sort') || ''
   const sort = SESSION_SORT_KEYS.includes(sortRaw) ? sortRaw : 'burn'
   const order = url.searchParams.get('order') === 'asc' ? 'asc' : 'desc'
   const limitRaw = Number(url.searchParams.get('limit'))
+  /* 上限跟着窗口走（sessionsMaxLimit）：GITTREE_SESSIONS_LIMIT 不设时两者都是 200，
+   *  clamp 语义与历史逐字一致（limit=9999 → 200）。取 Math.max 所以永远不会比默认上限更小。 */
   const limit = Number.isFinite(limitRaw) && limitRaw > 0
-    ? Math.min(Math.floor(limitRaw), SESSIONS_MAX_LIMIT)
+    ? Math.min(Math.floor(limitRaw), sessionsMaxLimit())
     : SESSIONS_DEFAULT_LIMIT
   /* offset：翻页起点。缺省 / 空串 / 负数 / 非数字（NaN、abc）都当 0 —— 翻页参数不值得 400，
    * 和 limit 一样宽容处理。超出 picked.length 由 slice 自然给出空数组，不在这里报错。 */

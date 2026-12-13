@@ -102,9 +102,37 @@
  * overlapMatrix(tops, keys, n) 不传 seriesOf 时 tieRate / dupKind 一律 null，
  * 旧调用方与 ⑬⑭⑮ 的行为不变。
  *
+ * ## 双口径（--lens）：同一条判据在两个样本集上给出相反答案
+ *
+ * 「与其它键的最高 |rho| > 0.8 即共线」这条判据**取决于你数了谁**。连续两版各在一个方向上
+ * 出过假阴性（都是「只看一个口径就放走了一个已在另一个口径上共线的键」）：
+ *
+ *   v1.102  某指标  全量 0.724（通过）  /  200 窗口 0.839（翻脸）
+ *           —— 只看全量，放走了已经在**生产窗口**里共线的候选
+ *   v1.103  stepP90Ms 200 窗口 0.6726（通过） / 全量 0.8066（翻脸）
+ *           —— 只看窗口，放走了在全量上已经共线的候选
+ *
+ * 所以本脚本能一次跑两个口径：
+ *
+ *   window  生产口径：Host 的扫盘窗口（默认 200 个最新会话，即用户真正看到的样本）
+ *   full    全量口径：盘上所有会话（把 GITTREE_SESSIONS_LIMIT / GITTREE_SESSIONS_BUDGET_MS
+ *           临时抬高到「不限」，详见 index.js 里那两个读数函数）
+ *
+ * `--lens both` 时 **collinear = 任一 / 两个口径 max|rho| > 0.8**（取最保守，不误杀：
+ * 实测 20 个键里 12 个两个口径都 < 0.8）。逐口径的 max|rho| 与成对样本数都会打印出来；
+ * `--json` 里每个键另带 lensRho（两个口径各一份，含 exceeded 标记）。
+ *
+ * **不要做第三个口径**：「全量里 burn 前 200」把 callsPerTurn 从 0.9389 / 0.8860 拉到 0.4922
+ * 判 ok —— 等于洗白一个已共线的键。**选择规则比样本量更 dominant**，两个口径够了。
+ *
+ * **默认（不加 --lens）仍是单口径 window，输出与历史逐字一致**：既有断言与历次普查数字的
+ * 可比性靠这一条。全量口径慢（实测 1360 个会话约 60s），要不要跑由调用方决定。
+ *
  * ## 用法
  *   node scripts/audit-sort-keys.mjs              终端表格（默认 200 个样本）
  *   node scripts/audit-sort-keys.mjs --limit 50   只看前 50 个
+ *   node scripts/audit-sort-keys.mjs --lens both  两个口径都算（collinear 取任一超标），逐口径打印
+ *   node scripts/audit-sort-keys.mjs --lens full  只跑全量口径（全部会话；慢）
  *   node scripts/audit-sort-keys.mjs --json       机器可读（合法 JSON，不含表格）
  *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
  *   node scripts/audit-sort-keys.mjs --help
@@ -214,6 +242,20 @@ const VERDICT_ORDER = ['degenerate', 'scale-collapse', 'sparse', 'low-coverage',
 const REDUNDANT_VERDICTS = new Set(['scale-collapse', 'degenerate', 'collinear', 'low-coverage'])
 
 const DEFAULT_LIMIT = 200 // 与 index.js 的 SESSIONS_LIMIT / SESSIONS_MAX_LIMIT 一致
+
+/* ---------- 双口径（--lens）：判据在两个样本集上，任一超标即共线 ---------- */
+
+/** 生产口径：Host 扫盘窗口（默认 200 个最新会话）。用户真正看到的样本。 */
+const LENS_WINDOW = 'window'
+/** 全量口径：盘上所有会话。抬 index.js 的两个环境变量换来，见 fullLensEnv。 */
+const LENS_FULL = 'full'
+const LENS_NAMES = [LENS_WINDOW, LENS_FULL]
+/** 全量口径的「不限」窗口：/sessions?limit=100000 且 GITTREE_SESSIONS_LIMIT 同值，
+ *  盘上有多少会话就扫多少。取这个数只是「比任何一台机器的会话数都大」。 */
+const FULL_LENS_LIMIT = 100000
+/** 全量口径的解压预算（毫秒）。实测 1360 个会话约 60s，留 3 倍余量；
+ *  **必须一起抬预算** —— 只抬窗口会让更多会话撞上同一个 8 秒墙，第二个口径拿到的仍是残缺统计。 */
+const FULL_LENS_BUDGET_MS = 180000
 /* 样本少于这个数就加一句警告：n 小的时候秩相关几乎必然接近 ±1，
  * 20 个键会成片判成 collinear（--limit 5 实测 12 个，18 键时的历史快照），那是小样本假象不是结论。 */
 const SMALL_SAMPLE = 30
@@ -427,7 +469,7 @@ function classify(row) {
  * 普查主体：给定样本行与键名列表，返回每个键的指标 + 判定。
  * **纯函数、不碰磁盘**：self-test 直接喂内联 fixture，真实模式喂 /sessions 的行。
  */
-function analyze(samples, keys) {
+function analyze(samples, keys, pairN = false) {
   const sampleSize = samples.length
   const series = new Map(keys.map((key) => [key, samples.map((s) => numeric(s[key]))]))
   const rows = keys.map((key) => {
@@ -437,6 +479,9 @@ function analyze(samples, keys) {
      * 「这条会话这个键没量到」不参与，也不当 0。 */
     let maxRho = null
     let maxRhoWith = null
+    /* maxRhoN = 这个最高 |rho| 是在几对上算出来的（成对剔除后的 n，不是样本总数）。
+     * 只在双口径（pairN=true）时写进结果行：单口径的历史 JSON 字段集合保持不变。 */
+    let maxRhoN = null
     for (const other of keys) {
       if (other === key) continue
       const { xs, ys } = pairUp(values, series.get(other))
@@ -445,6 +490,7 @@ function analyze(samples, keys) {
       if (maxRho === null || Math.abs(rho) > Math.abs(maxRho)) {
         maxRho = rho
         maxRhoWith = other
+        maxRhoN = xs.length
       }
     }
     const adj = adjacency(d.mode, d.modeCount, d.counts)
@@ -474,6 +520,7 @@ function analyze(samples, keys) {
       verdict: 'ok',
       why: '',
     }
+    if (pairN) row.maxRhoN = maxRhoN
     const c = classify(row)
     row.verdict = c.verdict
     row.why = c.why
@@ -666,9 +713,22 @@ function fmtVal(v) {
 function fmtRatio(v) { return v === null ? 'n/a' : v.toFixed(4) }
 
 function printTable(rows, meta) {
+  /* 双口径（--lens both）才加逐口径的两组列：默认单口径的表格一个字都不变。 */
+  const dual = meta.dual === true
+  const lensCell = (row, lens) => {
+    const entry = row.lensRho && row.lensRho[lens]
+    if (!entry || entry.absRho === null) return 'n/a'
+    return fmtRho(entry.absRho) + (entry.exceeded ? '!' : '')
+  }
+  const lensN = (row, lens) => {
+    const entry = row.lensRho && row.lensRho[lens]
+    return entry && entry.n !== null ? String(entry.n) : 'n/a'
+  }
   const head = [
     '键', '覆盖', '取值', '众数', '众数值', 'M+1', 'M+1/M',
-    '前10不同', '上限', '前10/上限', '前10判定', 'max|ρ|', '与之最相关',
+    '前10不同', '上限', '前10/上限', '前10判定',
+    ...(dual ? ['ρ窗口', 'n窗口', 'ρ全量', 'n全量'] : []),
+    'max|ρ|', '与之最相关',
     '前20重叠', '与谁重叠', '重叠判定', '相邻同值', '重复机制', '判定',
   ]
   const body = rows.map((row) => [
@@ -683,6 +743,7 @@ function printTable(rows, meta) {
     row.topCap === null ? 'n/a' : String(row.topCap),
     fmtRatio(row.topRatio),
     row.topVerdict,
+    ...(dual ? [lensCell(row, LENS_WINDOW), lensN(row, LENS_WINDOW), lensCell(row, LENS_FULL), lensN(row, LENS_FULL)] : []),
     fmtRho(row.maxRho),
     row.maxRhoWith === null ? 'n/a' : row.maxRhoWith,
     row.topOverlap === undefined || row.topOverlap === null ? 'n/a' : String(row.topOverlap),
@@ -704,6 +765,16 @@ function printTable(rows, meta) {
   console.log('  样本：' + meta.sampleSize + ' 个会话（root=' + meta.root + '，total=' + meta.total +
     '，scanned=' + meta.scanned + (meta.truncated ? '，truncated' : '') +
     (meta.partial ? '，partial=有会话没量完' : '') + '）')
+  if (dual) {
+    /* 两个口径各自数了谁、算了多少、有没有量完 —— 缺这三项，读者无法判断 max|ρ| 是在什么样本上得的。 */
+    for (const entry of meta.lenses) {
+      console.log('  口径 ' + entry.lens + '：样本 ' + entry.sampleSize + ' 个（total=' + entry.total +
+        '，scanned=' + entry.scanned + (entry.truncated ? '，truncated' : '') +
+        (entry.partial ? '，partial=有会话没量完' : '') + '）')
+    }
+    console.log('  共线判据：任一 / 两个口径 max|ρ| > ' + COLLINEAR_MAX_RHO +
+      ' 即 collinear（取最保守，不误杀）；逐口径列里带 ! 的值表示该口径已超标')
+  }
   console.log('  判据：degenerate = 取值<' + DEGENERATE_MIN_DISTINCT +
     '；众数>' + DEGENERATE_MODE_SHARE + '% 时按 count(M+1)/count(M) 分档：>= ' + SCALE_COLLAPSE_NEXT_RATIO +
     ' = scale-collapse（刻度塌缩，要改刻度）、< ' + SCALE_COLLAPSE_NEXT_RATIO + ' = sparse（真实低频，不用改）' +
@@ -824,6 +895,104 @@ async function fetchSessions(limit, sortKey) {
     partial: body.partial === true,
     truncated: body.truncated === true,
   }
+}
+
+/* ---------- 双口径：同一个 Host，两个样本集 ---------- */
+
+/**
+ * 在「全量口径」的两个环境变量下跑一次 fetch，跑完原样还原。
+ *
+ * 为什么必须动环境变量：index.js 里扫盘窗口 / 返回上限 / 解压预算是**三个夹子**（200 / 200 / 8s），
+ * 不抬它们，全量口径会退化成同一个残缺窗口 —— 只抬 limit 不抬 budget，实测过，没用。
+ * index.js 的两个读数函数是**每次调用都读环境**的（不是模块常量），所以同一个进程里能切口径；
+ * 常量方案在这里必然失效（第一个 import 之后就冻住了）。
+ *
+ * 还原一定要在 finally 里：拉完全量后还要按 --limit 跑前 20 名重叠（primary 口径）与 /json 输出，
+ * 环境残留会让它们吃到抬高的窗口，那是一次「口径悄悄变了」的事故。
+ */
+async function withFullLensEnv(fn, budgetMs) {
+  const prevLimit = process.env.GITTREE_SESSIONS_LIMIT
+  const prevBudget = process.env.GITTREE_SESSIONS_BUDGET_MS
+  process.env.GITTREE_SESSIONS_LIMIT = String(FULL_LENS_LIMIT)
+  process.env.GITTREE_SESSIONS_BUDGET_MS = String(budgetMs)
+  try {
+    return await fn()
+  } finally {
+    if (prevLimit === undefined) delete process.env.GITTREE_SESSIONS_LIMIT
+    else process.env.GITTREE_SESSIONS_LIMIT = prevLimit
+    if (prevBudget === undefined) delete process.env.GITTREE_SESSIONS_BUDGET_MS
+    else process.env.GITTREE_SESSIONS_BUDGET_MS = prevBudget
+  }
+}
+
+/** 拉一个口径的样本：window = 生产窗口（--limit，缺省 200）；full = 全部会话（不受 --limit 限制）。 */
+async function fetchLens(lens, options, sortKey, limitOverride) {
+  if (lens === LENS_FULL) {
+    return withFullLensEnv(() => fetchSessions(FULL_LENS_LIMIT, sortKey), options.lensBudgetMs)
+  }
+  const limit = limitOverride === undefined ? options.limit : limitOverride
+  return fetchSessions(limit, sortKey)
+}
+
+/**
+ * 把两个口径的逐键结果合并成一列。
+ *
+ * **形状判据取主口径**（覆盖 / 取值数 / 众数 / M+1 / 前 10 名）：它们描述的是「这个键在生产
+ * 窗口里长什么样」，换样本集就不再是同一句话，混着用会让人以为结论来自一个口径。
+ * **共线判据取两个口径的较大者**：任一 > 0.8 即 collinear —— 取最保守。
+ * 为什么保守不会误杀：实测 20 个键里 12 个两个口径都 < 0.8；翻脸的只有 llmRetries ~ compactions /
+ * ~ pressure（0.289 → 0.821），而那个键本来就因 scale-collapse / sparse 不合格。
+ *
+ * 第三个口径**不能做**（见文件头）：选择规则（谁的样本、取哪一段）比样本量更 dominant，
+ * 「全量里 burn 前 200」能把 callsPerTurn 从 0.9389 / 0.8860 洗到 0.4922。
+ */
+function mergeLensRows(primaryRows, perLens) {
+  const lensNames = [...perLens.keys()]
+  const rowOf = (lens, key) => perLens.get(lens).rows.find((row) => row.key === key)
+  return primaryRows.map((row) => {
+    const merged = { ...row }
+    const lensRho = {}
+    let worst = null
+    for (const lens of lensNames) {
+      const src = rowOf(lens, row.key)
+      const entry = {
+        rho: src.maxRho,
+        absRho: src.maxAbsRho,
+        with: src.maxRhoWith,
+        n: src.maxRhoN,
+        exceeded: src.maxAbsRho !== null && src.maxAbsRho > COLLINEAR_MAX_RHO,
+      }
+      lensRho[lens] = entry
+      if (entry.absRho !== null && (worst === null || entry.absRho > worst.absRho)) {
+        worst = { ...entry, lens }
+      }
+    }
+    merged.lensRho = lensRho
+    merged.collinearLenses = lensNames.filter((lens) => lensRho[lens].exceeded)
+    merged.maxRhoLens = worst === null ? null : worst.lens
+    if (worst !== null) {
+      merged.maxRho = worst.rho
+      merged.maxAbsRho = worst.absRho
+      merged.maxRhoWith = worst.with
+    } else {
+      merged.maxRho = null
+      merged.maxAbsRho = null
+      merged.maxRhoWith = null
+    }
+    const c = classify(merged)
+    merged.verdict = c.verdict
+    merged.why = c.why
+    /* 驳回的是哪个口径必须写在判定理由里：只说「|rho| 0.839」而不说「这在窗口口径上」，
+     * 读者会拿它去对全量的 0.724，然后以为脚本在自相矛盾。 */
+    if (merged.verdict === 'collinear') {
+      if (merged.collinearLenses.length === lensNames.length) {
+        merged.why += '（两个口径都超标）'
+      } else if (merged.maxRhoLens !== null) {
+        merged.why += '（只有 ' + merged.maxRhoLens + ' 口径超标）'
+      }
+    }
+    return merged
+  })
 }
 
 /* ---------- self-test：内联 fixture，18 条断言 ---------- */
@@ -1142,6 +1311,10 @@ function usage() {
 
 选项：
   --limit <n>    样本数上限（默认 ${DEFAULT_LIMIT}，与 Host 的 SESSIONS_LIMIT 一致；上限 ${DEFAULT_LIMIT}）
+                 只作用于 window 口径；full 口径永远扫全部会话
+  --lens <口径>  window（默认，生产窗口）/ full（全量，慢）/ both（两个都算）
+                 both 时 collinear = **任一**口径 max|rho| > ${COLLINEAR_MAX_RHO}，逐口径的 max|rho| 与 n 都会打印
+  --lens-budget-ms <n>  全量口径的解压预算毫秒（默认 ${FULL_LENS_BUDGET_MS}）
   --json         输出 JSON（合法 JSON，不含表格）
   --self-test    用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
   --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 20 个键各排一次，约 40 秒）
@@ -1195,13 +1368,41 @@ function usage() {
 }
 
 function parseArgs(argv) {
-  const options = { limit: DEFAULT_LIMIT, json: false, selfTest: false, help: false, skipOverlap: false }
+  const options = {
+    limit: DEFAULT_LIMIT,
+    json: false,
+    selfTest: false,
+    help: false,
+    skipOverlap: false,
+    /* 默认仍是单口径 window：不加 --lens 时输出与历史逐字一致（既有断言与历次普查数字的
+     * 可比性靠这一条 —— 默认口径一改，以前每一次 collinear 结论都得重读）。 */
+    lens: LENS_WINDOW,
+    lensBudgetMs: FULL_LENS_BUDGET_MS,
+  }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--json') { options.json = true; continue }
     if (arg === '--self-test') { options.selfTest = true; continue }
     if (arg === '--help' || arg === '-h') { options.help = true; continue }
     if (arg === '--skip-overlap') { options.skipOverlap = true; continue }
+    if (arg === '--lens') {
+      const raw = argv[i + 1]
+      if (raw === 'both') options.lens = 'both'
+      else if (raw === LENS_WINDOW || raw === LENS_FULL) options.lens = raw
+      else return { error: '--lens 只认 window / full / both（拿到 ' + JSON.stringify(raw) + '）' }
+      i += 1
+      continue
+    }
+    if (arg === '--lens-budget-ms') {
+      const raw = argv[i + 1]
+      const value = Number(raw)
+      if (raw === undefined || !Number.isInteger(value) || value <= 0) {
+        return { error: '--lens-budget-ms 需要一个正整数毫秒（拿到 ' + JSON.stringify(raw) + '）' }
+      }
+      options.lensBudgetMs = value
+      i += 1
+      continue
+    }
     if (arg === '--limit') {
       const raw = argv[i + 1]
       const value = Number(raw)
@@ -1237,26 +1438,47 @@ async function main() {
     process.exit(runSelfTest() ? 0 : 1)
   }
 
-  const fetched = await fetchSessions(options.limit)
-  if (fetched.samples.length === 0) {
-    console.error('没有可分析的样本：/git-tree/sessions 返回 0 条（root=' + fetched.root + '）。这是「测不了」，不是通过。')
-    process.exit(2)
+  const dual = options.lens === 'both'
+  const lensOrder = dual ? [...LENS_NAMES] : [options.lens]
+  /* 顺序固定 window → full：先按**默认环境**拿生产窗口（--limit），再临时抬变量拿全量。
+   * 反过来的话窗口口径会吃到抬高的窗口 —— 那就不是「用户在界面上看到的样本」了。 */
+  const perLens = new Map()
+  for (const lens of lensOrder) {
+    const one = await fetchLens(lens, options)
+    if (one.samples.length === 0) {
+      console.error('没有可分析的样本（口径 ' + lens + '）：/git-tree/sessions 返回 0 条（root=' + one.root +
+        '）。这是「测不了」，不是通过。')
+      process.exit(2)
+    }
+    const { sampleSize, rows } = analyze(one.samples, SORT_KEYS, dual)
+    perLens.set(lens, { lens, fetched: one, sampleSize, rows })
   }
-  const { sampleSize, rows } = analyze(fetched.samples, SORT_KEYS)
+  const primary = perLens.get(lensOrder[0])
+  const fetched = primary.fetched
+  const sampleSize = primary.sampleSize
+  const rows = dual ? mergeLensRows(primary.rows, perLens) : primary.rows
   const ordered = orderRows(rows)
 
   /* 前 N 名重叠：需要按每个键各排一次（20 次 GET），拿前 OVERLAP_ROWS 个 id。
    * 这条判据量的是「用户切换排序键时看到的是不是同一份列表」，rho 量不到这件事。
    * --skip-overlap 可以跳过（慢启动场景）。 */
   let overlaps = null
-  if (!options.skipOverlap) {
+  /* 全量口径跑重叠判据要对每个键各扫一次全量（20 × 约 60s），不可行 —— 自动跳过并明说，
+   * 不假装算过（tieRate / dupKind 为 null 本来就表示「没算」，不是「没重叠」）。 */
+  const overlapSkippedForFull = primary.lens === LENS_FULL
+  if (overlapSkippedForFull) {
+    console.error('警告：全量口径下跳过「前 20 名重叠」判据（每个键一次全量扫盘不可行）。tieRate / dupKind 记为 n/a。')
+  }
+  if (!options.skipOverlap && !overlapSkippedForFull) {
     const tops = new Map()
     /* 值序列与 tops **同序**（都按该键降序取前 OVERLAP_ROWS 行）：
      * tieRate 量的正是「用户在这个排序键下看到的前 20 行里相邻两行同不同值」。 */
     const seriesOf = new Map()
     const want = Math.max(OVERLAP_ROWS, options.limit)
     for (const key of SORT_KEYS) {
-      const one = await fetchSessions(want, key)
+      /* 重叠判据只看主口径（window）：它量的是「用户切排序键时看到的前 20 行」，
+       * 而用户看到的就是生产窗口 —— 全量前 20 名不是用户看到的列表。 */
+      const one = await fetchLens(primary.lens, options, key, want)
       const head = one.samples.slice(0, OVERLAP_ROWS)
       tops.set(key, head.map((s) => String(s.id)))
       seriesOf.set(key, head.map((s) => numeric(s[key])))
@@ -1283,10 +1505,23 @@ async function main() {
     partial: fetched.partial,
     truncated: fetched.truncated,
     summary,
+    /* 下面三项只在双口径时有内容；单口径下 printTable 不会打印它们、JSON 也不会带上，
+     * 所以默认输出与历史逐字一致。 */
+    dual,
+    primaryLens: primary.lens,
+    lenses: [...perLens.values()].map((entry) => ({
+      lens: entry.lens,
+      sampleSize: entry.sampleSize,
+      root: entry.fetched.root,
+      total: entry.fetched.total,
+      scanned: entry.fetched.scanned,
+      partial: entry.fetched.partial,
+      truncated: entry.fetched.truncated,
+    })),
   }
 
   if (options.json) {
-    console.log(JSON.stringify({
+    const payload = {
       ok: true,
       generatedAt: new Date().toISOString(),
       sample: {
@@ -1324,7 +1559,20 @@ async function main() {
       warning: sampleSize < SMALL_SAMPLE
         ? '样本只有 ' + sampleSize + ' 个（< ' + SMALL_SAMPLE + '）：秩相关在小样本上几乎必然接近 ±1，collinear 会成片误报，只当探针'
         : null,
-    }, null, 2))
+    }
+    if (dual) {
+      /* 双口径的额外字段**只在这里**出现：单口径的历史 JSON 字段集合一个都不加，
+       * 免得把 key 集合当契约的解析方突然看到新键。 */
+      payload.lens = {
+        mode: 'both',
+        primary: primary.lens,
+        budgetMs: options.lensBudgetMs,
+        collinearRule: '任一 / 两个口径 max|rho| > ' + COLLINEAR_MAX_RHO + ' 即 collinear（取最保守，不误杀）',
+        items: meta.lenses,
+      }
+      payload.criteria.collinearRule = payload.lens.collinearRule
+    }
+    console.log(JSON.stringify(payload, null, 2))
     process.exit(0)
   }
 

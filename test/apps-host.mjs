@@ -5919,6 +5919,314 @@ ok('插键不倒退：rs-ratio 的 records=9 / toolFailRatio=0 / burn / pressure
   && Object.prototype.hasOwnProperty.call(rsById['rs-ratio'] || {}, 'pressure'),
   JSON.stringify({ records: (rsById['rs-ratio'] || {}).records, toolFailRatio: (rsById['rs-ratio'] || {}).toolFailRatio }))
 
+/* ===== 四个新维度（v1.84.0）：argsCharsPerCall / asstCharsPerMsg / outputTokensPerMsg / streamElsPerMsg =====
+ * 为什么挑这四个：200 大会话生产窗口普查里,它们与已发布 20 键的最高 |rho| 分别是
+ * 0.4776 / 0.5668 / 0.5784 / 0.3052（都远低于 0.8 的共线线），且几乎每个会话一个取值
+ * （199 / 200 / 200 / 160 个不同取值，众数 0.5% / 0.5% / 0.5% / 6.5%）。
+ * 本版**只算值 + 进 /sessions 响应，不加进 SESSION_SORT_KEYS**：加排序键要同时改
+ * index.js / client.js / scripts/audit-sort-keys.mjs 三份手抄表 + 中英文案 + 三条硬编码键数断言，
+ * 那是独立一版的事（上一版 resultCharsPerCall / stepMedianMs 就是这么分的两步，照做）。
+ *
+ * 四个口径都在真实盘上穷举核过（1360 个会话目录 / 60 个会话 21415 条记录的逐字段普查）：
+ *   ① **tool/call 的参数在 data.arguments 的字符串上**：3307/3307 条全带它，
+ *      data.argsRaw / data.args / data.input / data.parameters 出现 0 次 —— 下面 m4-wrongfield 钉这件事。
+ *   ② **assistant/message 的正文在 data.message.content[]**，块型实测 text 470 / reasoning 2964 /
+ *      tool-call 3307，块上只有 { type, text }；data.result / data.content / data.text 出现 0 次。
+ *      reasoning 块**必须算进正文**（排除掉每会话均值从 ~1400 字掉到 ~54 字，正是这个维度要量的差异），
+ *      tool-call 块**不算正文**（它的 arguments 已经算进 argsCharsPerCall，不能一份参数数两遍）。
+ *   ③ **usage 在 data.usage.outputTokens**：3070/3070 条 assistant/message 都在 data.usage；
+ *      data.message.usage / record.usage 出现 0 次。
+ *   ④ **stream 在 data.stream 的数组长度上**：3070/3070 条都是数组，元素是
+ *      { type:'chunk' | 'text-chunks', … } 对象，一条消息 5~20 个；data.message.stream 出现 0 次。
+ *      量的是**元素个数**（数长度），不是把数组当字符串量整个 JSON 的长度。
+ * 铁律（本仓库写进 CHANGELOG 的那条）：**算不出来给 null，绝不伪造 0**——
+ *   没有 tool/call（分母 0）→ argsCharsPerCall = null；没有 assistant/message（分母 0）→ 其余三个 = null；
+ *   有消息但一条带 usage 的都没有 → outputTokensPerMsg = null（输出量不可知，不是 0）；
+ *   有消息但一条带 stream 数组的都没有 → streamElsPerMsg = null（没观测到，不是 0 个元素）；
+ *   而「有数据、算出来真的是 0」是**有效观测**（m4-zero），不是 null。
+ * 每个新断言都能被变异咬住（回退实现 → 红），下面每条注释都写了「改哪一行会红」。
+ */
+const M4_ROOT = join(FIXTURE_DIR, 'sessions-metric4')
+const M4_PROJECT = join(M4_ROOT, '--metric4--')
+mkdirSync(M4_PROJECT, { recursive: true })
+
+/** 一条 tool/call：参数按**真实形状**挂在 data.arguments 的字符串上（不是 data.argsRaw / data.args）。 */
+const m4Call = (seq, args) => ({
+  type: 'tool/call', seq, time: 2000 + seq,
+  data: { turn: 1, step: 1, callId: 'call-' + seq, name: 'bash', arguments: args },
+})
+/** 一条 assistant/message：正文在 data.message.content[]、usage 在 **data.usage**、stream 在 **data.stream**。
+ *  outputTokens / stream 传 undefined = 这一条**没有**那一层（用来钉「不可知 → null」那一支）。 */
+const m4Msg = (seq, content, outputTokens, stream) => ({
+  type: 'assistant/message', seq, time: 2000 + seq,
+  data: {
+    turn: 1, step: 1,
+    message: { role: 'assistant', content, source: { kind: 'model' }, id: 'msg-' + seq },
+    ...(outputTokens === undefined ? {} : { usage: { inputTokens: 100, outputTokens, totalTokens: 100 + outputTokens, cacheReadTokens: 0 } }),
+    ...(stream === undefined ? {} : { stream }),
+  },
+})
+const m4Chunks = (n) => Array.from({ length: n }, (_, i) => ({ type: 'chunk', time: 2000 + i, chunk: { type: 'text-delta', text: 'x' } }))
+
+// ① 具体值（四个指标各一个已知数）：
+//    argsCharsPerCall   = (7 + 5) / 2 = 6
+//    asstCharsPerMsg    = ('abcd'+'abcdef' + 'ab'+'abcd') / 2 = 16 / 2 = 8
+//    outputTokensPerMsg = (30 + 10) / 2 = 20
+//    streamElsPerMsg    = (3 + 1) / 2 = 2
+//    同时塞一个 50 字符的 tool-call 块与一个 100 字符的 image 附件：
+//    只要有一个被判进正文，asstCharsPerMsg 就会变成 33 或 58（红）。
+writePlainSession(join(M4_PROJECT, 'm4-ratio'), [
+  { type: 'session', version: 4 },
+  m4Call(1, '{"a":1}'),
+  m4Call(2, 'abcde'),
+  m4Msg(3, [
+    { type: 'text', text: 'abcd' },
+    { type: 'reasoning', text: 'abcdef' },
+    { type: 'tool-call', id: 'c-1', name: 'bash', arguments: 'x'.repeat(50) },
+    { type: 'image', attachment: { attachmentId: 'img-' + 'y'.repeat(100), mediaType: 'image/png', name: 'shot.png' } },
+  ], 30, m4Chunks(3)),
+  m4Msg(4, [
+    { type: 'text', text: 'ab' },
+    { type: 'reasoning', text: 'abcd' },
+  ], 10, m4Chunks(1)),
+], new Date(NOW - 20000))
+// ② 有数据但**算出来真的是 0**：空参数串 / 空 content / outputTokens=0 / stream 是空数组
+//    → 四个都必须 === 0，一个都不许是 null（把任一处「算不出来」的判据提前到 0 上，这条就红）
+writePlainSession(join(M4_PROJECT, 'm4-zero'), [
+  { type: 'session', version: 4 },
+  m4Call(1, ''),
+  m4Msg(2, [], 0, []),
+], new Date(NOW - 19000))
+// ③ 有消息、**没有任何 tool/call** → argsCharsPerCall = null（分母 0，铁律）；其余三个照算 3 / 7 / 2
+writePlainSession(join(M4_PROJECT, 'm4-nullcall'), [
+  { type: 'session', version: 4 },
+  m4Msg(1, [{ type: 'text', text: 'abc' }], 7, m4Chunks(2)),
+], new Date(NOW - 18000))
+// ④ 有调用、**没有任何 assistant/message** → 其余三个 = null（分母 0）；参数字数照算 6
+writePlainSession(join(M4_PROJECT, 'm4-nullasst'), [
+  { type: 'session', version: 4 },
+  m4Call(1, 'abcdef'),
+], new Date(NOW - 17000))
+// ⑤ 有消息、**一条带 usage 的都没有** → outputTokensPerMsg = null（输出量不可知，不是 0）；
+//    同一行的 asstCharsPerMsg = 4 / streamElsPerMsg = 5 证明「只有 usage 这一支降级」
+writePlainSession(join(M4_PROJECT, 'm4-nousage'), [
+  { type: 'session', version: 4 },
+  m4Msg(1, [{ type: 'text', text: 'abcd' }], undefined, m4Chunks(5)),
+], new Date(NOW - 16000))
+// ⑥ 有消息、**一条带 stream 数组的都没有** → streamElsPerMsg = null（没观测到，不是 0 个元素）；
+//    同一行的 asstCharsPerMsg = 3 / outputTokensPerMsg = 5 证明只有 stream 这一支降级
+writePlainSession(join(M4_PROJECT, 'm4-nostream'), [
+  { type: 'session', version: 4 },
+  m4Msg(1, [{ type: 'text', text: 'abc' }], 5, undefined),
+], new Date(NOW - 15000))
+// ⑦ 猜字段陷阱（本仓库被字段名坑过三次）：参数只写在 data.input、正文只写在 data.result /
+//    data.text / data.content、usage 挂在 data.message.usage（错层）、stream 挂在 data.message.stream（错层）
+//    → 参数字数与正文字数是**真实的 0**（量到了、里面没东西），usage / stream 两支是 **null**（不可见）
+writePlainSession(join(M4_PROJECT, 'm4-wrongfield'), [
+  { type: 'session', version: 4 },
+  { type: 'tool/call', seq: 1, time: 21000, data: { turn: 1, step: 1, callId: 'c', name: 'bash', input: 'zzzzzzzzzz' } },
+  {
+    type: 'assistant/message', seq: 2, time: 21001,
+    data: {
+      turn: 1, step: 1,
+      result: 'yyyyyyyyyy', text: 'xxxxxxxx', content: [{ type: 'text', text: 'wwww' }],
+      message: { role: 'assistant', usage: { outputTokens: 99 }, stream: [1, 2, 3] },
+    },
+  },
+], new Date(NOW - 14000))
+// ⑧ 空目录 → 四个都 null（没量到）
+mkdirSync(join(M4_PROJECT, 'm4-empty'), { recursive: true })
+utimesSync(join(M4_PROJECT, 'm4-empty'), new Date(NOW - 13000), new Date(NOW - 13000))
+// ⑨ 坏 zstd 帧 → 四个都 null（扫过这个目录不等于量到了）
+mkdirSync(join(M4_PROJECT, 'm4-broken'), { recursive: true })
+writeFileSync(join(M4_PROJECT, 'm4-broken', 'session.v4.jsonl.zstd'),
+  Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('not-a-frame-at-all')]))
+utimesSync(join(M4_PROJECT, 'm4-broken'), new Date(NOW - 12000), new Date(NOW - 12000))
+
+process.env.GITTREE_SESSIONS_ROOT = M4_ROOT
+mod.resetSessionsCache()
+const m4Res = await call('/git-tree/sessions?limit=200')
+const m4Rows = (m4Res.body || {}).sessions || []
+const m4ById = Object.fromEntries(m4Rows.map(s => [s.id, s]))
+
+// M4-1) 字段契约：每行都**有**这四个键（不是 undefined），值只允许 null / 有限非负数；
+//   前三个是整数（字/次、字/条、token/条），streamElsPerMsg 是 2 位小数
+ok('每行都有 argsCharsPerCall / asstCharsPerMsg / outputTokensPerMsg / streamElsPerMsg 键，值为 null 或有限非负数；前三个是整数、第四个 2 位小数',
+  m4Rows.length === 9
+  && m4Rows.every(s => ['argsCharsPerCall', 'asstCharsPerMsg', 'outputTokensPerMsg'].every(k => Object.prototype.hasOwnProperty.call(s, k)
+    && (s[k] === null || (Number.isInteger(s[k]) && s[k] >= 0))))
+  && m4Rows.every(s => ['streamElsPerMsg'].every(k => Object.prototype.hasOwnProperty.call(s, k)
+    && (s[k] === null || (typeof s[k] === 'number' && Number.isFinite(s[k]) && s[k] >= 0
+      && Math.abs(s[k] * 100 - Math.round(s[k] * 100)) < 1e-9)))),
+  JSON.stringify(m4Rows.map(s => s.id + ':' + [s.argsCharsPerCall, s.asstCharsPerMsg, s.outputTokensPerMsg, s.streamElsPerMsg].join('/'))))
+
+// M4-2) 具体值：参数字数 (7+5)/2 = 6（拿 date.arguments 之外任何一条兜底都算不出 6）
+ok('argsCharsPerCall 具体值 = 6（data.arguments 的 7 + 5 字符 / 2 条 tool/call）',
+  (m4ById['m4-ratio'] || {}).argsCharsPerCall === 6,
+  'm4-ratio=' + (m4ById['m4-ratio'] || {}).argsCharsPerCall)
+
+// M4-3) 具体值：正文 16 字 / 2 条 = 8 —— **reasoning 块算进来**，
+//   若漏掉 reasoning 得 ('abcd'+'ab')/2 = 3；若把 tool-call 的 50 字符参数算进正文得 33；把 image 附件算进得 58
+ok('asstCharsPerMsg 具体值 = 8（含 reasoning 块的 16 字 / 2 条；漏 reasoning 得 3、把 tool-call 参数算进正文得 33）',
+  (m4ById['m4-ratio'] || {}).asstCharsPerMsg === 8,
+  'm4-ratio=' + (m4ById['m4-ratio'] || {}).asstCharsPerMsg)
+
+// M4-4) 具体值：output token (30+10)/2 = 20
+ok('outputTokensPerMsg 具体值 = 20（data.usage.outputTokens 的 30 + 10 / 2 条）',
+  (m4ById['m4-ratio'] || {}).outputTokensPerMsg === 20,
+  'm4-ratio=' + (m4ById['m4-ratio'] || {}).outputTokensPerMsg)
+
+// M4-5) 具体值：stream 元素 (3+1)/2 = 2（把 data.stream 当字符串量长度会得到几千）
+ok('streamElsPerMsg 具体值 = 2（data.stream 的 3 + 1 个元素 / 2 条；量成 JSON 字符串长度会得到几千）',
+  (m4ById['m4-ratio'] || {}).streamElsPerMsg === 2,
+  'm4-ratio=' + (m4ById['m4-ratio'] || {}).streamElsPerMsg)
+
+// M4-6) 铁律第一条：没有任何 tool/call → argsCharsPerCall 是 null（不是 0）；其余三个照算
+ok('铁律：m4-nullcall 没有一条 tool/call → argsCharsPerCall === null（分母 0，绝不伪造 0）；asstCharsPerMsg=3 / outputTokensPerMsg=7 / streamElsPerMsg=2',
+  (m4ById['m4-nullcall'] || {}).argsCharsPerCall === null
+  && (m4ById['m4-nullcall'] || {}).asstCharsPerMsg === 3
+  && (m4ById['m4-nullcall'] || {}).outputTokensPerMsg === 7
+  && (m4ById['m4-nullcall'] || {}).streamElsPerMsg === 2,
+  JSON.stringify(m4ById['m4-nullcall']))
+
+// M4-7) 铁律第二条：没有任何 assistant/message → 其余三个都是 null（不是 0）；参数字数照算 6
+ok('铁律：m4-nullasst 没有任何 assistant/message → asstCharsPerMsg / outputTokensPerMsg / streamElsPerMsg 全是 null（分母 0）；argsCharsPerCall=6',
+  (m4ById['m4-nullasst'] || {}).asstCharsPerMsg === null
+  && (m4ById['m4-nullasst'] || {}).outputTokensPerMsg === null
+  && (m4ById['m4-nullasst'] || {}).streamElsPerMsg === null
+  && (m4ById['m4-nullasst'] || {}).argsCharsPerCall === 6,
+  JSON.stringify(m4ById['m4-nullasst']))
+
+// M4-8) 0 与 null 严格分开：有数据而算出真的 0 → 四个都必须是 **0**，一个都不许是 null
+ok('0 与 null 分开：m4-zero（空参数串 / 空 content / outputTokens=0 / 空 stream 数组）四个指标都 === 0，不是 null',
+  Object.is((m4ById['m4-zero'] || {}).argsCharsPerCall, 0)
+  && Object.is((m4ById['m4-zero'] || {}).asstCharsPerMsg, 0)
+  && Object.is((m4ById['m4-zero'] || {}).outputTokensPerMsg, 0)
+  && Object.is((m4ById['m4-zero'] || {}).streamElsPerMsg, 0),
+  JSON.stringify(m4ById['m4-zero']))
+
+// M4-9) usage 通道缺失 → null（不是 0），而同行的正文与 stream 照算 —— 三支互不牵连
+ok('m4-nousage（有消息、bad usage 全缺）：outputTokensPerMsg === null（不可知，不是 0）；asstCharsPerMsg=4 / streamElsPerMsg=5 照算',
+  (m4ById['m4-nousage'] || {}).outputTokensPerMsg === null
+  && (m4ById['m4-nousage'] || {}).asstCharsPerMsg === 4
+  && (m4ById['m4-nousage'] || {}).streamElsPerMsg === 5,
+  JSON.stringify(m4ById['m4-nousage']))
+
+// M4-10) stream 通道缺失 → null（不是 0），同行正文与 output token 照算
+ok('m4-nostream（有消息、stream 全缺）：streamElsPerMsg === null（没观测到，不是 0 个元素）；asstCharsPerMsg=3 / outputTokensPerMsg=5 照算',
+  (m4ById['m4-nostream'] || {}).streamElsPerMsg === null
+  && (m4ById['m4-nostream'] || {}).asstCharsPerMsg === 3
+  && (m4ById['m4-nostream'] || {}).outputTokensPerMsg === 5,
+  JSON.stringify(m4ById['m4-nostream']))
+
+// M4-11) 猜字段陷阱：参数只写在 data.input、正文只写在 data.result/text/content →
+//   参数字数与正文字数是**真实的 0**（量到了、里面没东西）；usage / stream 挂在错层 → **null**
+ok('猜字段陷阱：m4-wrongfield（参数在 data.input、正文在 data.result/text/content）argsCharsPerCall===0 且 asstCharsPerMsg===0；usage/stream 挂错层 → 两者 null',
+  Object.is((m4ById['m4-wrongfield'] || {}).argsCharsPerCall, 0)
+  && Object.is((m4ById['m4-wrongfield'] || {}).asstCharsPerMsg, 0)
+  && (m4ById['m4-wrongfield'] || {}).outputTokensPerMsg === null
+  && (m4ById['m4-wrongfield'] || {}).streamElsPerMsg === null,
+  JSON.stringify(m4ById['m4-wrongfield']))
+
+// M4-12) 没量到（空目录 / 坏 zstd 帧）→ 四个都是 null，不因「列到了这个目录」就报 0
+ok('空目录 m4-empty 与坏 zstd 帧 m4-broken：四个指标全是 null（没量到 ≠ 0）',
+  ['argsCharsPerCall', 'asstCharsPerMsg', 'outputTokensPerMsg', 'streamElsPerMsg'].every(k =>
+    (m4ById['m4-empty'] || {})[k] === null && (m4ById['m4-broken'] || {})[k] === null),
+  JSON.stringify({ empty: m4ById['m4-empty'], broken: m4ById['m4-broken'] }))
+
+// M4-13) /stats 与清单走同一份 publicSession 投影：四个字段逐字相同
+const m4Stats = await call('/git-tree/stats?sessionId=m4-ratio')
+const m4StatsSession = (m4Stats.body || {}).session || {}
+ok('stats 的 session 里四个字段与清单逐字相同（6 / 8 / 20 / 2）',
+  m4Stats.status === 200 && m4StatsSession.argsCharsPerCall === 6 && m4StatsSession.asstCharsPerMsg === 8
+  && m4StatsSession.outputTokensPerMsg === 20 && m4StatsSession.streamElsPerMsg === 2,
+  JSON.stringify({
+    status: m4Stats.status,
+    args: m4StatsSession.argsCharsPerCall,
+    asst: m4StatsSession.asstCharsPerMsg,
+    out: m4StatsSession.outputTokensPerMsg,
+    stream: m4StatsSession.streamElsPerMsg,
+  }))
+
+// M4-14) 纯函数边界（argsCharsPerCallOf）：整数取整；空参数是 0；**分母 0 / 没读到文件 / 坏数据一律 null**
+const m4PureArgs = [
+  mod.argsCharsPerCallOf(17, 2, 1),   // 9（8.5 四舍五入）
+  mod.argsCharsPerCallOf(0, 2, 1),    // 0（真的都没参数）
+  mod.argsCharsPerCallOf(0, 0, 1),    // null（分母 0）
+  mod.argsCharsPerCallOf(6, 0, 1),    // null（分母 0，且 6 字不许被丢掉）
+  mod.argsCharsPerCallOf(6, 2, 0),    // null（没读到文件）
+  mod.argsCharsPerCallOf(NaN, 2, 1),  // null（坏数据）
+  mod.argsCharsPerCallOf(-1, 2, 1),   // null（负字数不可能）
+]
+ok('argsCharsPerCallOf 边界：17/2 四舍五入=9；0/2=0；**0/0 与 readFiles=0 一律 null**；NaN/负数字数 null',
+  m4PureArgs[0] === 9 && Object.is(m4PureArgs[1], 0)
+  && m4PureArgs[2] === null && m4PureArgs[3] === null && m4PureArgs[4] === null
+  && m4PureArgs[5] === null && m4PureArgs[6] === null,
+  JSON.stringify(m4PureArgs))
+
+// M4-15) 纯函数边界（asstCharsPerMsgOf）：16/2=8；0/2=0；分母 0 / 没读到文件 / 坏数据 → null
+const m4PureAsst = [
+  mod.asstCharsPerMsgOf(16, 2, 1),   // 8
+  mod.asstCharsPerMsgOf(0, 2, 1),    // 0（真的没正文）
+  mod.asstCharsPerMsgOf(0, 0, 1),    // null（分母 0）
+  mod.asstCharsPerMsgOf(8, 0, 1),    // null（分母 0）
+  mod.asstCharsPerMsgOf(8, 2, 0),    // null（没读到文件）
+  mod.asstCharsPerMsgOf(Infinity, 2, 1), // null（坏数据）
+]
+ok('asstCharsPerMsgOf 边界：16/2=8；0/2=0；**0/0 与 readFiles=0 一律 null**；Infinity null',
+  m4PureAsst[0] === 8 && Object.is(m4PureAsst[1], 0) && m4PureAsst[2] === null
+  && m4PureAsst[3] === null && m4PureAsst[4] === null && m4PureAsst[5] === null,
+  JSON.stringify(m4PureAsst))
+
+// M4-16) 纯函数边界（outputTokensPerMsgOf）：**usageHits=0 是 null（不可知）**，而 hits>0 且 0 → 真实的 0
+//    （这两支相邻而行，把其中一支写成另一支的判据必红）
+const m4PureOut = [
+  mod.outputTokensPerMsgOf(40, 2, 2, 1),  // 20
+  mod.outputTokensPerMsgOf(0, 1, 2, 1),   // 0（有 usage、token 真的是 0）
+  mod.outputTokensPerMsgOf(0, 0, 2, 1),   // null（一条带 usage 的都没有 = 不可知）
+  mod.outputTokensPerMsgOf(99, 0, 2, 1),  // null（有 token 数但没有一条带 usage 的消息 = 坏数据）
+  mod.outputTokensPerMsgOf(0, 0, 0, 1),   // null（分母 0）
+  mod.outputTokensPerMsgOf(10, 1, 1, 0),  // null（没读到文件）
+]
+ok('outputTokensPerMsgOf 边界：40/2=20；**hits>0 且 0 → 真实 0**；hits=0 → null（不可知）；分母 0 / 没读到文件 null',
+  m4PureOut[0] === 20 && Object.is(m4PureOut[1], 0) && m4PureOut[2] === null
+  && m4PureOut[3] === null && m4PureOut[4] === null && m4PureOut[5] === null,
+  JSON.stringify(m4PureOut))
+
+// M4-17) 纯函数边界（streamElsPerMsgOf）：2 位小数（4/3 = 1.33）；**streamHits=0 是 null**；hits>0 且 0 → 真实 0
+const m4PureStream = [
+  mod.streamElsPerMsgOf(4, 2, 2, 1),     // 2
+  mod.streamElsPerMsgOf(4, 3, 3, 1),     // 1.33（2 位小数，不是 1.333…）
+  mod.streamElsPerMsgOf(0, 1, 2, 1),     // 0（stream 是空数组）
+  mod.streamElsPerMsgOf(0, 0, 2, 1),     // null（一条带 stream 的都没有）
+  mod.streamElsPerMsgOf(0, 0, 0, 1),     // null（分母 0）
+  mod.streamElsPerMsgOf(6, 2, 2, 0),     // null（没读到文件）
+]
+ok('streamElsPerMsgOf 边界：4/3=1.33（2 位小数）；**hits>0 且 0 → 真实 0**；hits=0 → null；分母 0 / 没读到文件 null',
+  m4PureStream[0] === 2 && m4PureStream[1] === 1.33 && Object.is(m4PureStream[2], 0)
+  && m4PureStream[3] === null && m4PureStream[4] === null && m4PureStream[5] === null,
+  JSON.stringify(m4PureStream))
+
+// M4-18) 不倒退：插入四个字段没挤掉别的投影键，也没改既有口径
+ok('插键不倒退：m4-ratio 的 records=5 / toolCalls=2 / resultCharsPerCall=null / burn / pressure / statsReady 仍在且口径未变',
+  (m4ById['m4-ratio'] || {}).records === 5
+  && (m4ById['m4-ratio'] || {}).toolCalls === 2
+  && (m4ById['m4-ratio'] || {}).resultCharsPerCall === null
+  && (m4ById['m4-ratio'] || {}).statsReady === true
+  && Object.prototype.hasOwnProperty.call(m4ById['m4-ratio'] || {}, 'burn')
+  && Object.prototype.hasOwnProperty.call(m4ById['m4-ratio'] || {}, 'pressure'),
+  JSON.stringify({ records: (m4ById['m4-ratio'] || {}).records, toolCalls: (m4ById['m4-ratio'] || {}).toolCalls, statsReady: (m4ById['m4-ratio'] || {}).statsReady }))
+
+// M4-19) **本版不加排序键**：SESSION_SORT_KEYS 仍是 20 个，且四个新名一个都不在里面
+//    （直接读 index.js 源码 —— 与 test/logic.mjs 278 号断言读同一行）
+const m4HostSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
+const m4SortKeysSrc = (/const SESSION_SORT_KEYS = \[([^\]]*)\]/.exec(m4HostSrc) || [])[1] || ''
+const m4SortKeys = m4SortKeysSrc.split(',').map(k => k.trim().replace(/^'|'$/g, '')).filter(Boolean)
+ok('本版不加排序键：SESSION_SORT_KEYS 仍是 20 个，且 argsCharsPerCall / asstCharsPerMsg / outputTokensPerMsg / streamElsPerMsg 一个都不在里面',
+  m4SortKeys.length === 20
+  && ['argsCharsPerCall', 'asstCharsPerMsg', 'outputTokensPerMsg', 'streamElsPerMsg'].every(k => m4SortKeys.indexOf(k) < 0),
+  'n=' + m4SortKeys.length + ' keys=' + m4SortKeys.join(','))
+
 delete process.env.GITTREE_SESSIONS_ROOT
 mod.resetSessionsCache()
 
