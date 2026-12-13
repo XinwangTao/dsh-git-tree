@@ -1166,7 +1166,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 436; /* 426 / 427 / 428 / 429 / 430 / 431 / 432（v1.96.0 边界补钉：60 秒/分两侧 + ratio 0.67 / 1.5 + successRate 0.7 + kinds 1 + count 3 + 两位数补零 10 + 空转 tokenRatio 0.7）+ 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增）+ 433 / 434 / 435（v1.97.0 失效哨兵补钉：.gt-sessions-list:focus-visible 与 .gt-row:focus-visible 的「不占空间 + offset 负值」契约各自单独钉住（它们没有 all:unset，319–323 扫不到）+ 工具结果行 kind 闸门真喂无 kind / tool / tool-call 三种 kind 各自整行丢掉、command 走 xref 且丢 argsRaw/isError）+ 436（v1.101.0 第三份手抄表补钉：scripts/audit-sort-keys.mjs 的 SORT_KEYS 与 SESSION_SORT_KEYS 逐字一致（含顺序）—— v1.99.0「audit 停在 17 键」那种漂移以前整套测试全绿） */
+const EXTRA_TOTAL = 445; /* 426 / 427 / 428 / 429 / 430 / 431 / 432（v1.96.0 边界补钉：60 秒/分两侧 + ratio 0.67 / 1.5 + successRate 0.7 + kinds 1 + count 3 + 两位数补零 10 + 空转 tokenRatio 0.7）+ 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增）+ 433 / 434 / 435（v1.97.0 失效哨兵补钉：.gt-sessions-list:focus-visible 与 .gt-row:focus-visible 的「不占空间 + offset 负值」契约各自单独钉住（它们没有 all:unset，319–323 扫不到）+ 工具结果行 kind 闸门真喂无 kind / tool / tool-call 三种 kind 各自整行丢掉、command 走 xref 且丢 argsRaw/isError）+ 436（v1.101.0 第三份手抄表补钉：scripts/audit-sort-keys.mjs 的 SORT_KEYS 与 SESSION_SORT_KEYS 逐字一致（含顺序）—— v1.99.0「audit 停在 17 键」那种漂移以前整套测试全绿）+ 437 / 438 / 439 / 440 / 441 / 442 / 443 / 444 / 445（v1.102.0 三处字段假设缺陷：compaction/end.data.error 才是压缩失败信号（start.data.reason 实测 0/6725）、end 不产节点、command/run + command/done 不映射且 type==='command' 是死分支、未配对 tool/call 不再写 isError:false） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -9037,6 +9037,148 @@ testExtra('436 audit 脚本的 SORT_KEYS 与 SESSION_SORT_KEYS 逐字一致（�
   assert.deepEqual(auditKeys, X.SESSION_SORT_KEYS,
     '第三份手抄表与 SESSION_SORT_KEYS 不一致：audit [' + auditKeys.join(',')
     + '] / 客户端 [' + X.SESSION_SORT_KEYS.join(',') + ']');
+});
+
+/* ── 437~445 三处字段假设缺陷（v1.102.0 补钉）────────────────────────────────
+ * 三个缺陷都是「读了一个不存在的字段 / 读了一个不存在的 type / 把一个不知道写成成功」，
+ * 由全量盘数据穷举发现（1350 个会话、955136 条记录、逐帧解压）：
+ *   · 缺陷一：compaction/start.data.reason 出现 **0 次**（6725 条 start 的 data 只有
+ *     {compactionId, turn[, sourceCommandId]}）；真正的失败信号是 compaction/end.data.error
+ *     （6723 条 end 里 2667 条带 error = 39.67%，实测全是字符串）。
+ *   · 缺陷二：type === 'command' 出现 **0 次**（真实是 command/run 23 + command/done 23）。
+ *   · 缺陷三：127938 个 tool/call 里有 3 个没等到 result，旧代码把它们写成 isError: false。
+ * 全部钉在导出的纯函数 mapRecords 上：不读盘、不建路由、任何机器上同一结论。
+ * 回退验证（逐个改动单独回退，确认对应断言变红）见 CHANGELOG 那一版的重跑记录。
+ */
+const MAP_LINES_OF = (records) => records.map((r) => JSON.stringify(r));
+const mapRecordsOrDie = (records) => {
+  assert.ok(HOST && typeof HOST.mapRecords === 'function',
+    'index.js 没有导出 mapRecords' + (HOST_ERR ? '：' + HOST_ERR : ''));
+  return HOST.mapRecords(MAP_LINES_OF(records), undefined);
+};
+const oneCompactionNode = (records) => {
+  const out = mapRecordsOrDie(records);
+  assert.strictEqual(out.nodes.length, 1,
+    '应当恰好 1 个压缩节点，实际 ' + JSON.stringify(out.nodes));
+  return out.nodes[0];
+};
+
+/* 437 缺陷一正例：compaction/end.data.error 真的被读到，节点标 failed 并带上错误串。
+ * 回退 = 删掉 compaction/end 分支（或退回只读 start.reason）：这条立刻红。 */
+testExtra('437 compaction/end.data.error → 压缩节点 failed=true 且 error 原样（以前这个字段没人读）', () => {
+  const node = oneCompactionNode([
+    { type: 'compaction/start', seq: 1, time: 1000, data: { compactionId: 'k1', turn: 3 } },
+    { type: 'compaction/end', seq: 2, time: 1200, data: { compactionId: 'k1', turn: 3, error: 'Connection error.' } },
+  ]);
+  assert.strictEqual(node.kind, 'compaction');
+  assert.strictEqual(node.failed, true, 'failed 必须是 true：' + JSON.stringify(node));
+  assert.strictEqual(node.error, 'Connection error.');
+  assert.strictEqual(node.turn, 3);
+  assert.ok(!('tokens' in node), '没有 summary 就不许有 tokens：' + JSON.stringify(node));
+});
+
+/* 438 反例：不带 error 的 end 不许「补一个 false」—— 键必须缺席（真实成功时才由 summary 出 token）。 */
+testExtra('438 不带 error 的 compaction/end：failed / error 键缺席（不是 false —— 不伪造「成功」）', () => {
+  const node = oneCompactionNode([
+    { type: 'compaction/start', seq: 1, time: 1000, data: { compactionId: 'k2', turn: 1 } },
+    { type: 'compaction/end', seq: 2, time: 1200, data: { compactionId: 'k2', turn: 1 } },
+  ]);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(node, 'failed'), false,
+    'failed 不许出现：' + JSON.stringify(node));
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(node, 'error'), false,
+    'error 不许出现：' + JSON.stringify(node));
+});
+
+/* 439 end 只补标记、不产节点：两个不同 compactionId → 2 个节点（不是 3 行），失败的只有 k1。 */
+testExtra('439 compaction/end 不产节点、不计 totalRecords：2 次压缩仍是 2 个节点，只有带 error 那条 failed', () => {
+  const out = mapRecordsOrDie([
+    { type: 'compaction/start', seq: 1, time: 1000, data: { compactionId: 'k1' } },
+    { type: 'compaction/end', seq: 2, time: 1200, data: { compactionId: 'k1', error: 'boom' } },
+    { type: 'compaction/start', seq: 4, time: 1400, data: { compactionId: 'k2' } },
+    { type: 'compaction/end', seq: 5, time: 1500, data: { compactionId: 'k2' } },
+  ]);
+  assert.strictEqual(out.nodes.length, 2, JSON.stringify(out.nodes));
+  assert.strictEqual(out.totalRecords, 2, 'totalRecords 只数节点，不数 end');
+  assert.strictEqual(out.nodes[0].failed, true);
+  assert.ok(!('failed' in out.nodes[1]), 'k2 没 error 就不许有 failed：' + JSON.stringify(out.nodes[1]));
+});
+
+/* 440 孤儿 end（没有 start）：不建节点 —— end 不带任何代价，凭空一行等于多报一次压缩。 */
+testExtra('440 孤儿 compaction/end（没有 start）：不产节点、totalRecords=0（不凭空多一次压缩）', () => {
+  const out = mapRecordsOrDie([
+    { type: 'compaction/end', seq: 1, time: 1000, data: { compactionId: 'k-orphan', error: 'Connection error.' } },
+  ]);
+  assert.strictEqual(out.nodes.length, 0, JSON.stringify(out.nodes));
+  assert.strictEqual(out.totalRecords, 0);
+});
+
+/* 441 缺陷二：真实类型 command/run + command/done **当前不映射**（已知缺口，46 条）。
+ * 这条钉的是「别以为能看到斜杠命令」：接上去要动 client 渲染，谁接了谁就得改这条。 */
+testExtra('441 真实类型 command/run + command/done 都不产节点（已知缺口，注释已标 0 覆盖 / 不触发）', () => {
+  const out = mapRecordsOrDie([
+    { type: 'command/run', seq: 1, time: 1000, data: { commandId: 'cmd-1', name: 'roles', args: ' planner x' } },
+    { type: 'command/done', seq: 2, time: 1100, data: { commandId: 'cmd-1', kind: 'success', text: 'ok' } },
+  ]);
+  assert.strictEqual(out.nodes.length, 0, JSON.stringify(out.nodes));
+  assert.strictEqual(out.totalRecords, 0);
+});
+
+/* 442 那个分支只被一个真实数据里不存在的 type 触发：合成一条 type:'command' 才出得了行。 */
+testExtra("442 type === 'command' 分支只能被真实数据里不存在的 type 触发（合成一条才出 kind=command）", () => {
+  const out = mapRecordsOrDie([
+    { type: 'command', seq: 1, time: 1000, data: { command: 'goal' } },
+  ]);
+  assert.strictEqual(out.nodes.length, 1, JSON.stringify(out.nodes));
+  assert.strictEqual(out.nodes[0].kind, 'command');
+  assert.strictEqual(out.nodes[0].command, 'goal');
+});
+
+/* 443 缺陷三（核心铁律）：没等到结果的调用**不设 isError** —— 未知就是未知。 */
+testExtra('443 未配对 tool/call：兜底节点不带 isError 键（未知，不是 false），其余字段照旧', () => {
+  const out = mapRecordsOrDie([
+    { type: 'tool/call', seq: 2, time: 1000, data: { callId: 'c-x', name: 'pwsh', arguments: '{"command":"ls -la"}' } },
+  ]);
+  assert.strictEqual(out.nodes.length, 1);
+  const node = out.nodes[0];
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(node, 'isError'), false,
+    'isError 必须缺席（以前是固定 false）：' + JSON.stringify(node));
+  assert.strictEqual(node.kind, 'tool-result');
+  assert.strictEqual(node.callId, 'c-x');
+  assert.strictEqual(node.name, 'pwsh');
+  assert.strictEqual(node.argsRaw, '{"command":"ls -la"}');
+  assert.strictEqual(out.totalRecords, 1);
+});
+
+/* 444 正对照：配对成功的路径不许被上一条改坏 —— isError 仍是真布尔。 */
+testExtra('444 配对成功的 tool/result 仍给布尔 isError（false / true 都是真判断），没被缺陷三的修法改坏', () => {
+  const out = mapRecordsOrDie([
+    { type: 'tool/call', seq: 1, time: 1000, data: { callId: 'a', name: 'read' } },
+    { type: 'tool/result', seq: 2, time: 1001, data: { callId: 'a', message: { isError: false } } },
+    { type: 'tool/call', seq: 3, time: 1002, data: { callId: 'b', name: 'grep' } },
+    { type: 'tool/result', seq: 4, time: 1003, data: { callId: 'b', message: { isError: true } } },
+  ]);
+  const byCall = {};
+  out.nodes.forEach((n) => { byCall[n.callId] = n; });
+  assert.strictEqual(byCall.a.isError, false, JSON.stringify(byCall.a));
+  assert.strictEqual(byCall.b.isError, true, JSON.stringify(byCall.b));
+});
+
+/* 445 错误串的边界：超长只留 200 字符（带省略号），非字符串也照样标 failed。 */
+testExtra('445 compaction/end 的 error 只留 200 字符（超长截断）、非字符串也标 failed', () => {
+  const long = 'x'.repeat(500);
+  const cut = oneCompactionNode([
+    { type: 'compaction/start', seq: 1, time: 1000, data: { compactionId: 'k1' } },
+    { type: 'compaction/end', seq: 2, time: 1200, data: { compactionId: 'k1', error: long } },
+  ]);
+  assert.strictEqual(cut.failed, true);
+  assert.strictEqual(cut.error.length, 201, '200 字符 + 省略号，实际 ' + cut.error.length);
+  assert.ok(cut.error.slice(-1) === '…', JSON.stringify(cut.error.slice(-3)));
+  const obj = oneCompactionNode([
+    { type: 'compaction/start', seq: 1, time: 1000, data: { compactionId: 'k2' } },
+    { type: 'compaction/end', seq: 2, time: 1200, data: { compactionId: 'k2', error: { message: 'io' } } },
+  ]);
+  assert.strictEqual(obj.failed, true);
+  assert.ok(String(obj.error).indexOf('io') >= 0, JSON.stringify(obj));
 });
 
 if (extraFailures.length) {

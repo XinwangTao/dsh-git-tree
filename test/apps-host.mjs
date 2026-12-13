@@ -3049,13 +3049,18 @@ ok('未配对 tool/call：totalRecords 计入兜底节点（3 个节点 → tota
   orphanRes.status === 200 && oNodes.length === 3 && orphanRes.body.totalRecords === 3,
   JSON.stringify({ status: orphanRes.status, n: oNodes.length, total: (orphanRes.body || {}).totalRecords }))
 
-ok('未配对 tool/call：兜底节点形状不变（seq 取 call 的 seq、kind=tool-result、带 callId/name/argsRaw、isError=false）',
+/* ⚠️ v1.102.0：这条断言以前钉的是 `isError === false` —— 那是在钉一个**虚构的事实**：
+ * 没等到结果的调用成功与否不可知（全量实测 127938 个 tool/call 里有 3 个没有 result）。
+ * 修法不是改 false 为 true，而是**根本不写这个键**；断言同步改成「键必须缺席」。
+ * 强度只增不减：退回 isError:false 会红，改成 isError:true 也会红。 */
+ok('未配对 tool/call：兜底节点形状不变（seq 取 call 的 seq、kind=tool-result、带 callId/name/argsRaw），但**不带 isError**（未知，不是 false）',
   (() => {
     const n = oNodes.find(x => x.callId === 'call_ORPHAN') || {}
     return n.seq === 3 && n.kind === 'tool-result' && n.name === 'pwsh'
-      && typeof n.argsRaw === 'string' && n.argsRaw.includes('ls -la') && n.isError === false
+      && typeof n.argsRaw === 'string' && n.argsRaw.includes('ls -la')
+      && !Object.prototype.hasOwnProperty.call(n, 'isError')
   })(),
-  JSON.stringify(oNodes.map(n => ({ seq: n.seq, kind: n.kind, callId: n.callId }))))
+  JSON.stringify(oNodes.map(n => ({ seq: n.seq, kind: n.kind, callId: n.callId, isError: n.isError }))))
 
 const pairedRes = await call('/git-tree/history?sessionId=sess-paired-control')
 const pairNodes = (pairedRes.body && pairedRes.body.nodes) || []
@@ -5632,7 +5637,290 @@ ok('跑完后本机 apps.json 与开跑前一致', hadUserConfig
     kindCmd.length === 1 && kindCmd[0].glyph === 'xref' && kindCmd[0].isError === false
     && kindCmd[0].detail === '',
     JSON.stringify(kindCmd.map((r) => [r.glyph, r.isError, r.detail])))
+  /* v1.102.0：未配对 tool/call 的兜底节点不再带 isError（未知不是成功）。
+   * 键缺席之后 client 仍必须出 1 行、不被判成 error —— client 只有 `node.isError === true`
+   * 这一条判据（classify / 行投影），没有第三种状态，所以「未知」在这里表现为「不点亮红色」，
+   * 不再是「声称成功」。真要显示「未知」得另开一次 client 改动，不在本次范围。 */
+  const kindNoFlag = KIND.buildRelayTree([{ seq: 2, time: 1000, kind: 'tool-result', callId: 'c-x', name: 'pwsh', argsRaw: '{"command":"ls -la"}' }], [], []).rows
+  ok('未配对调用去掉 isError 键之后 client 仍出 1 行、name/参数都在、不当成错误行（不会崩）',
+    kindNoFlag.length === 1 && kindNoFlag[0].name === 'pwsh' && kindNoFlag[0].glyph !== 'error',
+    JSON.stringify(kindNoFlag.map((r) => [r.name, r.glyph, r.isError])))
 }
+
+/* ===== 压缩失败信号：compaction/end.data.error 必须真的走到 /history（v1.102.0）=====
+ * 缺陷一：index.js 读的是 compaction/start.data.reason —— 全量实测（1350 个会话 / 955136 条
+ * 记录）6725 条 start 里 data.reason 出现 **0 次**，那个键永远是空的；真正的失败信号
+ * compaction/end.data.error 有 2667/6723 = 39.67% 带值（实测全是字符串，如 "Connection error."），
+ * 此前 index.js 与 client.js 都没有读它。
+ * 这里走真路由（不直接调 mapRecords），钉两件事：
+ *   ① 失败真的被标记成 failed=true + error 原串；
+ *   ② compaction/end 不额外产行（它只给同 compactionId 的 start 补标记，不 push）。
+ * 回退 = 删掉 compaction/end 分支：第一条立刻红。 */
+const CMP_ROOT = join(FIXTURE_DIR, 'sessions-compaction-end')
+const CMP_PROJECT = join(CMP_ROOT, '--compaction-end--')
+mkdirSync(CMP_PROJECT, { recursive: true })
+writePlainSession(join(CMP_PROJECT, 'cmp-failed'), [
+  { type: 'session', version: 4, seq: 0, time: 1 },
+  { type: 'user/message', seq: 1, time: 2, data: { content: [{ type: 'text', text: '压缩失败了也要留痕' }] } },
+  { type: 'compaction/start', seq: 2, time: 3, data: { compactionId: 'k-fail', turn: 1 } },
+  { type: 'compaction/end', seq: 3, time: 4, data: { compactionId: 'k-fail', turn: 1, error: 'Connection error.' } },
+], new Date(NOW - 12000))
+writePlainSession(join(CMP_PROJECT, 'cmp-ok'), [
+  { type: 'session', version: 4, seq: 0, time: 1 },
+  { type: 'compaction/start', seq: 1, time: 2, data: { compactionId: 'k-ok', turn: 1 } },
+  { type: 'compaction/end', seq: 2, time: 3, data: { compactionId: 'k-ok', turn: 1 } },
+  { type: 'compaction/summary', seq: 3, time: 4, data: { compactionId: 'k-ok', turn: 1, shadowedTokenCount: 61359 } },
+], new Date(NOW - 11000))
+process.env.GITTREE_SESSIONS_ROOT = CMP_ROOT
+mod.resetSessionsCache()
+
+const cmpFailRes = await call('/git-tree/history?sessionId=cmp-failed')
+const cmpFailNodes = (cmpFailRes.body || {}).nodes || []
+const cmpFailNode = cmpFailNodes.find(n => n.kind === 'compaction') || {}
+ok('压缩失败信号到 /history：compaction/end.data.error → 节点 failed=true 且 error 原串（以前这个字段没人读）',
+  cmpFailRes.status === 200 && cmpFailNode.failed === true && cmpFailNode.error === 'Connection error.',
+  JSON.stringify({ status: cmpFailRes.status, node: cmpFailNode }))
+ok('compaction/end 不额外产行：失败会话仍是 2 个节点（user + compaction）、totalRecords=2',
+  cmpFailNodes.length === 2 && (cmpFailRes.body || {}).totalRecords === 2,
+  JSON.stringify({ n: cmpFailNodes.length, total: (cmpFailRes.body || {}).totalRecords, kinds: cmpFailNodes.map(n => n.kind) }))
+const cmpOkRes = await call('/git-tree/history?sessionId=cmp-ok')
+const cmpOkNode = ((cmpOkRes.body || {}).nodes || []).find(n => n.kind === 'compaction') || {}
+ok('成功的压缩不带 failed / error 键，但代价（tokens=61359）照旧在 —— 两条路径互不干扰',
+  cmpOkNode.tokens === 61359
+  && !Object.prototype.hasOwnProperty.call(cmpOkNode, 'failed')
+  && !Object.prototype.hasOwnProperty.call(cmpOkNode, 'error'),
+  JSON.stringify(cmpOkNode))
+
+delete process.env.GITTREE_SESSIONS_ROOT
+mod.resetSessionsCache()
+
+/* ===== 两个新维度（v1.83.0）：resultCharsPerCall / stepMedianMs =====
+ * 为什么挑这两个：200 大会话生产窗口普查 52 个候选维度，它们各自与已发布 18 键的最高 |rho|
+ * 都远低于 0.8 的共线线（本机全量复核实测 0.4922 / 0.4420），且几乎每个会话一个取值。
+ * 本版**只算值 + 进 /sessions 响应，不加进 SESSION_SORT_KEYS**：加排序键要同时改
+ * index.js / client.js / scripts/audit-sort-keys.mjs 三份手抄表与中英文案，是下一版的事。
+ *
+ * 两个口径都在真实盘上核过（1352 个会话 / 373377 条 step+tool/result 记录）：
+ *   ① **返回正文在 data.message.content[].text 上**，不在 data.result / data.content / data.text
+ *      —— 那三个路径在 128762 条 tool/result 里出现 0 次（穷举过，不是猜的）；另有 1595 个
+ *      image 块（attachment 引用）按铁律整块跳过。下面 rs-wrongfield 就钉这件事。
+ *   ② **step 按 (turn, step) 配对**，第 i 个 start 配第 i 个 end：实测 122316 start / 122299 end，
+ *      17 条 start 没有 end；按 seq 顺序硬配会让这 17 条各偷走下一步的 end（全错且错得很像真的）。
+ *      下面 rs-pairkey 就钉这件事（缺一条 end 时按全局顺序配会得到 1100，按 (turn,step) 得到 100）。
+ * 四条铁律断言（算不出来给 null，绝不伪造 0）：没有 tool/result → null；分母 0 → null；
+ * 没有 step 配对 → null；耗时全坏 → null。而「有结果但正文全空」是量出来的 0，不是 null。
+ */
+const RS_ROOT = join(FIXTURE_DIR, 'sessions-resultstep')
+const RS_PROJECT = join(RS_ROOT, '--resultstep--')
+mkdirSync(RS_PROJECT, { recursive: true })
+
+/** 一条 tool/result：正文按**真实形状**挂在 data.message.content[].text 上（不是 data.result）。 */
+const rsResult = (seq, text, extraBlock) => ({
+  type: 'tool/result', seq, time: 1000 + seq,
+  data: {
+    turn: 1, step: 1,
+    message: {
+      role: 'tool',
+      toolCallId: 'call-' + seq,
+      content: [{ type: 'text', text }, ...(extraBlock ? [extraBlock] : [])],
+      isError: false,
+    },
+  },
+})
+const rsStep = (kind, turn, step, seq, time) => ({ type: 'step/' + kind, seq, time, data: { turn, step } })
+
+// ① 具体值：2 条结果（'abcd' + 'ab' = 6 字）→ 3 字/次；3 对步骤 200 / 100 / 201 → 中位数 200
+//    第二个参数位置塞一个 100 字符的 image attachment：被判进来就会变成 (6+100)/2 = 53
+writePlainSession(join(RS_PROJECT, 'rs-ratio'), [
+  { type: 'session', version: 4 },
+  rsResult(1, 'abcd', { type: 'image', attachment: { attachmentId: 'img-' + 'x'.repeat(100), mediaType: 'image/png', name: 'shot.png' } }),
+  rsResult(2, 'ab'),
+  rsStep('start', 1, 1, 11, 1000), rsStep('end', 1, 1, 12, 1200),
+  rsStep('start', 1, 2, 13, 2000), rsStep('end', 1, 2, 14, 2100),
+  rsStep('start', 1, 3, 15, 3000), rsStep('end', 1, 3, 16, 3201),
+], new Date(NOW - 9000))
+// ② 偶数个配对：100 与 201 → 中位数 150.5（取整或截断都会红）
+writePlainSession(join(RS_PROJECT, 'rs-even'), [
+  { type: 'session', version: 4 },
+  rsResult(1, 'x'),
+  rsStep('start', 1, 1, 2, 1000), rsStep('end', 1, 1, 3, 1100),
+  rsStep('start', 1, 2, 4, 5000), rsStep('end', 1, 2, 5, 5201),
+], new Date(NOW - 8500))
+// ③ 有步骤、**没有任何 tool/result** → resultCharsPerCall = null（分母 0，铁律）
+writePlainSession(join(RS_PROJECT, 'rs-nullresult'), [
+  { type: 'session', version: 4 },
+  rsStep('start', 1, 1, 1, 1000), rsStep('end', 1, 1, 2, 1500),
+], new Date(NOW - 8000))
+// ④ 有结果、**没有任何 step** → stepMedianMs = null；字数照算（6）
+writePlainSession(join(RS_PROJECT, 'rs-nullstep'), [
+  { type: 'session', version: 4 },
+  rsResult(1, 'abcdef'),
+], new Date(NOW - 7500))
+// ⑤ 有结果但正文是空串 → resultCharsPerCall === 0（量出来的 0，不是 null）
+writePlainSession(join(RS_PROJECT, 'rs-emptytext'), [
+  { type: 'session', version: 4 },
+  rsResult(1, ''),
+], new Date(NOW - 7000))
+// ⑥ 错字段陷阱：正文只写在 data.result / data.content / data.text 上（从未在真实盘出现）
+//    → 必须算 0 字。把判据改成任何一条「猜的字段」都会让这条红（data.result 有 10 字符）。
+writePlainSession(join(RS_PROJECT, 'rs-wrongfield'), [
+  { type: 'session', version: 4 },
+  { type: 'tool/result', seq: 1, time: 1001, data: { turn: 1, step: 1, result: 'zzzzzzzzzz', content: 'yyyyyyyy', text: 'xxxxxxx' } },
+], new Date(NOW - 6500))
+// ⑦ 缺一条 end + 跨轮：按 (turn, step) 配 → 100 / 100 / 600 → 中位数 100；
+//    按全局 seq 顺序硬配会得到 100 / 1100 / 1600 → 中位数 1100（这条就是那条判据）
+writePlainSession(join(RS_PROJECT, 'rs-pairkey'), [
+  { type: 'session', version: 4 },
+  rsStep('start', 1, 1, 10, 1000), rsStep('end', 1, 1, 11, 1100),
+  rsStep('start', 1, 2, 12, 2000),
+  rsStep('start', 1, 3, 13, 3000), rsStep('end', 1, 3, 14, 3100),
+  rsStep('start', 2, 1, 15, 4000), rsStep('end', 2, 1, 16, 4600),
+], new Date(NOW - 6000))
+// ⑧ 同一个 (turn, step) 出现两次（真实盘 1 个会话如此）：第 i 个 start 配第 i 个 end
+//    100 与 400 → 中位数 250（「只留最后一个」会得到 400，「首尾配」会得到 2400）
+writePlainSession(join(RS_PROJECT, 'rs-dupe'), [
+  { type: 'session', version: 4 },
+  rsStep('start', 1, 1, 1, 1000), rsStep('end', 1, 1, 2, 1100),
+  rsStep('start', 1, 1, 3, 3000), rsStep('end', 1, 1, 4, 3400),
+], new Date(NOW - 5500))
+// ⑨ end 早于 start（时钟回拨）：唯一一对耗时是负的 → null（不夹成 0，也不留负值）
+writePlainSession(join(RS_PROJECT, 'rs-neg'), [
+  { type: 'session', version: 4 },
+  rsStep('start', 1, 1, 1, 2000), rsStep('end', 1, 1, 2, 1000),
+], new Date(NOW - 5000))
+// ⑩ 空目录 → 两个字段都 null（没量到）
+mkdirSync(join(RS_PROJECT, 'rs-empty'), { recursive: true })
+utimesSync(join(RS_PROJECT, 'rs-empty'), new Date(NOW - 4500), new Date(NOW - 4500))
+// ⑪ 坏 zstd 帧 → 两个字段都 null（扫过这个目录不等于量到了）
+mkdirSync(join(RS_PROJECT, 'rs-broken'), { recursive: true })
+writeFileSync(join(RS_PROJECT, 'rs-broken', 'session.v4.jsonl.zstd'),
+  Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('not-a-frame-at-all')]))
+utimesSync(join(RS_PROJECT, 'rs-broken'), new Date(NOW - 4000), new Date(NOW - 4000))
+
+process.env.GITTREE_SESSIONS_ROOT = RS_ROOT
+mod.resetSessionsCache()
+const rsRes = await call('/git-tree/sessions?limit=200')
+const rsRows = (rsRes.body || {}).sessions || []
+const rsById = Object.fromEntries(rsRows.map(s => [s.id, s]))
+
+// R1) 字段契约：两行都**有**这两个键（不是 undefined），值只允许 null / 有限数字；
+//     resultCharsPerCall 是整数（字/次），stepMedianMs 可以是 .5（偶数个配对的中位数）
+ok('每行都有 resultCharsPerCall / stepMedianMs 键，值为 null 或有限数字；字数是非负整数，耗时是非负毫秒（可带 .5）',
+  rsRows.length === 11
+  && rsRows.every(s => Object.prototype.hasOwnProperty.call(s, 'resultCharsPerCall')
+    && Object.prototype.hasOwnProperty.call(s, 'stepMedianMs')
+    && (s.resultCharsPerCall === null
+      || (Number.isInteger(s.resultCharsPerCall) && s.resultCharsPerCall >= 0))
+    && (s.stepMedianMs === null
+      || (typeof s.stepMedianMs === 'number' && Number.isFinite(s.stepMedianMs) && s.stepMedianMs >= 0))),
+  JSON.stringify(rsRows.map(s => s.id + ':' + s.resultCharsPerCall + '/' + s.stepMedianMs)))
+
+// R2) 具体值：6 字 ÷ 2 次 = 3；image 块（100 字符 attachment）**不算**正文
+ok('resultCharsPerCall 具体值 = 3（6 字 / 2 条 result），image 块的 100 字符不被算进去',
+  (rsById['rs-ratio'] || {}).resultCharsPerCall === 3,
+  'rs-ratio=' + (rsById['rs-ratio'] || {}).resultCharsPerCall)
+
+// R3) 具体值：3 对步骤 200 / 100 / 201 的中位数是 200（用均值会是 167，红）
+ok('stepMedianMs 具体值 = 200（200/100/201 的中位数；均值 167 会红）',
+  (rsById['rs-ratio'] || {}).stepMedianMs === 200,
+  'rs-ratio=' + (rsById['rs-ratio'] || {}).stepMedianMs)
+
+// R4) 偶数个配对：中位数 150.5 —— 不取整（round=151 / floor=150 都红）
+ok('stepMedianMs 偶数个配对 = 150.5（两个中间值的平均，不取整也不截断）',
+  (rsById['rs-even'] || {}).stepMedianMs === 150.5,
+  'rs-even=' + (rsById['rs-even'] || {}).stepMedianMs)
+
+// R5) 铁律第一条：没有任何 tool/result → null（不是 0），步骤耗时照算 500
+ok('铁律：rs-nullresult 没有一条 tool/result → resultCharsPerCall === null（分母 0，绝不伪造 0）；stepMedianMs = 500',
+  (rsById['rs-nullresult'] || {}).resultCharsPerCall === null
+  && (rsById['rs-nullresult'] || {}).stepMedianMs === 500,
+  JSON.stringify(rsById['rs-nullresult']))
+
+// R6) 铁律第二条：没有任何 step 配对 → null（不是 0），字数照算 6
+ok('铁律：rs-nullstep 没有任何 step 事件 → stepMedianMs === null（不是 0）；resultCharsPerCall = 6',
+  (rsById['rs-nullstep'] || {}).stepMedianMs === null
+  && (rsById['rs-nullstep'] || {}).resultCharsPerCall === 6,
+  JSON.stringify(rsById['rs-nullstep']))
+
+// R7) 0 与 null 严格分开 + 错字段陷阱：正文全空是量出来的 0；只写在 data.result 上的不算
+ok('0 与 null 分开：rs-emptytext（有结果、正文空串）resultCharsPerCall === 0；rs-wrongfield（只有 data.result/content/text）也是 0',
+  Object.is((rsById['rs-emptytext'] || {}).resultCharsPerCall, 0)
+  && (rsById['rs-emptytext'] || {}).resultCharsPerCall !== null
+  && Object.is((rsById['rs-wrongfield'] || {}).resultCharsPerCall, 0)
+  && (rsById['rs-wrongfield'] || {}).resultCharsPerCall !== null,
+  JSON.stringify({ emptytext: rsById['rs-emptytext'], wrongfield: rsById['rs-wrongfield'] }))
+
+// R8) 配对判据：缺一条 end 时按 (turn, step) 配 = 100；按全局 seq 顺序硬配 = 1100
+ok('step 按 (turn, step) 配对：rs-pairkey 缺一条 end 时中位数仍是 100（全局 seq 顺序硬配会得到 1100）',
+  (rsById['rs-pairkey'] || {}).stepMedianMs === 100,
+  'rs-pairkey=' + (rsById['rs-pairkey'] || {}).stepMedianMs)
+
+// R9) 同键重复：第 i 个 start 配第 i 个 end = 250（只留最后一个 = 400，首尾配 = 2400）
+ok('同一个 (turn, step) 出现两次时第 i 配第 i：rs-dupe 中位数 = 250（只留最后一个会得到 400）',
+  (rsById['rs-dupe'] || {}).stepMedianMs === 250,
+  'rs-dupe=' + (rsById['rs-dupe'] || {}).stepMedianMs)
+
+// R10) 负耗时：唯一一对 end 早于 start → null（不夹成 0、不留负值）
+ok('负耗时不参与也不夹成 0：rs-neg 唯一一对耗时是 -1000 → stepMedianMs === null',
+  (rsById['rs-neg'] || {}).stepMedianMs === null,
+  'rs-neg=' + (rsById['rs-neg'] || {}).stepMedianMs)
+
+// R11) 没量到（空目录 / 坏 zstd 帧）→ 两个字段都 null，不因「列到了这个目录」就报 0
+ok('空目录 rs-empty 与坏 zstd 帧 rs-broken：两个字段都是 null（没量到 ≠ 0）',
+  (rsById['rs-empty'] || {}).resultCharsPerCall === null && (rsById['rs-empty'] || {}).stepMedianMs === null
+  && (rsById['rs-broken'] || {}).resultCharsPerCall === null && (rsById['rs-broken'] || {}).stepMedianMs === null,
+  JSON.stringify({ empty: rsById['rs-empty'], broken: rsById['rs-broken'] }))
+
+// R12) /stats 与清单走同一份 publicSession 投影：两个字段逐字相同
+const rsStats = await call('/git-tree/stats?sessionId=rs-ratio')
+const rsStatsSession = (rsStats.body || {}).session || {}
+ok('stats 的 session 里两个字段与清单逐字相同（resultCharsPerCall=3 / stepMedianMs=200）',
+  rsStats.status === 200 && rsStatsSession.resultCharsPerCall === 3 && rsStatsSession.stepMedianMs === 200,
+  JSON.stringify({ status: rsStats.status, rCPC: rsStatsSession.resultCharsPerCall, step: rsStatsSession.stepMedianMs }))
+
+// R13) 纯函数边界：分母 0 / 没读到文件 / 坏数据一律 null；空正文是 0
+const rsPureChars = [
+  mod.resultCharsPerCallOf(6, 2, 1),   // 3
+  mod.resultCharsPerCallOf(0, 2, 1),   // 0（真的都没有正文）
+  mod.resultCharsPerCallOf(0, 0, 1),   // null（分母 0）
+  mod.resultCharsPerCallOf(6, 2, 0),   // null（没读到文件）
+  mod.resultCharsPerCallOf(NaN, 2, 1), // null（坏数据）
+  mod.resultCharsPerCallOf(-1, 2, 1),  // null（负字数不可能）
+]
+ok('resultCharsPerCallOf 边界：6/2=3；0/2=0；**0/0 与 readFiles=0 一律 null**；NaN/负数字数 null',
+  rsPureChars[0] === 3 && Object.is(rsPureChars[1], 0) && rsPureChars[2] === null
+  && rsPureChars[3] === null && rsPureChars[4] === null && rsPureChars[5] === null,
+  JSON.stringify(rsPureChars))
+
+// R14) 纯函数边界（配对）：缺 end 不牵连后面的步骤；负耗时剔除；负耗时只剩坏数据 → null
+const rsP = (turn, step, time) => ({ turn, step, time })
+const rsPureSteps = [
+  // 缺 middle 的 end：只配到 t1s1=100 与 t1s3=100 → 100
+  mod.stepMedianMsOf([rsP(1, 1, 1000), rsP(1, 2, 2000), rsP(1, 3, 3000)], [rsP(1, 1, 1100), rsP(1, 3, 3100)], 1),
+  // 一个负耗时（剔除）+ 一个 400 → 400
+  mod.stepMedianMsOf([rsP(1, 1, 2000), rsP(1, 2, 4000)], [rsP(1, 1, 1000), rsP(1, 2, 4400)], 1),
+  // 全是负耗时 → null
+  mod.stepMedianMsOf([rsP(1, 1, 2000)], [rsP(1, 1, 1000)], 1),
+  // 一对都没有 → null
+  mod.stepMedianMsOf([rsP(1, 1, 1000)], [], 1),
+  // 没读到文件 → null
+  mod.stepMedianMsOf([rsP(1, 1, 1000)], [rsP(1, 1, 1200)], 0),
+]
+ok('stepMedianMsOf 边界：缺 end 不牵连后续（100）；负耗时剔除（400）；全坏/没配对/没读到文件一律 null',
+  rsPureSteps[0] === 100 && rsPureSteps[1] === 400 && rsPureSteps[2] === null
+  && rsPureSteps[3] === null && rsPureSteps[4] === null,
+  JSON.stringify(rsPureSteps))
+
+// R15) 不倒退：原有投影键仍在（插键没把别的挤掉），失败率等仍按原口径算
+ok('插键不倒退：rs-ratio 的 records=9 / toolFailRatio=0 / burn / pressure 仍在，且 step 记录不进 records 之外的口径',
+  (rsById['rs-ratio'] || {}).records === 9
+  && Object.is((rsById['rs-ratio'] || {}).toolFailRatio, 0)
+  && Object.prototype.hasOwnProperty.call(rsById['rs-ratio'] || {}, 'burn')
+  && Object.prototype.hasOwnProperty.call(rsById['rs-ratio'] || {}, 'pressure'),
+  JSON.stringify({ records: (rsById['rs-ratio'] || {}).records, toolFailRatio: (rsById['rs-ratio'] || {}).toolFailRatio }))
+
+delete process.env.GITTREE_SESSIONS_ROOT
+mod.resetSessionsCache()
 
 console.log('')
 if (failures) {

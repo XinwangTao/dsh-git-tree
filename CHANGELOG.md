@@ -2,6 +2,86 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.102.0] - 2026-12-13
+
+**前面十几版都在打磨测试机制与文档，这一版回到项目目标本身，直接回答它的收手判据 —— 「再找新维度，真实数据里还有没有区分度的信号」 —— 结论是：判据不成立，信号还在，但它已经换了家族。** 评估 **52 个候选维度**：**全量**（1350 会话 / 955136 条记录）上通过 **20 个**，按项目惯例用 **200 大会话生产窗口**复测后只剩 **10 个**稳。本版落地其中最强的 2 个；被否掉的候选与判定依据也一并记档，省得后人重试。**这一版真正的成本不在写指标，而在先证明「数据到底长什么样」**：`.jsonl.zstd` 是**多帧** zstd，单次解压只给你 1 行 —— 这个前提此前从没人验证过，于是抽样只看到 21 种事件类型，逐帧解压后实际是 **45 种**。
+
+### Added
+
+- **`resultCharsPerCall` —— 每次工具调用平均返回多少字符。** 数据源是 `tool/result` 的正文；**正文的真实位置是 `data.message.content[].text`**（128762 条全命中）。候选位置 `data.result` / `data.content` / `data.text` 实测**出现 0 次** —— 与 `data.callId` / `toolCallId` 是同一类错误，这个仓库为它栽过两次，这次靠「先穷举再写代码」避开，不靠记性。null 语义按铁律执行、不伪造 0：没有任何 `tool/result` → `null`；分母为 0 → `null`；**有结果但正文为空 → 真实的 0**（这是算得出来的 0，不是「算不出来」）；图片块跳过不计数（实测 1595 个 image 块）。
+- **`stepMedianMs` —— 一个推理步骤典型要多久（毫秒中位数）。** 难点全在配对：`step/start` 与 `step/end` 有两种配法 —— 按全局 `seq` 相邻，或按 `(turn, step)` 第 i 配第 i。**两种都配到 122299 对**，但全局 `seq` 会把 17 条缺 `end` 的 `start` 错配，**中位数从 100 变成 1100，差十倍**。所以必须用 `(turn, step)`。没有任何 step 配对、或全部耗时都是负数 → `null`。
+- **压缩节点开始读真实的失败信号。** `index.js:1769` 读的 `compaction/start.data.reason` 实测 **0 / 6716（100% 缺席）** —— 压缩节点上的 reason 永远是空的。真正的信号在 `compaction/end.data.error`（**2667 / 6723 = 39.67%**，此前无人读），现在读了。实测还支持一个明确判断：**2667 条带 error 的 end 里没有一条配到 summary**（`bothErrAndSummary = 0`），所以 `error` 就是「这次压缩没成」，不是「又失败又成功」—— 不必为一个不存在的二义性写兜底分支。
+- **`test/logic.mjs` +9 条断言（436 → 445）、`test/apps-host.mjs` +15 条（542 → 557）**，断言总数 2423 → **2457**。每条新断言都有能咬住它的变异（回退实现 → 红 1~4 条），见 Verified。
+
+### Changed
+
+- **① 先把分母查清：`.jsonl.zstd` 是多帧 zstd，单次解压只解第一帧。** `zlib.zstdDecompressSync(buf)` 只返回 1 行（`session` 头），必须扫魔数 `0x28 0xB5 0x2F 0xFD` 逐帧解压再拼接。实测样本 271381 字节 → **189 帧** → **345 行**（单次解压只给 1 行、296 字节）。**这个前提此前无人验证**，代价是抽样只看到 21 种事件类型，逐帧解压后是 **45 种** —— 换句话说，过去所有基于抽样的「还有没有新事件」判断，都建立在残缺的视图上。逐帧解压后才看见的高频类型：
+
+```
+tool/ptc-dispatch      41665 条 / 34.8% 的会话
+assistant/attempt       3065 / 23.4%
+llm/retry               2653 / 22.3%
+team/task              5487 / 6.2%
+subagent/catalog       1721 / 6.3%
+workspace/changes       751
+compaction/start       6716 / 2.7%
+```
+
+- **② 52 个候选：全量上 20 个通过，生产窗口上只剩 10 个。** 窗口是 200 大会话。为什么必须窗口复测：同一指标在全量上 |ρ| = 0.724、在窗口上 0.839 —— **ρ 取决于你数了谁**。只看全量，会放走那些在生产窗口里已经变共线的候选。窗口上通过的全部 10 个：
+
+```
+resultCharsPerCall   197 取值 / 众数 1.0% / ρ 0.499
+argsCharsPerCall     197 / 1.0% / 0.465
+asstCharsPerMsg      200 / 0.5% / 0.551
+outputTokensPerMsg   200 / 0.5% / 0.548
+stepMedianMs         199 / 1.0% / 0.404
+stepP90Ms            200 / 0.5% / 0.627
+reasoningShare       114 / 3.0% / 0.488
+toolLatencyMedianMs  177 / 1.0% / 0.767
+toolLatencyP90Ms     196 / 1.0% / 0.647
+streamElsPerMsg       84 / 6.5% / 0.288
+```
+
+- **③ 被否掉的记在这里，别重复试。** 三类：**同轴**（|ρ| > 0.8，只是同一个轴的另一种说法）、**分母污染**（指标的分母本身被污染）、**假零**（分母 ≤ 2 时算出来的 0 不是真实的 0）。
+
+```
+同轴
+retryBackoffMs      0.999  vs llmRetries
+callShareOfRecords  0.997  vs eventsPerCall
+stepPerTurn         0.962
+recordsPerTurn      0.904
+inputTokensPerMsg   0.870
+shellCallShare      0.862  vs toolEvenness
+humanMsgShare       0.851
+
+分母污染
+每条消息字数一族、systemMsgPerTurn（−0.83）
+
+假零
+nonZeroExitShare、todoWritePerTurn
+```
+
+- **④ 信号换了家族：从「事件有多少」转到载荷尺寸与延迟。** 通过的 10 个里，**4 个是载荷尺寸**（`resultCharsPerCall`、`argsCharsPerCall`、`asstCharsPerMsg`、`outputTokensPerMsg`）、**4 个是耗时**（`stepMedianMs`、`stepP90Ms`、`toolLatencyMedianMs`、`toolLatencyP90Ms`），另 2 个是 `reasoningShare` 与 `streamElsPerMsg`；而「数一数有多少」型的指标（每轮几件事、每步几拍）基本都躺在同轴那一栏里 —— 它们不是没有信号，是**同一个信号的第 N 种说法**。
+- **⑤ 未配对的 `tool/call` 不再被伪造成「成功」。** `index.js:1888` 原来对没有 result 的 `tool/call` 固定写 `isError: false`；实测有 **3 条**这样的调用，于是它们被画成成功。`false` 在这里是一个**编造出来的判断**，违反铁律「算不出来给 null，绝不伪造 0」—— 改成**不写这个键**：下游读到缺席就知道「没有配对结果」，读到「不是失败」才是被误导。
+- **⑥ 决定不修 `type === "command"`：能修 ≠ 值得修。** `index.js:1875` 的 `type === "command"` 实测 **0 条**、永远不触发，真实类型是 `command/run`（23 条）+ `command/done`（23 条）。**不修**，理由写进了代码注释：这 46 条摊在 1350 个会话里是每会话 0.03 条（**0.005% 覆盖**）；要接得先定三件事 —— run/done 合成一行还是两行、args 怎么拼、failed 怎么标 —— 还要在 client 加一条与现有 xref 不同的渲染分支，而这条分支**没有任何真实样本能验证**。**收益是 46 行，代价是一条没验证过的新路径 —— 把风险换成一行看起来更完整的代码，不划算。**
+
+### Verified
+
+- **写本节之前那一次：`node test/apps-host.mjs` 557 ok**（542 → 557，+15 条断言）；**`node test/logic.mjs` → `PASS extras 445/445`**（436 → 445，+9 条；断言总数 2423 → **2457**）。
+- **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条；`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（0 条警告）；`node scripts/pii-scan.mjs` → `PII clean`。**
+- **`node test/fresh.mjs` 31、`node test/examples.mjs` 34、`node scripts/audit-sort-keys.mjs --self-test` 18/18 全过。**
+- **变异验证：新指标的每条断言都有能咬住它的变异 —— 回退实现，红 1~4 条**，红都落在新增断言上，没有牵连既有断言。
+- **`npm run changelog:pre-tag` → `PRE-TAG=PASS`**：P1–P3 全过；P4 只提示（`package.json` 仍是 1.101.0，本版只允许改 `CHANGELOG.md`），只提示、不挡。
+- **写入本段之后，`node test/logic.mjs` → `FAIL extras 444/445`、exit 1，红的是 424 这一条**（它真跑 CHANGELOG 闸门并要求 exit 0，而闸门的 F3 判据是「顶部版本 == `package.json` 版本 == 最新 tag」）。实测三个值是 `topVersion 1.102.0` / `pkgVersion 1.101.0` / `latestTag 1.101.0` —— **这是发布流程的预期中间态：本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段挪到别处。**
+
+### 已知限制
+
+1. **两个新指标只算值、进 `/sessions` 响应，还没加进排序键** —— 加排序键要同时改 3 份手抄表与 zh/en 文案，留给下一版；现在只能看到数，不能按它排。
+2. **`command/run` + `command/done` 仍然不进时间线** —— 46 条、0.005% 覆盖，判定不值得；这条限制是有意的决定，不是漏做。
+3. **10 个候选里只落地 2 个** —— 另外 8 个等后续版本，其中 `toolLatencyMedianMs`（ρ 0.767）已经接近共线线，下一代评估它时要先过窗口复测。
+4. **`check-metric-candidates.mjs` 的 G5 判据被污染** —— 参照集里 `compactions` / `pressure` 97.3% 恒零，会让 48/52 候选一律判 `insufficient`；本版的普查是绕开它做的，**脚本本身没改**，谁要用它得先修判据。
+5. **语料在实时增长**（两次扫描之间 1347 → 1352），所有数字都是某一时刻的快照，不是稳定常量。
+
 ## [1.101.0] - 2026-12-13
 
 **排序键在这个仓库里有三份手抄表，测试只钉住了两份 —— 而 v1.99.0 那个「audit 停在 17 键」的 bug 正是从这个缺口漏出去的。** 三份表分别是 `index.js:545` 的 `SESSION_SORT_KEYS`（权威源）、`client.js:1020` 的下拉框键表、`scripts/audit-sort-keys.mjs:182` 的 `SORT_KEYS`：今天三份都是 18 键、集合与顺序全同，但 `test/logic.mjs` 的 278 只钉「客户端 ↔ index.js」、279 只钉「下拉框 ↔ 客户端」，**第三份没有任何自动化比对**。`docs/APPS.md` 自己都写着「`--self-test` 不会替你比对这两份手抄表」—— 那不是疏忽，是当时确实没人管。这一版把第三份接进测试（436），并给第 8 类补了一条「比集合、不数数字」的子判据（8b）；**后者只做成 WARN 子判据、不新开第 9 类**，因为它的历史命中是 0。

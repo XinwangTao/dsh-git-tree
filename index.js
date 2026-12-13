@@ -654,6 +654,13 @@ function makeSession(id, project, dir, files) {
      * 这里初始值只能是 null，量到之后才可能是 0。分母为 0 时给 0 会伪造「完美」，
      * 那正是本项目铁律里点名禁止的一类谎。 */
     toolFailRatio: null,
+    /* 每次工具调用平均返回字符数（整数，v1.83.0）：null = 没量到 / 一条 tool/result 都没有；
+     * **0 是有效观测**（有结果、正文全是空串/纯图片），与「没量到」不是一回事 ——
+     * 这里初始值只能是 null，量到之后才可能是 0。 */
+    resultCharsPerCall: null,
+    /* 步骤耗时中位数（毫秒，v1.83.0）：null = 没量到 / 一对都配不上；
+     * **0 是有效观测**（这一步耗时 0 毫秒），与「没量到」不是一回事 —— 初始值只能是 null。 */
+    stepMedianMs: null,
     /* 这一行的统计算出来了没有（布尔）：这里初始值是 false（还没量），
      * 由 enrichSessions 在真的跑完 measureSession 之后改写。宁可先说「没算」，
      * 也不要让一个没量过的会话在出口冒充「算过了」。 */
@@ -1041,6 +1048,18 @@ function publicSession(session, burn) {
      * 超预算）**或一条 tool/result 都没有（分母为 0）**；**0 会原样发出去** ——
      * 那是「有结果、一条失败都没有」这个有效观测，不是「没量到」。绝不把 null 折成 0。 */
     toolFailRatio: typeof session.toolFailRatio === 'number' ? session.toolFailRatio : null,
+    /* 每次工具调用平均返回字符数（整数，v1.83.0，本版只算值、不当排序键）：
+     * 同一个 measureSession 在同一趟扫描里累加的正文块字数 ÷ tool/result 条数。
+     * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）**或一条 tool/result 都没有
+     * （分母为 0）**；**0 会原样发出去** —— 那是「有结果、正文全是空串/纯图片」这个有效观测。
+     * ⚠️ 本版**没有**把它加进 SESSION_SORT_KEYS：加排序键要同时改 index.js / client.js /
+     * scripts/audit-sort-keys.mjs 三份手抄表与中英文案，是下一版的事。 */
+    resultCharsPerCall: typeof session.resultCharsPerCall === 'number' ? session.resultCharsPerCall : null,
+    /* 步骤耗时中位数（毫秒，v1.83.0，本版只算值、不当排序键；偶数个配对可能带 .5）：
+     * 同一个 measureSession 里按 (turn, step) 配对 step/start → step/end 后的耗时中位数。
+     * null = 没量到 / 一对都配不上（没有 step 事件，或只有 start 没有 end）/ 耗时全坏；
+     * **0 会原样发出去** —— 那是「这一步真的在同一毫秒内结束」这个有效观测。 */
+    stepMedianMs: typeof session.stepMedianMs === 'number' ? session.stepMedianMs : null,
     /* 这一行的统计到底算出来了没有（布尔，永远有值，不是 null）：
      *   true  = 字段是量出来的结论 —— toolCalls 的 0 就是真的 0 次调用；
      *   false = 超预算 / 本机解不动 .zstd / 解压失败，字段被 NO_STATS 顶成 null。
@@ -1317,6 +1336,16 @@ function makeCounter() {
      * 由 resultIsError 认全几种写法 —— 别在这里另写一套判据。 */
     totalResults: 0,
     failResults: 0,
+    /* 每次工具调用平均返回多少字（resultCharsPerCall，v1.83.0）的分子：该会话所有 tool/result
+     * 的**返回正文块**字数之和。分母复用上面的 totalResults（tool/result 条数）—— 不另起一套
+     * 「调用数」口径，否则同一个会话的两个比率会各算各的分母。
+     * 只数 message.content 里 type:'text' 的块，不数 image 块（见 resultTextChars 的实测注释）。 */
+    resultChars: 0,
+    /* 一个推理步骤典型要多久（stepMedianMs，v1.83.0）的原料：step/start 与 step/end 的
+     * { turn, step, time }。收成两个数组、到 measureSession 末尾再配对 —— 多文件拼接 / 乱序时
+     * 扫码顺序不保证等于 seq 顺序，边扫边配会把「先 end 后 start」的拼法算成配对失败。 */
+    stepStarts: [],
+    stepEnds: [],
     carry: '',
     line(line) {
       /* records 的口径是「非空行」，**不能变**。大行上 line.trim() 会复制整个字符串
@@ -1450,6 +1479,26 @@ function makeCounter() {
           if (record && record.type === 'tool/result') {
             acc.totalResults += 1
             if (resultIsError(record)) acc.failResults += 1
+            /* 返回字数（resultCharsPerCall，v1.83.0）与失败计数共用这次解析：
+             * 分子只数正文 text 块，一条结果一条地加，不存正文（大会话 30MB 不留正文副本）。 */
+            acc.resultChars += resultTextChars(record)
+          }
+        } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
+      }
+      /* 步骤耗时（stepMedianMs，v1.83.0）：step/start 与 step/end 的 (turn, step, time)。
+       * 与上面几条同一趟流式扫描，命中前缀 'step/' 才解析（前缀判断只看行首 64 字符）。
+       * 只收三个字段都合法的记录：缺 time / turn / step 的跳过（全量实测 1352 个会话
+       * 244615 条 step 记录里缺字段的 0 条，但真到了也不许编造）。
+       * 配对**不在扫描时做**：扫码顺序 ≠ seq 顺序（多文件 / 乱序），到 measureSession 末尾再配。 */
+      if (head.includes('step/')) {
+        try {
+          const record = JSON.parse(text)
+          const data = record && typeof record === 'object' ? record.data : null
+          if (record && typeof record.time === 'number' && data && typeof data === 'object'
+            && typeof data.turn === 'number' && typeof data.step === 'number') {
+            const item = { turn: data.turn, step: data.step, time: record.time }
+            if (record.type === 'step/start') acc.stepStarts.push(item)
+            else if (record.type === 'step/end') acc.stepEnds.push(item)
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
@@ -1561,6 +1610,35 @@ function resultIsError(record) {
   if (data.error != null) return true
   if (data.result && data.result.isError === true) return true
   return false
+}
+
+/**
+ * 一条 tool/result 的**返回正文**有多少字符（resultCharsPerCall 的分子，v1.83.0）。
+ *
+ * ⚠️ 正文在 **data.message.content[] 里 type:'text' 的块上**，不在 data.result /
+ * data.content / data.text —— 这三个路径是「猜出来的」，本文件被字段名坑过两次，所以去盘上穷举过：
+ * 全量实测（1352 个会话 / 128762 条 tool/result）**每一条**都带 data.message.content，
+ * 且**每一条**至少有一个 type:'text' 块；data.result / data.content / data.text 三个路径
+ * 在 tool/result 上出现 **0 次**（data.result 只在 resultIsError 里当对象看 isError）。
+ *
+ * 只数 text 块的字数，**不数 image 块**（实测 1595 个 image 块，形状是
+ * { type:'image', attachment:{ attachmentId, mediaType, name } } —— 附件引用，不是正文）。
+ * 铁律要求「清空二进制/图片内容」：即使将来把 base64 直接塞进 image 块，它也**不是**
+ * 「返回了多少字」，按块类型整块跳过；text 块里最长一条实测 58044 字符，属于真文本，
+ * 不封顶（封顶会把「长输出的会话」压成同一个数，正好削掉这个维度要量的那点差异）。
+ * 没有 text 块（纯图片结果）→ 0 字，但**该条仍进分母**：它是一次调用，只是没返回文字。
+ */
+function resultTextChars(record) {
+  const data = record && record.data ? record.data : null
+  const message = data && data.message && typeof data.message === 'object' ? data.message : null
+  const content = message && Array.isArray(message.content) ? message.content : null
+  if (!content) return 0 // 无正文 = 0 字（不是 null：这一条结果确实存在）
+  let chars = 0
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue
+    if (part.type === 'text' && typeof part.text === 'string') chars += part.text.length
+  }
+  return chars
 }
 
 /**
@@ -1703,7 +1781,7 @@ export function mapRecords(lines, deadline) {
     const trimmed = line.trim()
     if (!trimmed) continue
     // 便宜的子串预筛：3 万行里每行都 JSON.parse 太亏
-    if (!/"(user\/message|assistant\/message|tool\/call|tool\/result|compaction\/start|compaction\/summary|compaction\/prune|llm\/retry|turn\/error|turn\/end|turn\/start|command)"/.test(trimmed)) {
+    if (!/"(user\/message|assistant\/message|tool\/call|tool\/result|compaction\/start|compaction\/end|compaction\/summary|compaction\/prune|llm\/retry|turn\/error|turn\/end|turn\/start|command)"/.test(trimmed)) {
       continue
     }
     let record
@@ -1766,14 +1844,47 @@ export function mapRecords(lines, deadline) {
       const data = record.data || {}
       const node = { kind: 'compaction', seq }
       if (time !== null) node.time = time
+      /* ⚠️ data.reason 在真实落盘里**100% 缺席**：全量实测（1350 个会话 / 955136 条记录）
+       * 6725 条 compaction/start 的 data 只有 {compactionId, turn[, sourceCommandId]}，
+       * data.reason 出现 **0 次** —— 这个键永远不会被写上，压缩节点上的 reason 一直是空的。
+       * 真正的失败信号在 compaction/end.data.error（见下一个分支）。这里保留读取只是
+       * 为了万一将来把 reason 加回来；不要以为它在工作。 */
       if (typeof data.reason === 'string' && data.reason) node.reason = data.reason
       if (typeof data.turn === 'number') node.turn = data.turn
       applyCompactionCost(node, data)
-      // 记进 Map：同 compactionId 的 summary 随后只富化这个节点，不再建新的
+      // 记进 Map：同 compactionId 的 summary / end 随后只富化这个节点，不再建新的
       const compactionId = compactionIdOf(data)
       if (compactionId) compactions.set(compactionId, node)
       totalRecords += 1
       push(node)
+      continue
+    }
+
+    if (type === 'compaction/end') {
+      /* 压缩真正的**失败信号**：compaction/end.data.error。
+       * 全量实测（1350 个会话 / 955136 条记录）：
+       *   · 6723 条 compaction/end 里 2667 条带 data.error（39.67%），实测全是字符串
+       *     （如 "Connection error."），不是对象；
+       *   · 按 compactionId 配对后两者互斥：2667 条带 error 的 end **没有一条**配到 summary
+       *     （bothErrAndSummary = 0）；不带 error 的 3740 个 compactionId 里 3738 个配到 summary
+       *     （另 2 个只是还没写出 summary）—— 所以 error 就是「这次压缩没成」。
+       * end 不产节点：它只给同 compactionId 的 start 补标记，不 push、不计 totalRecords
+       * （与 compaction/summary 配对成功时同一口径）。
+       * 找不到配对 start 就整条丢掉 —— end 不带任何代价，凭空建一行等于多报一次「压缩」；
+       * 实测 endNoStart = 0，这条分支到不了（但真到了也不许编造）。 */
+      const data = record.data || {}
+      const compactionId = compactionIdOf(data)
+      const target = compactionId ? compactions.get(compactionId) : null
+      const error = data.error
+      if (target && error) {
+        target.failed = true
+        /* 只留 200 字符：错误串是给人看的，不是拿来撑爆响应的
+         * （compaction/summary 正文 9685 字把响应撑爆那次的教训）。非字符串也照收，转成串。 */
+        const text = typeof error === 'string' ? error : safeStringify(error)
+        if (typeof text === 'string' && text && text !== '{}') {
+          target.error = text.length > 200 ? text.slice(0, 200) + '…' : text
+        }
+      }
       continue
     }
 
@@ -1872,6 +1983,15 @@ export function mapRecords(lines, deadline) {
       continue
     }
 
+    /* ⚠️ 0 覆盖 / **不触发**：真实落盘里 type === 'command' 一条都没有
+     * （全量实测 955136 条记录：0 条）。真实类型是 command/run（23 条）与 command/done（23 条），
+     * 合计 46 条 = 0.005%；它们**当前不被映射**（有意为之，见下），所以这个分支是死代码，
+     * 别把它当成「斜杠命令已经能看到」。
+     * 为什么不去接 command/run：46 条摊在 1350 个会话里（每会话 0.03 条），要接得先定
+     * 「run 与 done 合成一行还是两行」「args 怎么拼」「failed 怎么标」三件事，还要在 client
+     * 加一条与现有 xref 不同的渲染分支（现在 kind:'command' 走 xref，丢 argsRaw/isError）。
+     * 收益是 46 行、代价是一条 0 真实样本验证过的新路径 —— 不划算。真要接，先改这句注释
+     * 与 test/logic.mjs 里「command/run 不产节点」那条断言。 */
     if (type === 'command') {
       const data = record.data || {}
       const node = { kind: 'command', seq }
@@ -1885,7 +2005,13 @@ export function mapRecords(lines, deadline) {
   // 扫描结束仍未配对的 call 也要产出（不能丢数据），按 seq 排进去。
   // kind 同样必须是 'tool-result'，否则面板会把这条整行丢掉。
   for (const [callId, call] of calls) {
-    const node = { kind: 'tool-result', seq: call.seq, isError: false, callId }
+    /* ⚠️ **不写 isError**：这是个没等到结果的调用（进程被杀 / 客户端断开 / 记录被截断），
+     * 它成功与否**不可知**。以前这里固定写 isError: false，于是这 3 条真实记录
+     * （全量实测：127938 个 tool/call 里 3 个没有 result，0 个孤儿 result）被画成了「成功」——
+     * 正是本文件全篇在防的那件事：算不出来就**不设这个键**，绝不拿 false 顶替。
+     * 前端判据是 node.isError === true（client.js classify / 行投影），键缺席 = 不点亮错误样式，
+     * 但也不再声称成功；要显示「未知」得让 client 加第三条状态，不在本次改动范围。 */
+    const node = { kind: 'tool-result', seq: call.seq, callId }
     if (call.time !== null) node.time = call.time
     if (call.name) node.name = call.name
     if (call.argsRaw !== undefined) node.argsRaw = call.argsRaw
@@ -2107,6 +2233,12 @@ const NO_STATS = {
    * 比率在空分母上无定义，给 0 会读成「一次都没失败」= 伪造完美。真实的 0
    * （有 N 条结果、全是 isError:false）由 measureSession 给，两者在出口靠 null/0 区分。 */
   toolFailRatio: null,
+  /* 每次工具调用平均返回字符数（v1.83.0，本版只算值不排序）同理：没量到只能是 null。
+   * 分母为 0（一条 tool/result 都没有）同样 null —— 空分母上的均值无定义。 */
+  resultCharsPerCall: null,
+  /* 步骤耗时中位数（毫秒，v1.83.0，本版只算值不排序）同理：没量到只能是 null；
+   * 一对 step/start+step/end 都配不上（或耗时全坏）也是 null，绝不拿 0 冒充「零耗时」。 */
+  stepMedianMs: null,
 }
 
 /* /stats 响应里**原样发出去**的嵌套统计对象（其余统计字段都是标量）。
@@ -2187,6 +2319,12 @@ async function measureSession(session, deadline) {
   /* 每轮工具调用数：分子是同一趟数出来的 toolCalls，分母是上面那份 turns.count。
    * 清单与 /stats 都从这一趟拿值，两端口径逐字相同（可配对回合为 0 → null）。 */
   const callsPerTurn = callsPerTurnOf(counter.toolCalls, turns.count)
+  /* 每次工具调用平均返回多少字（resultCharsPerCall，v1.83.0）：分子是同一趟扫描累加的字数，
+   * 分母复用 toolFailRatio 的同一个 totalResults（tool/result 条数）—— 两个比率的分母逐字同源。 */
+  const resultCharsPerCall = resultCharsPerCallOf(counter.resultChars, counter.totalResults, readFiles)
+  /* 一个推理步骤典型要多久（stepMedianMs，v1.83.0）：同一趟扫描收齐的 step/start + step/end，
+   * 按 (turn, step) 配对后取耗时中位数。原始时间戳到这一行就折算掉，不进 /sessions 的清单。 */
+  const stepMedianMs = stepMedianMsOf(counter.stepStarts, counter.stepEnds, readFiles)
   /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
@@ -2229,6 +2367,15 @@ async function measureSession(session, deadline) {
      * 比率无定义 —— 给 0 会读成「一次都没失败」，等于伪造完美。
      * 有 N 条结果、一条 isError 都没有 → 真实的 0。 */
     toolFailRatio: toolFailRatioOf(counter.failResults, counter.totalResults, readFiles),
+    /* 每次工具调用平均返回多少字（整数，v1.83.0）：同一条扫描里累加的正文块字数 ÷ tool/result 条数。
+     * ⚠️ 没有任何 tool/result（分母为 0）→ **null**，不是 0 —— 0 读起来是「每次调用都返回空」，
+     * 那是伪造。有结果、正文全是空串 / 纯图片 → 真实的 0。
+     * 本版**只算值、进 /sessions 响应，不进 SESSION_SORT_KEYS**（加排序键要同时改 3 份表 + 中英文案）。 */
+    resultCharsPerCall,
+    /* 一个推理步骤典型要多久（毫秒，v1.83.0）：step/start → step/end 的耗时中位数（偶数对 → .5）。
+     * ⚠️ 一组 (turn, step) 都配不上 → **null**，不是 0 —— 0 读起来是「每一步都是 0 毫秒」。
+     * 与 resultCharsPerCall 同上：本版只算值，不排序。 */
+    stepMedianMs,
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
@@ -2352,6 +2499,82 @@ export function toolFailRatioOf(failCount, totalCount, readFiles) {
   if (!(typeof failCount === 'number' && Number.isFinite(failCount) && failCount >= 0)) return null
   if (failCount > totalCount) return null // 分子大于分母是坏数据，不猜也不夹取
   return Math.round((failCount / totalCount) * 10000) / 10000
+}
+
+/**
+ * 每次工具调用平均返回多少字符（整数，v1.83.0）：
+ *   resultCharsPerCall = 该会话所有 tool/result 的正文块字数之和 ÷ tool/result 条数
+ * 换句话说「一次工具调用平均回多少字」。区分度来自「读文件 / 跑命令的回读量」，
+ * 与失败率、重试次数都不是同一条轴。
+ *   · readFiles === 0（空目录 / 全读不到 / 解压失败 / 超预算）→ null（没量到，绝不伪造 0）；
+ *   · resultCount === 0（读到了、但一条 tool/result 都没有）→ **null**：分母为 0，均值无定义，
+ *     给 0 读起来是「每次调用都返回空」= 伪造（与 toolFailRatio 同一条铁律）；
+ *   · resultCount > 0 且 totalChars === 0 → **0** 是有效观测（有结果、正文全是空串/纯图片）。
+ * 四舍五入到整数：单位是「字」，半字符没有意义；也避免把 1234.5678 这种长尾巴塞进清单。
+ * 导出给自测：「一条 tool/result 都没有」与「全读不到」两支都能直接钉死。
+ */
+export function resultCharsPerCallOf(totalChars, resultCount, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof resultCount === 'number' && Number.isFinite(resultCount) && resultCount > 0)) return null
+  if (!(typeof totalChars === 'number' && Number.isFinite(totalChars) && totalChars >= 0)) return null
+  return Math.round(totalChars / resultCount)
+}
+
+/**
+ * 一个推理步骤典型要多久（毫秒，v1.83.0）：step/end.time - step/start.time 的中位数。
+ * 奇数个配对是整毫秒；偶数个配对是两个中间值的平均（可能是 150.5 这种 .5 值）。
+ * 「中位数」而不是均值：单个卡住的步骤（等审批 / 等子 Agent）会把均值拉飞，
+ * 中位数回答的是「典型的一步」，与 turns.medianMs（整轮）是两个粒度。
+ *
+ * 配对口径：按 **(turn, step)** 分组，同一组里第 i 个 start 配第 i 个 end。
+ *   为什么不按 seq 相邻硬配：全量实测（1352 个会话 / 122316 start / 122299 end）有 **17 条 start
+ *   没有 end**（进程被杀 / 客户端断开），按 seq 顺序配会让这 17 条各自偷走下一步的 end ——
+ *   17 个耗时全错，而且错得很像真的。按 (turn, step) 配，这 17 条只是不参与中位数。
+ *   step 编号在每一轮里重新从 1 数，所以键必须带 turn（实测跨轮 step 会重复）。
+ *   同一个键出现多次（实测 1 个会话）时按到达顺序第 i 配第 i，与「同键内 seq 顺序」等价。
+ *   · readFiles === 0 → null（没量到）；
+ *   · 一对都配不上（没有 step 事件 / 只有 start 没有 end）→ **null**，不是 0
+ *     —— 0 读起来是「每一步都是 0 毫秒」，那是伪造；
+ *   · 负耗时（end 早于 start = 时钟回拨 / 写坏）不参与中位数，也不夹成 0（0 是「真的很快」）；
+ *     全是负耗时 → null（没有一条可信的耗时）。
+ * 导出给自测：配对歧义（17 条无 end / 同键重复 / 负耗时）都在这一支上钉。
+ */
+export function stepMedianMsOf(starts, ends, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!Array.isArray(starts) || !Array.isArray(ends)) return null
+  /* 同键内按到达顺序收集时间戳：数组顺序就是扫描顺序（多文件按 path 排序后依次拼接），
+   * 不在这里再排序 —— 「先到的 start」配「先到的 end」就是 seq 顺序，而 seq 可能缺 / 重号。 */
+  const byKey = (list) => {
+    const map = new Map()
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      if (!Number.isFinite(item.turn) || !Number.isFinite(item.step) || !Number.isFinite(item.time)) continue
+      const key = item.turn + ':' + item.step
+      const bucket = map.get(key)
+      if (bucket) bucket.push(item.time)
+      else map.set(key, [item.time])
+    }
+    return map
+  }
+  const startTimes = byKey(starts)
+  const endTimes = byKey(ends)
+  const durations = []
+  for (const [key, startList] of startTimes) {
+    const endList = endTimes.get(key)
+    if (!endList) continue
+    const count = Math.min(startList.length, endList.length)
+    for (let i = 0; i < count; i += 1) {
+      const ms = endList[i] - startList[i]
+      if (ms >= 0) durations.push(ms) // 负耗时是坏数据，不参与；0 是有效观测（极快的一步）
+    }
+  }
+  if (!durations.length) return null
+  durations.sort((a, b) => a - b)
+  const mid = durations.length >> 1
+  /* 偶数个配对时取两个中间值的平均 —— **不取整**：中位数在数学上就是 150.5 这种值，
+   * 取整会把「差 1 毫秒」的两步强行压成同一格（200 会话窗口实测：不取整 199 个不同取值，
+   * 取整掉到 196，正好削掉这个维度要量的分辨力）。时间戳本身是整毫秒，所以只有 .5 一种小数。 */
+  return durations.length % 2 === 1 ? durations[mid] : (durations[mid - 1] + durations[mid]) / 2
 }
 
 /** 30 秒缓存（键是 root）：/health 与 /stats 都读它，只有 /sessions 会触发扫盘。 */
