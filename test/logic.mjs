@@ -1166,7 +1166,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 425; /* 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增） */
+const EXTRA_TOTAL = 432; /* 426 / 427 / 428 / 429 / 430 / 431 / 432（v1.96.0 边界补钉：60 秒/分两侧 + ratio 0.67 / 1.5 + successRate 0.7 + kinds 1 + count 3 + 两位数补零 10 + 空转 tokenRatio 0.7）+ 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -8772,6 +8772,127 @@ testExtra('425 --pre-tag 报「本版新增」而不是整段跳过：计数只�
   } finally {
     fs.rmSync(fx.dir, { recursive: true, force: true });
   }
+});
+
+/* ===== v1.96.0 边界补钉：组合变异审计挖出的「单点看不见」边界 =====
+ * 共同病根：临界值本身从没被测过，把 `<=` 改成 `<`（或反过来）测试全绿。
+ * 每条都测「临界值上」和「临界值另一侧」各一次；纯函数一律经 window.__DSH_GITTREE_DEBUG__ 直接打。 */
+
+/* 426 60 秒 / 60 分钟边界：formatSpan 的秒→分（client.js:2113 `total < 60`）、
+ * 分→时（client.js:2116 `m < 60`），以及 relativeTime 的分→时（client.js:1990 `minutes < 60`）。
+ * 三条里任何一条改 `<=`，这里就红：整 60 秒 / 60 分 / 60 分钟各自必须进位到上一档。 */
+testExtra('426 60 秒 / 60 分边界两侧：59s / 1m 00s、59m 59s / 1h 00m、59 分钟前 / 1 小时前', () => {
+  assert.equal(X.formatSpan(59000), '59s', '59 秒仍是秒档');
+  assert.equal(X.formatSpan(60000), '1m 00s', '整 60 秒必须进位成分（total < 60 改成 <= 60 这里就红）');
+  assert.equal(X.formatSpan(3599000), '59m 59s');
+  assert.equal(X.formatSpan(3600000), '1h 00m', '整 60 分必须进位成时（m < 60 改成 <= 60 这里就红）');
+  const now = 1700000000000;
+  assert.equal(X.relativeTime(now - 59 * 60000, now), '59 分钟前');
+  assert.equal(X.relativeTime(now - 60 * 60000, now), '1 小时前',
+    '整 60 分钟必须进位成小时（minutes < 60 改成 <= 60 这里就红）');
+  /* 同一个 `total < 60` 在 fmtDuration（client.js:3369，合并行耗时）里也有一份，且它没挂调试口：
+   * 只能经合并行标题间接打。59 秒 →「· 59s」，整 60 秒 →「· 1m」（改成 <= 60 会写「· 60s」）。 */
+  const mergeTitle = (elapsedMs) => {
+    const tree = X.buildRelayTree(
+      [toolResult(1, 5000000, 'subagent', { name: 'x' }, { callTime: 5000000 - elapsedMs })],
+      [], null, null, [], 'zh',
+    );
+    const row = tree.rows.find((r) => r.glyph === 'merge');
+    assert.ok(row, '前提不成立：没生成合并行（elapsed=' + elapsedMs + '）');
+    return row.title;
+  };
+  assert.ok(/ · 59s$/.test(mergeTitle(59000)), '合并行耗时应是 59s，实际: ' + mergeTitle(59000));
+  assert.ok(/ · 1m$/.test(mergeTitle(60000)),
+    '整 60 秒必须写成 1m（fmtDuration 的 total < 60 改成 <= 60 这里就红），实际: ' + mergeTitle(60000));
+});
+
+/* 427 compactionRhythm 的 ratio 阈值（client.js:2196 `ratio <= 0.67`；上界 client.js:2195 `ratio >= 1.5`）。
+ * 钉住的是「阈值落在 (0.6, 0.7]」这个窗口：0.6 必须 slowing、0.7 必须 steady。
+ * 注意 ratio = Math.round(x*10)/10，永远只有一位小数，所以 0.67 这个字面值本身测不出来 ——
+ * `<= 0.67` 与 `< 0.67` 对任何输入同结果（等价变异，任何断言都咬不住），能咬住的是窗口边界。 */
+testExtra('427 compactionRhythm ratio 0.67 / 1.5 边界两侧', () => {
+  const r06 = X.compactionRhythm([0, 60, 120, 180, 280, 380, 480]); // 前 3 间隔 60、后 3 间隔 100 → 0.6
+  assert.equal(r06.ratio, 0.6);
+  assert.equal(r06.trend, 'slowing', 'ratio 0.6 必须判 slowing');
+  const r07 = X.compactionRhythm([0, 70, 140, 210, 310, 410, 510]); // 0.7，已越过阈值
+  assert.equal(r07.ratio, 0.7);
+  assert.equal(r07.trend, 'steady', 'ratio 0.7 必须判 steady（阈值被挪到 0.7 这里就红）');
+  const r15 = X.compactionRhythm([0, 150, 300, 450, 550, 650, 750]);
+  assert.equal(r15.ratio, 1.5);
+  assert.equal(r15.trend, 'accelerating', 'ratio 正好 1.5 必须判 accelerating');
+  const r14 = X.compactionRhythm([0, 140, 280, 420, 520, 620, 720]);
+  assert.equal(r14.ratio, 1.4);
+  assert.equal(r14.trend, 'steady', 'ratio 1.4 还没到 1.5，必须判 steady');
+});
+
+/* 428 compactionEffectiveness 的 successRate 阈值（client.js:2279 `successRate < 0.7`）。
+ * successRate = round(分子/分母*100)/100，两位小数，0.70 是可达临界值：
+ * 0.70 不算失败（healthy），0.69 才算（failing）。改 `<=` 时 0.70 会掉进 failing。 */
+testExtra('428 compactionEffectiveness successRate 0.7 边界两侧', () => {
+  const starts10 = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]; // 10 次压缩
+  const rate70 = X.compactionEffectiveness(
+    starts10, [1000, 1000, 1000, 1000, 1000, 1000, 1000], X.compactionRhythm(starts10),
+  );
+  assert.equal(rate70.successRate, 0.7, '7/10 应得 0.70');
+  assert.notStrictEqual(rate70.verdict, 'failing', '0.70 不满足 < 0.7，不许判 failing（改成 <= 0.7 这里就红）');
+  assert.equal(rate70.verdict, 'healthy', '成功率够、收益比 1.0 → healthy');
+  const starts100 = Array.from({ length: 100 }, (_, i) => i * 10);
+  const rate69 = X.compactionEffectiveness(
+    starts100, new Array(69).fill(1000), X.compactionRhythm(starts100),
+  );
+  assert.equal(rate69.successRate, 0.69);
+  assert.equal(rate69.verdict, 'failing', '0.69 < 0.7 必须判 failing');
+});
+
+/* 429 retrySummaryText 的 kinds 门槛（client.js:2423 `total > 0 && kinds >= 1`）。
+ * kinds=1 必须带「1 种原因」；kinds=0 / total=0 只说次数。改 `> 1` 时 kinds=1 掉进纯次数文案。 */
+testExtra('429 retrySummaryText kinds=1 边界两侧', () => {
+  assert.strictEqual(X.retrySummaryText({ total: 35, kinds: 1 }, 'zh'), '重试 35 次 · 1 种原因',
+    'kinds=1 必须带上「1 种原因」（kinds >= 1 改成 > 1 这里就红）');
+  assert.strictEqual(X.retrySummaryText({ total: 35, kinds: 1 }, 'en'), '35 retries · 1 reasons');
+  assert.strictEqual(X.retrySummaryText({ total: 35, kinds: 0 }, 'zh'), '重试 35 次',
+    'kinds=0 只说次数，不许补「0 种原因」');
+  assert.strictEqual(X.retrySummaryText({ total: 0, kinds: 1 }, 'zh'), '重试 0 次',
+    'total=0 时即使 kinds=1 也不拼原因（total > 0 是前提）');
+});
+
+/* 430 subagentDispatchStats 的 comparable 门槛（client.js:2366 `comparable: count >= 3`）。
+ * count 正好 3 必须 comparable=true，count 2 仍是样本不足。改 `> 3` 时 count=3 掉成 false。 */
+testExtra('430 subagentDispatchStats comparable count=3 边界两侧', () => {
+  const c3 = X.subagentDispatchStats(dispatchFixture([1, 1, 1]));
+  assert.equal(c3.count, 3);
+  assert.strictEqual(c3.comparable, true, 'count 正好 3 就必须可上屏（count >= 3 改成 > 3 这里就红）');
+  const c2 = X.subagentDispatchStats(dispatchFixture([1, 1]));
+  assert.equal(c2.count, 2);
+  assert.strictEqual(c2.comparable, false, 'count 2 仍算样本不足');
+});
+
+/* 431 两位数补零的 10 边界（client.js:2116 `s < 10`、2119 `mm < 10`、2476 pad2 的 `n < 10`）。
+ * 9 要补零、10 不许补零；秒 / 分 / 时三个字段都打一遍。改成 `<= 10` 时 10 会变成 010。 */
+testExtra('431 两位数补零 10 边界两侧：formatSpan 秒/分、clockHms 秒/分/时', () => {
+  assert.equal(X.formatSpan(69000), '1m 09s');
+  assert.equal(X.formatSpan(70000), '1m 10s', '满 10 秒不许再补零（s < 10 改成 <= 10 这里就红）');
+  assert.equal(X.formatSpan(4200000), '1h 10m', '满 10 分不许再补零（mm < 10 改成 <= 10 这里就红）');
+  assert.equal(X.clockHms(new Date(2020, 0, 1, 5, 6, 9).getTime()), '05:06:09');
+  assert.equal(X.clockHms(new Date(2020, 0, 1, 5, 6, 10).getTime()), '05:06:10',
+    '秒=10 不补零（pad2 的 n < 10 改成 <= 10 这里就红）');
+  assert.equal(X.clockHms(new Date(2020, 0, 1, 10, 10, 10).getTime()), '10:10:10', '时/分=10 也不补零');
+});
+
+/* 432 同一次审计里同类的第 7 个边界：compactionEffectiveness 的空转门槛（client.js:2281 `tokenRatio < 0.7`）。
+ * tokenRatio 与 ratio 同口径（Math.round(x*10)/10），只有一位小数：0.7 可达且必须不算空转（steady），
+ * 下一档 0.6 才算（churning）。改 `<=` 时 0.7 掉进 churning，这里就红。 */
+testExtra('432 compactionEffectiveness 空转判定 tokenRatio 0.7 边界两侧', () => {
+  const starts = [0, 30, 60, 70, 80, 90]; // 间隔 30,30,10,10,10 → rhythm ratio 3.0 = accelerating
+  const rhythm = X.compactionRhythm(starts);
+  assert.equal(rhythm.trend, 'accelerating');
+  const at070 = X.compactionEffectiveness(starts, [1000, 1000, 1000, 700, 700, 700], rhythm);
+  assert.equal(at070.successRate, 1);
+  assert.equal(at070.tokenRatio, 0.7);
+  assert.strictEqual(at070.verdict, 'steady', '收益比正好 0.7 不满足 < 0.7，不是空转（改成 <= 0.7 这里就红）');
+  const at060 = X.compactionEffectiveness(starts, [1000, 1000, 1000, 600, 600, 600], rhythm);
+  assert.equal(at060.tokenRatio, 0.6, '收益比只有一位小数：0.6 是 0.7 的下一档');
+  assert.equal(at060.verdict, 'churning', '0.6 < 0.7 且在加速 → 空转');
 });
 
 if (extraFailures.length) {
