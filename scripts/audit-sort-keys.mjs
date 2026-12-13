@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 /**
- * 18 个排序键的实测质量普查：哪些键真的有信息量，哪些只是同一根轴的不同说法。
+ * 20 个排序键的实测质量普查：哪些键真的有信息量，哪些只是同一根轴的不同说法。
  *
  * ## 为什么要有这个脚本
  *
- * 插件有 18 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
+ * 插件有 20 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
  * 一次 200 个真实会话的普查结论是相当严峻的：5 个键与别的键 |rho| > 0.8（同一条轴换个说法），
  * 2 个键众数占比 96%，1 个键只有 38% 的会话有值。那 2 个 96% 的键后来查明是
  * **两种完全不同的病**（见下），旧判据把它们一起报成了 degenerate。
  * 那些数字以前只存在于一次对话里 —— 没有脚本、没有断言，下次谁也不知道怎么复现。
  *
  * 这个脚本把那次普查变成可复跑的：起一个假 ctx 拿到 Host 的 /sessions 路由（与
- * scripts/verify-history-real.mjs 同一套 fixture 手法），对于 18 个键逐个算
- * 覆盖 / 取值数 / 众数占比 / 与其它 17 键的最高 |rho|，并按固定判据给出 verdict。
+ * scripts/verify-history-real.mjs 同一套 fixture 手法），对于 20 个键逐个算
+ * 覆盖 / 取值数 / 众数占比 / 与其它 19 键的最高 |rho|，并按固定判据给出 verdict。
  *
  * ## 判据（「一个值占了绝大多数行」有两种病，处方相反，必须分开判）
  *
@@ -33,7 +33,7 @@
  *   sparse          modeShare > 50% 且 count(M+1)/count(M) <  0.05
  *   degenerate      不同取值 < 3 种（另一个病：取值太少，与分布形状无关）
  *   low-coverage    非 null 覆盖率 < 50%（一半以上的会话量不出这个键）
- *   collinear       与其它 17 键的最高 |rho| > 0.8
+ *   collinear       与其它 19 键的最高 |rho| > 0.8
  *   ok              以上都不满足
  *
  * 优先级：degenerate（取值太少）> scale-collapse / sparse > low-coverage > collinear > ok。
@@ -112,7 +112,7 @@
  * 退出码：0 = 正常（self-test 全过 / 普查跑完）；1 = self-test 有断言失败；
  *         2 = 参数错误，或者没有可分析的样本（测不了，不是「全部通过」）。
  *
- * 全程只读：对本机 Host 发 1 条 GET（跑 overlap 判据时另有 18 条，--skip-overlap 可省），
+ * 全程只读：对本机 Host 发 1 条 GET（跑 overlap 判据时另有 20 条，--skip-overlap 可省），
  * 不写会话目录、不联网。
  */
 
@@ -170,8 +170,10 @@ const TOP_DENSE_RATIO = 0.9
  * 不是让它在两个标签之间摇摆的理由。 */
 const TIE_HIGH_SHARE = 0.5
 
-/** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 18 个键。
+/** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 20 个键。
  *  v1.80.0 新增 llmRetries，插在 callGapCv 之前 —— 与 index.js 的顺序逐字保持一致。
+ *  本版 18 → 20：resultCharsPerCall 插在 eventsPerCall 之后（同属「一次调用」口径）、
+ *  stepMedianMs 插在 jobDurationMs 之后（同属墙钟耗时），callGapCv 仍是最后一个键。
  *
  * 这是**第三份手抄表**（另两份：index.js 的 SESSION_SORT_KEYS、client.js 的下拉框）。
  * v1.99.0 它曾停在 17 键而其余两份是 18 键，当时整套测试全绿、靠人读文档才发现。
@@ -190,6 +192,7 @@ const SORT_KEYS = [
   'toolEvenness',
   'callDensityTrend',
   'eventsPerCall',
+  'resultCharsPerCall',
   'tokenInputPerEvent',
   'outputInputRatio',
   'userMessageShare',
@@ -197,6 +200,7 @@ const SORT_KEYS = [
   'llmRetries',
   'toolFailRatio',
   'jobDurationMs',
+  'stepMedianMs',
   'callGapCv',
 ]
 
@@ -211,7 +215,7 @@ const REDUNDANT_VERDICTS = new Set(['scale-collapse', 'degenerate', 'collinear',
 
 const DEFAULT_LIMIT = 200 // 与 index.js 的 SESSIONS_LIMIT / SESSIONS_MAX_LIMIT 一致
 /* 样本少于这个数就加一句警告：n 小的时候秩相关几乎必然接近 ±1，
- * 18 个键会成片判成 collinear（--limit 5 实测 12 个，历史快照），那是小样本假象不是结论。 */
+ * 20 个键会成片判成 collinear（--limit 5 实测 12 个，18 键时的历史快照），那是小样本假象不是结论。 */
 const SMALL_SAMPLE = 30
 
 /* ---------- 统计工具（口径与 check-metric-candidates.mjs 相同） ---------- */
@@ -429,7 +433,7 @@ function analyze(samples, keys) {
   const rows = keys.map((key) => {
     const values = series.get(key)
     const d = describeSeries(values, sampleSize)
-    /* 与其它 17 个键逐一算 |rho|，取最大的那个。null 成对剔除：
+    /* 与其它 19 个键逐一算 |rho|，取最大的那个。null 成对剔除：
      * 「这条会话这个键没量到」不参与，也不当 0。 */
     let maxRho = null
     let maxRhoWith = null
@@ -640,7 +644,7 @@ function summarize(rows, overlaps) {
 }
 
 /** 表格排序：按 verdict 优先级分组，组内按 |rho| 降序（最像别人的排前面），再按键名。
- *  这样读者先看到最该处理的键，而不用自己在 18 行里找。 */
+ *  这样读者先看到最该处理的键，而不用自己在 20 行里找。 */
 function orderRows(rows) {
   return rows.slice().sort((a, b) => (
     VERDICT_RANK[a.verdict] - VERDICT_RANK[b.verdict]
@@ -1131,7 +1135,7 @@ function runSelfTest() {
 
 function usage() {
   console.log(`
-18 个排序键的实测质量普查（覆盖 / 取值数 / 众数 / M+1 比值 / 最高相关 / 判定）
+20 个排序键的实测质量普查（覆盖 / 取值数 / 众数 / M+1 比值 / 最高相关 / 判定）
 
 用法：
   node scripts/audit-sort-keys.mjs [选项]
@@ -1140,7 +1144,7 @@ function usage() {
   --limit <n>    样本数上限（默认 ${DEFAULT_LIMIT}，与 Host 的 SESSIONS_LIMIT 一致；上限 ${DEFAULT_LIMIT}）
   --json         输出 JSON（合法 JSON，不含表格）
   --self-test    用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
-  --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 18 个键各排一次，约 40 秒）
+  --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 20 个键各排一次，约 40 秒）
   --help         显示本说明
 
 判据（改动等于改判据）：
@@ -1181,7 +1185,7 @@ function usage() {
   为什么必须分开：两条路径都判 dup，但给人的下一步动作相反。实测 compactions / pressure 的
   tieRate 都是 0.5789（96% 的会话是 0），而 burn 0.3684、records / toolCalls 0.0526 ——
   阈值 ${TIE_HIGH_SHARE} 落在 0.3684 ~ 0.5789 这个空档里（详见 TIE_HIGH_SHARE 注释）。
-  tieRate 只看前 ${OVERLAP_ROWS} 行；--skip-overlap 时不发那 18 次请求，tieRate / dupKind 一律为 null。
+  tieRate 只看前 ${OVERLAP_ROWS} 行；--skip-overlap 时不发那 20 次请求，tieRate / dupKind 一律为 null。
 
 被普查的 ${SORT_KEYS.length} 个键：
   ${SORT_KEYS.join(' ')}
@@ -1241,7 +1245,7 @@ async function main() {
   const { sampleSize, rows } = analyze(fetched.samples, SORT_KEYS)
   const ordered = orderRows(rows)
 
-  /* 前 N 名重叠：需要按每个键各排一次（18 次 GET），拿前 OVERLAP_ROWS 个 id。
+  /* 前 N 名重叠：需要按每个键各排一次（20 次 GET），拿前 OVERLAP_ROWS 个 id。
    * 这条判据量的是「用户切换排序键时看到的是不是同一份列表」，rho 量不到这件事。
    * --skip-overlap 可以跳过（慢启动场景）。 */
   let overlaps = null

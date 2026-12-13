@@ -542,7 +542,17 @@ const SESSIONS_MAX_OFFSET = 100000
  *  会话（0.5）与一个 400 次调用 2 次失败的会话（0.005）都叫「2 次失败」，但一个是坏了、
  *  一个只是量大。实测失败率有 48 种取值（失败计数只有 7 档），max|rho| = 0.5405（vs compactions）。
  * **失败率高不代表坏**（有的工具天生爱报错，例如探测式调用），所以名字只描述比率。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'callGapCv']
+/* resultCharsPerCall（第 19 个键，本版接进排序）插在 eventsPerCall 之后、tokenInputPerEvent 之前：
+ *  它与 eventsPerCall **共用同一个分母**（工具调用条数）—— 一个问「每次调用之间夹了几件事」，
+ *  一个问「每次调用拿回多少字」，都是「一次调用」这个单位的载荷。tokenInputPerEvent 换成了
+ *  「每个事件」的分母，所以排在它们之后，口径不会被打断。
+ * stepMedianMs（第 20 个键）插在 jobDurationMs 之后、callGapCv 之前：两者都是**墙钟耗时**
+ *  （后台任务总时长 / 一个推理步骤的典型时长），相邻放便于对照「时间花在哪」。
+ *  仍然不在末尾：callGapCv 继续守着 373 号用例的「列表最后一个键」锚点。
+ * **两个键都远低于 0.8 的共线线**（实测对原 18 键 max|rho| 0.4922 / 0.4420、193 / 199 个不同取值），
+ *  是新的独立轴，不是既有键换个说法。排序值由 sortValue 的通用数字分支给出（0 是有效观测，
+ *  只有 null 交给末尾规则），不需要新的显式分支。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -1052,8 +1062,8 @@ function publicSession(session, burn) {
      * 同一个 measureSession 在同一趟扫描里累加的正文块字数 ÷ tool/result 条数。
      * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）**或一条 tool/result 都没有
      * （分母为 0）**；**0 会原样发出去** —— 那是「有结果、正文全是空串/纯图片」这个有效观测。
-     * ⚠️ 本版**没有**把它加进 SESSION_SORT_KEYS：加排序键要同时改 index.js / client.js /
-     * scripts/audit-sort-keys.mjs 三份手抄表与中英文案，是下一版的事。 */
+     * 本版起它也是**排序键**（插在 eventsPerCall 之后）：三份手抄表、中英文案、
+     * 审计脚本的键数都已同步，由 test/logic.mjs 278 / 436 与 395 的文案尺子一起钉住。 */
     resultCharsPerCall: typeof session.resultCharsPerCall === 'number' ? session.resultCharsPerCall : null,
     /* 步骤耗时中位数（毫秒，v1.83.0，本版只算值、不当排序键；偶数个配对可能带 .5）：
      * 同一个 measureSession 里按 (turn, step) 配对 step/start → step/end 后的耗时中位数。
@@ -2370,11 +2380,11 @@ async function measureSession(session, deadline) {
     /* 每次工具调用平均返回多少字（整数，v1.83.0）：同一条扫描里累加的正文块字数 ÷ tool/result 条数。
      * ⚠️ 没有任何 tool/result（分母为 0）→ **null**，不是 0 —— 0 读起来是「每次调用都返回空」，
      * 那是伪造。有结果、正文全是空串 / 纯图片 → 真实的 0。
-     * 本版**只算值、进 /sessions 响应，不进 SESSION_SORT_KEYS**（加排序键要同时改 3 份表 + 中英文案）。 */
+     * 本版起也是排序键（插在 eventsPerCall 之后，与它共用「一次调用」这个分母）。 */
     resultCharsPerCall,
     /* 一个推理步骤典型要多久（毫秒，v1.83.0）：step/start → step/end 的耗时中位数（偶数对 → .5）。
      * ⚠️ 一组 (turn, step) 都配不上 → **null**，不是 0 —— 0 读起来是「每一步都是 0 毫秒」。
-     * 与 resultCharsPerCall 同上：本版只算值，不排序。 */
+     * 本版起也是排序键（插在 jobDurationMs 之后、callGapCv 之前，与它同属墙钟耗时）。 */
     stepMedianMs,
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,

@@ -269,6 +269,10 @@
        * 只描述「每次调用背后有多少件事」，**不判好坏**：比值高可能是一次调用前后夹了一堆
        * 重试，也可能是大量思考/派发 —— 方向完全相反，所以不带「密度 / 丰富度 / 活跃度」。 */
       sessionsSortEventsPerCall: '事件/调用',
+      /* 每次工具调用平均拿回多少字：6 个字，只描述正文大小，不判好坏 ——
+       * 返回字多可能是在读长文档，也可能是同一次调用把整页拉回来了，方向相反。
+       * 与 eventsPerCall 共用同一个分母（工具调用条数），所以文案紧挨着它。 */
+      sessionsSortResultCharsPerCall: '每次返回字数',
       /* 也只描述、不评价：token 多不代表坏（可能正是在读长文档），所以不带「上下文密度」
        * 「成本」「开销」这类判断词。单位就在名字里（输入 token ÷ 事件）。 */
       sessionsSortTokenInputPerEvent: '每事件输入 token',
@@ -300,6 +304,10 @@
        * 不判好坏 —— 跑得久可能正是在跑长任务，绝不用「慢 / 拖沓 / 低效 / 性能」。
        * 7 个字；同 395 那条尺子（按实测最长 en 25 / zh 11 钉住，不再按像素折算）。 */
       sessionsSortJobDurationMs: '后台任务总耗时',
+      /* 一个推理步骤的耗时中位数（毫秒）：7 个字，只描述时长、不评价 ——
+       * 慢可能正是在读长文档或跑大工具，绝不用「卡 / 拖沓 / 低效 / 性能」这类词。
+       * 与「后台任务总耗时」同属墙钟耗时：一个量后台任务，一个量推理步骤。 */
+      sessionsSortStepMedianMs: '步骤耗时中位数',
       sessionsSortCallGapCv: '调用间隔波动',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
@@ -683,6 +691,8 @@
       sessionsSortCallDensityTrend: 'Density trend (direction)',
       // Same caliber as the zh table: the unit is in the name (events per call), no verdict.
       sessionsSortEventsPerCall: 'Events per call',
+      // Same caliber as zh: characters returned per call only, no verdict (payload size, not quality).
+      sessionsSortResultCharsPerCall: 'result chars per call',
       // Same caliber as zh: descriptive only, the unit is in the name (input tokens ÷ events).
       sessionsSortTokenInputPerEvent: 'input tokens per event',
       // Same caliber as zh: descriptive only (output ÷ input), no verdict.
@@ -701,6 +711,8 @@
       // Same caliber as zh: spread only, no verdict (bursty calls can be exactly right).
       // Total wall time of background jobs (every job/settled), ms. Duration only, no verdict.
       sessionsSortJobDurationMs: 'Total job duration',
+      // Same caliber as zh: median wall time of one reasoning step, never "slow"/"inefficient".
+      sessionsSortStepMedianMs: 'median step time',
       sessionsSortCallGapCv: 'call gap variability',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
@@ -1017,7 +1029,12 @@
    * 界面却不给入口（v1.19.0 的反面缺陷，本仓库已记过多次）。
    * 位置与 Host 逐字一致：插在 llmRetries 之后、jobDurationMs 之前（列表最后一个键仍是
    * callGapCv，373 号用例的现场锚点不动）。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'callGapCv'];
+  /* resultCharsPerCall / stepMedianMs（本版，18 → 20 键）同样必须在这份表里，理由同上：
+   * Host 的 SESSION_SORT_KEYS 已经列进去、sortValue 的通用数字分支能排（0 是有效观测、
+   * null 排末尾）—— 客户端少一条就成了「Host 能排、下拉框不给入口」。
+   * 位置与 Host 逐字一致：resultCharsPerCall 在 eventsPerCall 之后（同属「一次调用」口径），
+   * stepMedianMs 在 jobDurationMs 之后（同属墙钟耗时），callGapCv 仍是最后一个键。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -1035,6 +1052,10 @@
     /* 每次调用的事件数：只描述「平均每次工具调用之间有多少件事」，不判好坏 ——
      * 比值高可能是一次调用前后夹了一堆重试，也可能是大量思考/派发，方向完全相反。 */
     eventsPerCall: 'sessionsSortEventsPerCall',
+    /* 每次工具调用平均拿回多少字：只描述「一次调用带回来多大的正文」，不判好坏 ——
+     * 返回字多可能是在读长文档，也可能是同一次调用把整页都拉回来了，方向完全不同。
+     * 与 eventsPerCall 共用同一个分母（工具调用条数），所以紧挨着它排。 */
+    resultCharsPerCall: 'sessionsSortResultCharsPerCall',
     /* 每个事件的输入 token：同样只描述、不判好坏 —— token 多可能是在读长文档，不代表烧。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
     tokenInputPerEvent: 'sessionsSortTokenInputPerEvent',
@@ -1065,6 +1086,10 @@
      * 所以绝不用「慢 / 拖沓 / 低效 / 性能」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
     jobDurationMs: 'sessionsSortJobDurationMs',
+    /* 一个推理步骤的耗时中位数（毫秒）：只描述「典型一步要多久」，**不评价** ——
+     * 慢可能正是在读长文档或跑大工具，所以绝不用「卡 / 拖沓 / 低效」这类词。
+     * 与 jobDurationMs 同属墙钟耗时，紧挨着它排（一个管后台任务，一个管推理步骤）。 */
+    stepMedianMs: 'sessionsSortStepMedianMs',
     /* 调用间隔变异系数：也只描述、不评价 —— 波动大可能正是「先想很久再连着做」，
      * 那是正常的工作方式，所以绝不用「规律性 / 节奏感 / 稳定性」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
@@ -1935,10 +1960,10 @@
    *
    * 只有七个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
    * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn，v1.82.0 起含 toolFailRatio）。
-   * 其余 11 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
-   * toolEvenness / callDensityTrend / llmRetries / jobDurationMs）在行上都不额外渲染
-   * （前九个各有固定格，llmRetries / jobDurationMs 没有常驻格）：返回空串，
-   * 行 DOM 与 v1.51.0 完全一致。
+   * 其余 13 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
+   * toolEvenness / callDensityTrend / resultCharsPerCall / llmRetries / jobDurationMs /
+   * stepMedianMs）在行上都不额外渲染（前九个各有固定格，resultCharsPerCall / llmRetries /
+   * jobDurationMs / stepMedianMs 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
    * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
    * ⚠️ 但上面「也不画 0」有**四个例外**——它们都是「量出来的 0」（有效观测），必须上屏，
