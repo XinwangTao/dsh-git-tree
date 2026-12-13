@@ -634,7 +634,29 @@ const SESSIONS_MAX_OFFSET = 100000
  *  仍然不在末尾：callGapCv 继续守着 373 号用例的「列表最后一个键」锚点。
  *  排序值由 sortValue 的通用数字分支给出（0 是有效观测 —— 实测 72.9% 的 dt 值就是 0，
  *  只有 null 交给末尾规则），不需要新的显式分支。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'streamP90Ms', 'callGapCv']
+/* 本版 25 → 26 键：**最后两个候选**（readLinesMed / shellFailRate）走同一套双口径判定。
+ *  复核命令仍是 `node scripts/audit-sort-keys.mjs --lens both --skip-overlap`
+ *  （window = 生产窗口 200 个会话 / full = 全量 1373 个会话，任一 |rho| > 0.8 即否决）。
+ *  实测 27 键候选表（同一次跑）的 max|rho|（window / full，括号里是最高相关那对）：
+ *    readLinesMed   0.4349 / 0.2754  → **通过并接线**（两个口径最高都是 userMessageShare）
+ *    shellFailRate  0.4330 / 0.2395  → 共线没超标，但**只进响应、不进排序键**（理由见下）
+ *  readLinesMed（第 13 个位置）插在 resultCharsPerCall 之后、tokenInputPerEvent 之前：
+ *  三者都是「内容体量」（一次调用带进去多少字 / 拿回多少字 / 读的文件有多长），相邻放便于对照；
+ *  它换了分母（read 结果条数），所以不与那三个「每次调用」分母的键合并。
+ *  ⚠️ **readLinesMed 的窗口覆盖只有 19.5%**（full 49.4%，678 / 1373）：生产窗口里八成会话
+ *  一次 read 都没有（新会话大多用 run_code，不落 read 结果），所以按它排序时大部分行是空值
+ *  （null 一律沉底，与既有 null 规则一致）。逐键判定因此是 low-coverage —— 覆盖不足在这个仓库里
+ *  **不是驳回理由**（toolEvenness 窗口覆盖 23.5% 照样是排序键），但它是这个键的真实可用度，
+ *  别把它读成「八成会话都读文件」。
+ *  shellFailRate 不进排序键的**唯一理由**是稳定性，不是共线：
+ *  把每个会话的有退出码 shell 结果按到达顺序劈成两半、两半各算一个比率，
+ *  620 个会话上的 Spearman 只有 **0.1011**（同一批命令换个切法就换一份列表，排序结果是噪声）；
+ *  同一套分半检验下 readLinesMed 是 0.6135（517 个会话）—— 一个能复现，一个不能。
+ *  所以 shellFailRate 照发字段（有观测就有值），但不给下拉入口；口径取舍写在 shellFailRateOf。
+ *  两个键的排序值都由 sortValue 的通用数字分支给出（0 是有效观测 —— readLinesMed 的 0 =
+ *  读到的都是空文件、shellFailRate 的 0 = 一条命令都没失败），只有 null 交给末尾规则。
+ *  仍然不在末尾：callGapCv 继续守着 373 号用例的「列表最后一个键」锚点。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'readLinesMed', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'streamP90Ms', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -806,6 +828,15 @@ function makeSession(id, project, dir, files) {
     /* 流式增量的最大值（整数毫秒，本版，**不进排序键**：与 streamP90Ms 同源，见其注释）。
      * null = 没量到 / 没有带 dt 的流式块 / dt 全是哨兵；真实的 0 会原样发出去。 */
     streamMaxMs: null,
+    /* 读文件体量（文件总行数的会话中位数，本版，**本版起也是排序键**）：
+     * 该会话所有 read 结果报的 meta.totalLines 取中位数（偶数个观测取中间两值平均，可能带 .5）。
+     * null = 没量到 / 一条带 totalLines 的结果都没有；**真实的 0 是有效观测**（读的是 0 行文件）。
+     * ⚠️ 它量的是**文件有多大**，不是本次读了多少行 —— 见 readTotalLinesOf 的实测。 */
+    readLinesMed: null,
+    /* 命令级失败率（4 位小数，本版，**只进响应、不进排序键**：分半信度 0.10，见 SESSION_SORT_KEYS
+     * 的注释）：该会话有退出码的 shell 结果里 exitCode !== 0 的占比。
+     * null = 没量到 / 一条带退出码的 shell 结果都没有（分母为 0）；真实的 0 会原样发出去。 */
+    shellFailRate: null,
     /* 这一行的统计算出来了没有（布尔）：这里初始值是 false（还没量），
      * 由 enrichSessions 在真的跑完 measureSession 之后改写。宁可先说「没算」，
      * 也不要让一个没量过的会话在出口冒充「算过了」。 */
@@ -1234,6 +1265,15 @@ function publicSession(session, burn) {
     /* 流式增量的最大值（整数毫秒，本版，**不进排序键**：与 streamP90Ms 同源，两个口径的
      * 复核结论写在 SESSION_SORT_KEYS 的注释里）。null 与 0 的分工同上。 */
     streamMaxMs: typeof session.streamMaxMs === 'number' ? session.streamMaxMs : null,
+    /* 读文件体量（文件总行数的会话中位数，本版起也是排序键）：同一个 measureSession 在同一趟
+     * 扫描里收齐的 meta.totalLines 取中位数（报的是**文件总行数**，不是本次读了多少行）。
+     * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）**或一条带 totalLines 的
+     * 结果都没有**；**0 会原样发出去** —— 那是「读到的文件都是 0 行」这个有效观测。 */
+    readLinesMed: typeof session.readLinesMed === 'number' ? session.readLinesMed : null,
+    /* 命令级失败率（4 位小数，本版，**只进响应**：分半信度 0.10，排序出来的是噪声）：
+     * 有退出码的 shell 结果里 exitCode !== 0 的占比。null = 没量到 / **一条带退出码的
+     * shell 结果都没有（分母为 0）**；**0 会原样发出去** —— 那是「量到了、一条命令都没失败」。 */
+    shellFailRate: typeof session.shellFailRate === 'number' ? session.shellFailRate : null,
     /* 工具调用延迟中位数（毫秒，本版起也是排序键）：同一个 measureSession 里按 callId
      * 配对 tool/call → tool/result 后的耗时中位数（偶数个配对可能带 .5）。
      * null = 没量到 / 一对都配不上（没有工具调用，或结果都没带 callId）/ 耗时全坏；
@@ -1580,6 +1620,18 @@ function makeCounter() {
      * （流式延迟族最终只收 P90 这一个切面；被否掉的两个切面见 SESSION_SORT_KEYS 的注释）。 */
     streamDtHist: new Map(),
     streamDtValues: 0,
+    /* 读文件体量（readLinesMed）的原料：每条 tool/result 报的**文件总行数**（meta.totalLines）。
+     * 只收有限非负数、每条只要一个数 —— 平均一个会话 5.6 条，比留正文便宜几个数量级；
+     * 到 measureSession 末尾取中位数就丢，绝不进 /sessions 的 200 条清单（与 stepMedianMs /
+     * toolLatencyMedianMs 同一支：原始观测只活在这一次测量里）。 */
+    readTotalLines: [],
+    /* 命令级失败率（shellFailRate）的原料：带 meta.opsShell.exitCode 的 tool/result 条数（分母）
+     * 与其中 exitCode !== 0 的条数（分子）。同一趟扫描里就地累加两个整数，不留逐条记录 ——
+     * 这个指标只问「比例」，没有「哪一条失败」的用途（后者在 /history 的事件流里）。
+     * ⚠️ 分母只数**有退出码**的结果（见 shellExitCodeOf）：pwsh 的 28434 条结果一条都没有
+     * exitCode，按工具名判会把它们当成功塞进分母。 */
+    shellResults: 0,
+    shellFailures: 0,
     carry: '',
     line(line) {
       /* records 的口径是「非空行」，**不能变**。大行上 line.trim() 会复制整个字符串
@@ -1759,6 +1811,19 @@ function makeCounter() {
             /* 返回字数（resultCharsPerCall，v1.83.0）与失败计数共用这次解析：
              * 分子只数正文 text 块，一条结果一条地加，不存正文（大会话 30MB 不留正文副本）。 */
             acc.resultChars += resultTextChars(record)
+            /* 读文件体量（readLinesMed，本版）与失败计数共用这次解析：只收 meta.totalLines
+             * 是真数字的结果（实测 7675 条，全部来自 read）。它报的是**文件总行数**，
+             * 不是本次读了多少行 —— 见 readTotalLinesOf 的实测注释。 */
+            const totalLines = readTotalLinesOf(record)
+            if (totalLines !== null) acc.readTotalLines.push(totalLines)
+            /* 命令级失败率（shellFailRate，本版）同理：分母 = **有退出码**的 shell 结果条数，
+             * 分子 = 其中 exitCode !== 0 的条数。判据是 meta.opsShell 这个字段，不是工具名
+             *（pwsh 同期 28434 条结果 0 条带它）—— 见 shellExitCodeOf 的实测注释。 */
+            const exitCode = shellExitCodeOf(record)
+            if (exitCode !== null) {
+              acc.shellResults += 1
+              if (exitCode !== 0) acc.shellFailures += 1
+            }
             /* 工具调用延迟的 end 端：与上面同一趟解析，只收 callId + 时间戳都合法的记录。
              * 结果没有自己的「调用时间」，配不上的结果**不进中位数分母** ——
              * 它是「没观测到这次调用」，不是「0 毫秒」。 */
@@ -1894,6 +1959,50 @@ function resultIsError(record) {
   if (data.error != null) return true
   if (data.result && data.result.isError === true) return true
   return false
+}
+
+/**
+ * 一条 tool/result 报出的**文件总行数**（readLinesMed 的原料）。
+ *
+ * ⚠️ 在 **data.meta.totalLines** 上（实测全量：7675 条 tool/result 带它，**全部**来自 `read`
+ * 工具的返回；其它任何工具的 `data.meta` 都没有这个键）。
+ * **它是「文件总行数」，不是「本次读了多少行」** —— 这是本指标唯一的语义陷阱，
+ * 已用 offset > 1 的记录核实（例：offset 2860 / lines 120 / totalLines 3226；
+ * 全量 7675 条里 5678 条 lineCount < totalLines、1997 条等于（整文件一次读完）、
+ * **0 条** lineCount > totalLines）。所以它量的是「这个会话读的文件有多大」，
+ * 不是「这个会话读了多少」—— 后者会把单次窗口读的量当成文件规模，正是要避免的混淆。
+ * 只收有限非负数（负数 / 字符串 / null 一律不算这一条观测，返回 null）；0 行是**有效观测**
+ * （读了一个空文件），由调用方保留 —— 铁律：真的 0 就是 0，不是 null。
+ */
+function readTotalLinesOf(record) {
+  const data = record && record.data && typeof record.data === 'object' ? record.data : null
+  const meta = data && data.meta && typeof data.meta === 'object' ? data.meta : null
+  if (!meta) return null
+  const total = meta.totalLines
+  if (typeof total !== 'number' || !Number.isFinite(total) || total < 0) return null
+  return total
+}
+
+/**
+ * 一条 shell 结果的**退出码**（shellFailRate 的原料）。
+ *
+ * ⚠️ 在 **data.meta.opsShell.exitCode** 上，形状是 { exitCode: <数字> }：
+ * 全量实测 **30474 条**带它，**全部**来自 ops_bash 的返回；exitCode 取值只有两种 ——
+ * 0（29635 条）与非 0（839 条），**零 null、零缺失**。
+ * ⚠️ **判据是字段，不是工具名**：同期的 `pwsh` 工具 28434 条结果里带 opsShell 的是 **0 条**
+ * （它的 data.meta 只有 { cwd }）。按「工具名是 ops_bash / pwsh 就算 shell」去判，
+ * 会把 2.8 万条「没观测到退出码」的调用塞进分母、并默认它们成功 —— 那是伪造。
+ * 同理 `bash` / `bash_fallback` 这两个旧名字的结果也不带 exitCode（它们全部 isError）。
+ * 没有 opsShell / exitCode 不是有限数字 → 返回 null（这一条不进分母）。
+ */
+function shellExitCodeOf(record) {
+  const data = record && record.data && typeof record.data === 'object' ? record.data : null
+  const meta = data && data.meta && typeof data.meta === 'object' ? data.meta : null
+  const shell = meta && meta.opsShell && typeof meta.opsShell === 'object' ? meta.opsShell : null
+  if (!shell) return null
+  const code = shell.exitCode
+  if (typeof code !== 'number' || !Number.isFinite(code)) return null
+  return code
 }
 
 /**
@@ -2656,6 +2765,13 @@ const NO_STATS = {
   streamP90Ms: null,
   /* 流式增量最大值（整数毫秒，本版，不进排序键）同理：不可知只能是 null。 */
   streamMaxMs: null,
+  /* 读文件体量（文件总行数的会话中位数，本版起也是排序键）同理：没量到 / 一条带
+   * meta.totalLines 的结果都没有 → null，绝不拿 0 冒充「读的都是空文件」
+   * （0 是真的读了一个 0 行文件，由 measureSession 给）。 */
+  readLinesMed: null,
+  /* 命令级失败率（4 位小数，本版，只进响应）同理：没量到 / **一条带退出码的 shell 结果都没有
+   * （分母为 0）** → null，绝不拿 0 冒充「一条命令都没失败」（0 是量出来的，见 measureSession）。 */
+  shellFailRate: null,
   /* 工具调用延迟中位数（毫秒）同理：没量到 / 一对 call+result 都配不上 → null，
    * 绝不拿 0 冒充「零延迟」（0 是「同一毫秒返回」这个有效观测，由 measureSession 给）。 */
   toolLatencyMedianMs: null,
@@ -2771,6 +2887,12 @@ async function measureSession(session, deadline) {
    * 直方图与 dt[0] 数组到这一行就折算掉，不进 /sessions 的 200 条清单。 */
   const streamP90Ms = streamP90MsOf(counter.streamDtHist, counter.streamDtValues, readFiles)
   const streamMaxMs = streamMaxMsOf(counter.streamDtHist, counter.streamDtValues, readFiles)
+  /* 读文件体量（readLinesMed，本版）：同一趟扫描收齐的 meta.totalLines 观测取中位数。
+   * 原始数组到这一行就折算掉，不进 /sessions 的 200 条清单。 */
+  const readLinesMed = readLinesMedOf(counter.readTotalLines, readFiles)
+  /* 命令级失败率（shellFailRate，本版）：同一趟扫描数出的「非 0 退出码 / 有退出码的结果」。
+   * 只进响应、不进排序键（分半信度 0.10）—— 取舍写在 SESSION_SORT_KEYS 的注释里。 */
+  const shellFailRate = shellFailRateOf(counter.shellFailures, counter.shellResults, readFiles)
   /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
@@ -2850,6 +2972,14 @@ async function measureSession(session, deadline) {
     streamP90Ms,
     /* 流式增量的最大值（整数毫秒，本版，不进排序键）：与 streamP90Ms 同源，见其注释的取舍。 */
     streamMaxMs,
+    /* 读文件体量（文件总行数的会话中位数，本版起也是排序键）：meta.totalLines 的中位数。
+     * ⚠️ 一条带 totalLines 的结果都没有 → **null**，不是 0 —— 0 读起来是「读到的文件都是空文件」。
+     * 读了一个真的 0 行文件 → 真实的 0 会原样发出去（铁律）。 */
+    readLinesMed,
+    /* 命令级失败率（4 位小数，本版，只进响应）：exitCode !== 0 的有退出码 shell 结果 ÷ 有退出码
+     * 的 shell 结果条数。⚠️ 分母为 0（一条带退出码的结果都没有）→ **null**，不是 0 ——
+     * 0 读起来是「一条命令都没失败」，那是伪造（pwsh 的 28434 条结果就没有退出码）。 */
+    shellFailRate,
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
@@ -3295,6 +3425,88 @@ export function streamMaxMsOf(hist, valueCount, readFiles) {
     if (max === null || value > max) max = value
   }
   return max
+}
+
+/**
+ * 读文件体量（readLinesMed）：这个会话读过的文件有多大 —— 所有 `read` 结果报的
+ * **文件总行数**（meta.totalLines）的会话中位数。
+ *
+ * ## 语义核实（本仓库被字段名坑过 7 次，所以逐条核过）
+ *
+ * meta.totalLines 是**文件总行数**，不是「本次读了多少行」：
+ *   · 全量盘扫描（1373 个会话 / 7675 条带 totalLines 的结果）：5678 条 lineCount < totalLines、
+ *     1997 条相等（整文件读完）、**0 条** lineCount > totalLines —— 其它读法都解释不了这个方向；
+ *   · 典型样本：offset 2860 / lines 120 / totalLines 3226；offset 1 / lines 1170 / totalLines 3226
+ *     （同一个大文件两种读法报同一个总行数 —— 这就是「文件有多大」而不是「读了多少」）。
+ *   这是本指标唯一的语义陷阱：把 totalLines 当成「读了多少」会变成「单次窗口大小」，
+ *   与「文件体量」完全是两件事。
+ *
+ * ## 为什么是「会话中位数」而不是总和 / 最大值
+ *
+ * 总和随「读了几次」线性长（那是调用次数，已有 toolCalls / eventsPerCall 在量）；
+ * 最大值被一次超大文件绑架（同一个文件读两次也算两次）。中位数回答「这个会话典型读的文件多长」。
+ * 偶数个观测取中间两值的平均（可能带 .5），与 stepMedianMs / toolLatencyMedianMs 同一条口径。
+ *
+ * ## 铁律
+ *   · readFiles === 0（空目录 / 全读不到 / 解压失败 / 超预算）→ null（没量到）；
+ *   · 一条带 totalLines 的结果都没有（这个会话没读过文件 / 读的全是失败的调用）→ **null**；
+ *   · 有观测 → 中位数；**真实的 0（读到的都是 0 行文件）会原样返回 0**，绝不折成 null ——
+ *     「真的 0」与「没量到」是两件事，这个文件里已经为它写过 6 次注释了。
+ * 导出给自测：空数组 / 没读到文件 / 真实 0 / 偶数取 .5 / 坏值过滤都在这一支上钉。
+ */
+export function readLinesMedOf(values, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!Array.isArray(values)) return null
+  const observed = []
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) observed.push(value)
+  }
+  if (!observed.length) return null
+  observed.sort((a, b) => a - b)
+  const mid = observed.length >> 1
+  return observed.length % 2 === 1 ? observed[mid] : (observed[mid - 1] + observed[mid]) / 2
+}
+
+/**
+ * 命令级失败率（shellFailRate，4 位小数）：**有退出码的 shell 结果**里 exitCode !== 0 的占比。
+ *
+ * ## 分母是什么、不是什么
+ *
+ * 分母 = 带 meta.opsShell.exitCode 的 tool/result 条数（全量实测 30474 条，**全部**来自 ops_bash）；
+ * 分子 = 其中 exitCode !== 0 的条数（全量 839 条，占 2.75%）。
+ * ⚠️ **不是**「所有 shell 工具的调用数」：同期的 pwsh 工具 28434 条结果里带 opsShell 的是 0 条
+ * （它的 data.meta 只有 { cwd }）。按工具名把 pwsh 算成 shell，等于把 2.8 万条
+ * 「没观测到退出码」的调用塞进分母并默认它们成功 —— 那是伪造。（bash / bash_fallback 两个旧
+ * 名字同理：结果不带 exitCode，且它们全部 isError=true。）
+ *
+ * ## 与 toolFailRatio 是两套信号（实测，不是推理）
+ *
+ * 全量 30474 条带 exitCode 的 shell 结果里 **isError=true 的是 0 条**；
+ * 反过来 51 条 isError=true 的 ops_bash 结果**一条都没有 exitCode**（那 743 条不带 opsShell 的
+ * 结果里，51 条报错 = 起不来 / 参数被拒这类「命令没跑起来」，而不是「命令跑了并返回非 0」）。
+ * 上一版记的「30474 条 shell 结果里 isError 从未为真」**核实为真，且正好就是这 30474 条**；
+ * 但要说清它不等于「shell 永不报错」—— 报错的 51 条在另一个集合里，它们连退出码都没有。
+ *
+ * ## 为什么它只进 /sessions 响应、不进排序键
+ *
+ * 它是**事件率**而不是会话稳定属性：把同一批命令按到达顺序劈成两半分别算比率，
+ * 两半的会话级 Spearman 只有 0.10（见 SESSION_SORT_KEYS 的注释）—— 排序出来的是噪声，
+ * 换个时间窗就换一份列表。字段照发（有观测就有值），只是不提供下拉入口。
+ *
+ * ## 铁律
+ *   · readFiles === 0（空目录 / 全读不到 / 解压失败 / 超预算）→ null（没量到）；
+ *   · total === 0（一条带退出码的 shell 结果都没有）→ **null**：分母为 0，比率无定义，
+ *     给 0 读起来是「一条命令都没失败」，那正是伪造；
+ *   · 有观测、一条非 0 退出码都没有 → **真实的 0**（这个会话真的每条命令都退出 0）；
+ *   · 分子大于分母（坏数据）→ null，不猜也不夹取（与 toolFailRatio / reasoningShare 同一纪律）。
+ * 导出给自测：分母 0 / 真实 0 / 没读到文件 / 坏数据都在这一支上钉。
+ */
+export function shellFailRateOf(failures, total, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof total === 'number' && Number.isFinite(total) && total > 0)) return null
+  if (!(typeof failures === 'number' && Number.isFinite(failures) && failures >= 0)) return null
+  if (failures > total) return null // 分子大于分母是坏数据，不猜也不夹取
+  return Math.round((failures / total) * 10000) / 10000
 }
 
 /**

@@ -6230,8 +6230,8 @@ const m4HostSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
 const m4SortKeysSrc = (/const SESSION_SORT_KEYS = \[([^\]]*)\]/.exec(m4HostSrc) || [])[1] || ''
 const m4SortKeys = m4SortKeysSrc.split(',').map(k => k.trim().replace(/^'|'$/g, '')).filter(Boolean)
 const m4Idx = (k) => m4SortKeys.indexOf(k)
-ok('接线：SESSION_SORT_KEYS 25 个（本段钉住 20 → 22 那一批的位置）；argsCharsPerCall 紧跟 callDensityTrend、streamElsPerMsg 紧跟 userMessageShare；被驳回的 asstCharsPerMsg / outputTokensPerMsg 不在表里',
-  m4SortKeys.length === 25
+ok('接线：SESSION_SORT_KEYS 26 个（本段钉住 20 → 22 那一批的位置；本版插入 readLinesMed 后总数从 25 变 26）；argsCharsPerCall 紧跟 callDensityTrend、streamElsPerMsg 紧跟 userMessageShare；被驳回的 asstCharsPerMsg / outputTokensPerMsg 不在表里',
+  m4SortKeys.length === 26
   && m4Idx('argsCharsPerCall') > 0 && m4Idx('argsCharsPerCall') === m4Idx('callDensityTrend') + 1
   && m4Idx('streamElsPerMsg') > 0 && m4Idx('streamElsPerMsg') === m4Idx('userMessageShare') + 1
   && m4SortKeys[m4SortKeys.length - 1] === 'callGapCv'
@@ -6434,7 +6434,7 @@ ok('toolLatencyMedianMsOf 边界：乱序按 id 配=105；同毫秒=0（真实 0
 // M5-9) 接线（22 → 24）：两个新键都在表里且位置符合语义分组，callGapCv 仍是最后一个，
 //    447 的 resultCharsPerCall 紧邻 eventsPerCall 锚点未被打断。
 ok('接线（22 → 25，本段断言的是 22 → 24 那一批的位置；24 → 25 的 streamP90Ms 由 M6-9 盯）：reasoningShare 紧跟 streamElsPerMsg、toolLatencyMedianMs 紧跟 stepMedianMs、callGapCv 仍末端、447 锚点未动',
-  m4SortKeys.length === 25
+  m4SortKeys.length === 26
   && m4Idx('reasoningShare') > 0 && m4Idx('reasoningShare') === m4Idx('streamElsPerMsg') + 1
   && m4Idx('toolLatencyMedianMs') > 0 && m4Idx('toolLatencyMedianMs') === m4Idx('stepMedianMs') + 1
   && m4SortKeys[m4SortKeys.length - 1] === 'callGapCv'
@@ -6619,13 +6619,210 @@ const m6HostSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
 const m6SortKeysSrc = (/const SESSION_SORT_KEYS = \[([^\]]*)\]/.exec(m6HostSrc) || [])[1] || ''
 const m6SortKeys = m6SortKeysSrc.split(',').map(k => k.trim().replace(/^'|'$/g, '')).filter(Boolean)
 const m6Idx = (k) => m6SortKeys.indexOf(k)
-ok('接线（24 → 25）：SESSION_SORT_KEYS 25 个；streamP90Ms 紧跟 toolLatencyMedianMs、在 callGapCv 之前；streamMaxMs / ttftMedianMs 都不在表里',
-  m6SortKeys.length === 25
+// M6-9) 接线（24 → 25）：streamP90Ms 紧跟 toolLatencyMedianMs、callGapCv 仍是末端；
+//     被否掉的两个（streamMaxMs / ttft）都不在表里（后者连字段都没有了）。
+//     本版 25 → 26 在第 13 位插入 readLinesMed：只改总数（25 → 26），三处相邻关系逐字不变。
+ok('接线（24 → 26）：SESSION_SORT_KEYS 26 个；streamP90Ms 紧跟 toolLatencyMedianMs、在 callGapCv 之前；streamMaxMs / ttftMedianMs 都不在表里',
+  m6SortKeys.length === 26
   && m6Idx('streamP90Ms') > 0 && m6Idx('streamP90Ms') === m6Idx('toolLatencyMedianMs') + 1
   && m6Idx('streamP90Ms') === m6Idx('callGapCv') - 1
   && m6SortKeys[m6SortKeys.length - 1] === 'callGapCv'
   && m6Idx('streamMaxMs') < 0 && m6Idx('ttftMedianMs') < 0,
   'n=' + m6SortKeys.length + ' keys=' + m6SortKeys.join(','))
+
+/* ===== 最后两个候选（本版，25 → 26）：readLinesMed 进排序键、shellFailRate 只进响应 =====
+ * 两个都过了双口径共线判定（同一趟 27 键候选表）：
+ *   readLinesMed   0.4349 / 0.2754（window 39 对 / full 678 对）→ 进表（第 13 位）
+ *   shellFailRate  0.4330 / 0.2395（window 43 对 / full 640 对）→ **不进表**：分半信度 0.1011
+ *                  （620 个会话；readLinesMed 同一套检验 0.6135）—— 事件率排序出来是噪声。
+ * 口径的关键决定（写全在 index.js 的 readTotalLinesOf / shellExitCodeOf / 两个纯函数注释里）：
+ *   ① readLinesMed 用 **meta.totalLines = 文件总行数**，不是 meta.lines.length（本次读了多少行）：
+ *      实测 offset 2860 / lines 120 / totalLines 3226 —— 用行数会变成「单次窗口大小」。
+ *   ② shellFailRate 的 shell 判据是 **meta.opsShell.exitCode 这个字段**，不是工具名：
+ *      pwsh 的 28434 条结果里 0 条带 opsShell（按名字判会把 2.8 万条「没观测到退出码」当成功），
+ *      而 30474 条带 exitCode 的 shell 结果里 isError=true 的是 0 条、51 条 isError=true 的
+ *      ops_bash 结果一条 exitCode 都没有 —— 两套信号结构性不重叠。
+ * 铁律：分母 0 / 没有观测 → null；有观测、真的是 0 → 0（m7-zero 就是咬这个的）。
+ */
+const M7_ROOT = join(FIXTURE_DIR, 'sessions-metric7')
+const M7_PROJECT = join(M7_ROOT, '--metric7--')
+mkdirSync(M7_PROJECT, { recursive: true })
+
+/** 一条 tool/call（callId 在 data.callId —— 实测形状）。 */
+const m7Call = (seq, callId, name) => ({
+  type: 'tool/call', seq, time: 1000 + seq,
+  data: { turn: 1, step: 1, callId, name, arguments: '' },
+})
+/** 一条 read 结果：meta 里带 **totalLines（文件总行数）** 与 lines（本次读到的行）。 */
+const m7Read = (seq, callId, totalLines, lineCount) => ({
+  type: 'tool/result', seq, time: 1000 + seq,
+  data: {
+    meta: {
+      path: 'C:/metric7/f.py', lang: 'py', offset: 1, totalLines,
+      lines: Array.from({ length: lineCount }, (_, i) => ({ number: i + 1, text: 'line' })),
+    },
+    message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'ok' }], isError: false },
+  },
+})
+/** 一条失败的 read 结果：没有 meta.totalLines（这一条没观测到文件行数）。 */
+const m7FailedRead = (seq, callId) => ({
+  type: 'tool/result', seq, time: 1000 + seq,
+  data: { message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'ENOENT' }], isError: true } },
+})
+/** 一条带退出码的 shell 结果：data.meta.opsShell = { exitCode }（实测形状）。 */
+const m7Shell = (seq, callId, exitCode, isError) => ({
+  type: 'tool/result', seq, time: 1000 + seq,
+  data: {
+    meta: { opsShell: { exitCode } },
+    message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: '' }], isError },
+  },
+})
+/** 命令没跑起来（spawn 失败）：**没有 exitCode**，isError=true —— 不进 shellFailRate 分母。 */
+const m7ShellNoCode = (seq, callId, isError) => ({
+  type: 'tool/result', seq, time: 1000 + seq,
+  data: { message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'spawn ENOENT' }], isError } },
+})
+/** pwsh 结果：meta 只有 { cwd }（实测形状），没有 opsShell —— 按工具名判就会错进分母。 */
+const m7Pwsh = (seq, callId) => ({
+  type: 'tool/result', seq, time: 1000 + seq,
+  data: { meta: { cwd: 'C:/metric7' }, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: '' }], isError: true } },
+})
+
+// ① 具体值 + 两处「用错字段就会算错」：
+//    readLinesMed  = median([100, 300, 50]) = 100
+//      —— 若用 meta.lines.length（4 / 2 / 1）→ 2（红）
+//    shellFailRate = 1 / 3 = 0.3333（exitCode 0 / 2 / 0）
+//      —— 若按 isError 数（3 条 true / 5 条结果）→ 0.6（红）
+//      —— 若按工具名把「没退出码的 ops_bash」与 pwsh 也算进分母（1/5）→ 0.2（红）
+writePlainSession(join(M7_PROJECT, 'm7-mix'), [
+  { type: 'session', version: 4 },
+  m7Call(1, 'r1', 'read'), m7Call(2, 'r2', 'read'), m7Call(3, 'r3', 'read'),
+  m7Call(4, 'b1', 'ops_bash'), m7Call(5, 'b2', 'ops_bash'), m7Call(6, 'b3', 'ops_bash'),
+  m7Call(7, 'b4', 'bash'), m7Call(8, 'p1', 'pwsh'),
+  m7Read(9, 'r1', 100, 4),
+  m7Read(10, 'r2', 300, 2),
+  m7Read(11, 'r3', 50, 1),
+  m7Shell(12, 'b1', 0, false),
+  m7Shell(13, 'b2', 2, false),      // 只有 exitCode 抓得住它（isError=false）
+  m7Shell(14, 'b3', 0, true),       // 只有 exitCode 判得出它成功（isError=true 是误导）
+  m7ShellNoCode(15, 'b4', true),    // 命令没跑起来：没有 exitCode，不进分母
+  m7Pwsh(16, 'p1'),                 // pwsh 结果不带 opsShell：不进分母
+], new Date(NOW - 8000))
+
+// ② 真实 0 不是 null：读的全是 0 行文件 → 0；命令全是 exitCode 0 → 0
+writePlainSession(join(M7_PROJECT, 'm7-zero'), [
+  { type: 'session', version: 4 },
+  m7Call(1, 'z1', 'read'), m7Call(2, 'z2', 'ops_bash'),
+  m7Read(3, 'z1', 0, 0),
+  m7Shell(4, 'z2', 0, false),
+], new Date(NOW - 7500))
+
+// ③ 没有观测 → null：只有一条失败的 read（没有 totalLines）+ 一条 pwsh 结果（没有 exitCode）
+writePlainSession(join(M7_PROJECT, 'm7-none'), [
+  { type: 'session', version: 4 },
+  m7Call(1, 'n1', 'read'), m7Call(2, 'n2', 'pwsh'),
+  m7FailedRead(3, 'n1'),
+  m7Pwsh(4, 'n2'),
+], new Date(NOW - 7000))
+
+// ④ 只有一支有观测：读到了文件、一条 shell 结果都没有 → readLinesMed 42 / shellFailRate null
+writePlainSession(join(M7_PROJECT, 'm7-noshell'), [
+  { type: 'session', version: 4 },
+  { type: 'user/message', data: { content: [{ type: 'text', text: 'read only' }] } },
+  m7Call(1, 's1', 'read'),
+  m7Read(2, 's1', 42, 42),
+], new Date(NOW - 6500))
+
+process.env.GITTREE_SESSIONS_ROOT = M7_ROOT
+mod.resetSessionsCache()
+const m7Res = await call('/git-tree/sessions?limit=200')
+const m7Rows = (m7Res.body || {}).sessions || []
+const m7ById = Object.fromEntries(m7Rows.map(s => [s.id, s]))
+const m7Val = (id, k) => (m7ById[id] || {})[k]
+
+// M7-1) 字段契约：每行都有这两个键；readLinesMed 是 null 或有限非负数且「整数或 .5」，
+//    shellFailRate 是 null 或 [0,1] 的 4 位小数
+ok('每行都有 readLinesMed / shellFailRate 键；readLinesMed 是 null 或 .0/.5，shellFailRate 是 null 或 [0,1] 4 位小数',
+  m7Rows.length === 4
+  && m7Rows.every(s => Object.prototype.hasOwnProperty.call(s, 'readLinesMed')
+    && (s.readLinesMed === null
+      || (typeof s.readLinesMed === 'number' && Number.isFinite(s.readLinesMed) && s.readLinesMed >= 0
+        && Math.abs(s.readLinesMed * 2 - Math.round(s.readLinesMed * 2)) < 1e-9)))
+  && m7Rows.every(s => Object.prototype.hasOwnProperty.call(s, 'shellFailRate')
+    && (s.shellFailRate === null
+      || (typeof s.shellFailRate === 'number' && Number.isFinite(s.shellFailRate)
+        && s.shellFailRate >= 0 && s.shellFailRate <= 1
+        && Math.abs(s.shellFailRate * 10000 - Math.round(s.shellFailRate * 10000)) < 1e-9))),
+  JSON.stringify(m7Rows.map(s => s.id + ':' + [s.readLinesMed, s.shellFailRate].join('/'))))
+
+// M7-2) 具体值：readLinesMed = 100（median([100,300,50])，用 lines.length 会得 2）
+//    shellFailRate = 0.3333（1/3，按 isError 数会得 0.6、按工具名算分母会得 0.2）
+ok('readLinesMed = 100（median([100,300,50])，用 lines.length 会得 2）；shellFailRate = 0.3333（1/3，按 isError 会得 0.6）',
+  m7Val('m7-mix', 'readLinesMed') === 100 && m7Val('m7-mix', 'shellFailRate') === 0.3333,
+  'lines=' + m7Val('m7-mix', 'readLinesMed') + ' failRate=' + m7Val('m7-mix', 'shellFailRate'))
+
+// M7-3) 真实 0 不是 null：m7-zero 的 readLinesMed === 0（读的全是空文件）且 shellFailRate === 0（命令全退出 0）
+ok('真实 0：m7-zero 的 readLinesMed === 0（读的全是 0 行文件）且 shellFailRate === 0（每条命令都退出 0）',
+  Object.is(m7Val('m7-zero', 'readLinesMed'), 0) && Object.is(m7Val('m7-zero', 'shellFailRate'), 0),
+  'lines=' + m7Val('m7-zero', 'readLinesMed') + ' failRate=' + m7Val('m7-zero', 'shellFailRate'))
+
+// M7-4) 铁律：没有观测（失败 read / pwsh 结果）→ null；只有一支有观测时另一支单独 null，行没整行降级
+ok('铁律：m7-none 两条都是 null（失败 read 没 totalLines、pwsh 没 exitCode）；m7-noshell 的 readLinesMed=42 而 shellFailRate=null',
+  m7Val('m7-none', 'readLinesMed') === null && m7Val('m7-none', 'shellFailRate') === null
+  && m7Val('m7-noshell', 'readLinesMed') === 42 && m7Val('m7-noshell', 'shellFailRate') === null,
+  JSON.stringify({ none: [m7Val('m7-none', 'readLinesMed'), m7Val('m7-none', 'shellFailRate')], noshell: [m7Val('m7-noshell', 'readLinesMed'), m7Val('m7-noshell', 'shellFailRate')] }))
+
+// M7-5) 纯函数边界（readLinesMedOf）：中位数 / 偶数取 .5 / 真实 0 / 空 / 没读到文件 / 坏值过滤
+const m7PureLines = [
+  mod.readLinesMedOf([100, 300, 50], 1),        // 100
+  mod.readLinesMedOf([10, 20], 1),              // 15（偶数个取中间两值平均）
+  mod.readLinesMedOf([0, 0, 0], 1),             // 0（真实 0：读的全是空文件）
+  mod.readLinesMedOf([], 1),                    // null（一条观测都没有）
+  mod.readLinesMedOf([5, 6], 0),                // null（没读到文件）
+  mod.readLinesMedOf([5, 'x', -3, NaN, null], 1), // 5（坏值被过滤，只剩一条）
+]
+ok('readLinesMedOf 边界：[100,300,50]→100；[10,20]→15（.5）；全 0→0（真实 0）；空/没读到文件→null；坏值被过滤→5',
+  m7PureLines[0] === 100 && m7PureLines[1] === 15 && Object.is(m7PureLines[2], 0)
+  && m7PureLines[3] === null && m7PureLines[4] === null && m7PureLines[5] === 5,
+  JSON.stringify(m7PureLines))
+
+// M7-6) 纯函数边界（shellFailRateOf）：1/3=0.3333 / 0/5=0（真实 0）/ 分母 0 null / 没读到文件 null / 分子>分母 null
+const m7PureFail = [
+  mod.shellFailRateOf(1, 3, 1),   // 0.3333
+  mod.shellFailRateOf(0, 5, 1),   // 0（有观测、一条没失败）
+  mod.shellFailRateOf(0, 0, 1),   // null（分母 0）
+  mod.shellFailRateOf(1, 0, 1),   // null（分母 0，且 1 不被丢掉）
+  mod.shellFailRateOf(0, 4, 0),   // null（没读到文件）
+  mod.shellFailRateOf(3, 2, 1),   // null（分子大于分母 = 坏数据，不夹取）
+]
+ok('shellFailRateOf 边界：1/3=0.3333；0/5=0（真实 0）；分母 0 / 没读到文件 / 分子>分母 一律 null',
+  m7PureFail[0] === 0.3333 && Object.is(m7PureFail[1], 0) && m7PureFail[2] === null
+  && m7PureFail[3] === null && m7PureFail[4] === null && m7PureFail[5] === null,
+  JSON.stringify(m7PureFail))
+
+// M7-7) 接线（25 → 26）：readLinesMed 紧跟 resultCharsPerCall（同属内容体量）、在 tokenInputPerEvent 之前；
+//    callGapCv 仍是末端；shellFailRate **不在表里**（它只进响应 —— 加进去这条就红）
+const m7HostSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
+const m7SortKeysSrc = (/const SESSION_SORT_KEYS = \[([^\]]*)\]/.exec(m7HostSrc) || [])[1] || ''
+const m7SortKeys = m7SortKeysSrc.split(',').map(k => k.trim().replace(/^'|'$/g, '')).filter(Boolean)
+const m7Idx = (k) => m7SortKeys.indexOf(k)
+ok('接线（25 → 26）：26 个键；readLinesMed 紧跟 resultCharsPerCall、在 tokenInputPerEvent 之前；callGapCv 仍末端；shellFailRate 不在表里',
+  m7SortKeys.length === 26
+  && m7Idx('readLinesMed') > 0 && m7Idx('readLinesMed') === m7Idx('resultCharsPerCall') + 1
+  && m7Idx('readLinesMed') === m7Idx('tokenInputPerEvent') - 1
+  && m7SortKeys[m7SortKeys.length - 1] === 'callGapCv'
+  && m7Idx('shellFailRate') < 0,
+  'n=' + m7SortKeys.length + ' keys=' + m7SortKeys.join(','))
+
+// M7-8) 能排 ≠ 只给排序用：两个字段在 /sessions 响应里逐字照发（含 null 语义），
+//    shellFailRate 只是不给下拉入口（不在表里）
+ok('两个字段都在 /sessions 响应里（m7-none 的 null 也照发）；shellFailRate 不进排序表 —— 只进响应的取舍',
+  m7Rows.every(s => Object.prototype.hasOwnProperty.call(s, 'readLinesMed')
+    && Object.prototype.hasOwnProperty.call(s, 'shellFailRate'))
+  && m7SortKeys.indexOf('shellFailRate') < 0
+  && m7Idx('readLinesMed') > 0,
+  'n=' + m7Rows.length + ' shellFailRateInKeys=' + (m7Idx('shellFailRate') >= 0))
+
 
 delete process.env.GITTREE_SESSIONS_ROOT
 mod.resetSessionsCache()

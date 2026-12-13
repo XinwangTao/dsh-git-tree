@@ -51,10 +51,10 @@ const SECTION_REF_RE = /第[ \t]*(\d+)[ \t]*节/g;      // 节号引用：第 12
 const VERSION_DEF_RE = /^##[ \t]+\[(\d+\.\d+\.\d+)\]/gm; // 版本定义：行首 "## [1.2.3]"
 const VERSION_REF_RE = /见[ \t]*v?(\d+\.\d+\.\d+)/g;    // 版本引用：见 v1.2.3 / 见 1.2.3
 // 只认这三类仓库内相对路径；前后都不许粘在别的路径片段上（排除 ../scripts/x.mjs）。
-const FILE_REF_RE = /(?<![\w./\\-])((?:scripts|test)\/[a-z0-9-]+\.mjs|docs\/[A-Z]+\.md)(?![\w.\\-])/g;
+const FILE_REF_RE = /(?<![\w./\\-])((?:scripts|test)\/[a-z0-9-]+\.mjs|docs\/[\w.-]+\.md)(?![\w.\\-])/g;
 // 带 ../ 前缀的文档相对引用：按「只相对仓库根判断、不跟随路径穿越」的约定跳过，但要数出来，
 // 否则「跳过了几处」本身就成了不透明的缺口。
-const TRAVERSAL_REF_RE = /(?:\.\.\/)+(?:(?:scripts|test)\/[a-z0-9-]+\.mjs|docs\/[A-Z]+\.md)/g;
+const TRAVERSAL_REF_RE = /(?:\.\.\/)+(?:(?:scripts|test)\/[a-z0-9-]+\.mjs|docs\/[\w.-]+\.md)/g;
 
 const CHECKS = ["c1", "c2", "c3"];
 const CHECK_LABEL = {

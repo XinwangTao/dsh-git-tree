@@ -4,7 +4,7 @@
  *
  * ## 为什么要有这个脚本
  *
- * 插件有 25 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
+ * 插件有 26 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
  * 一次 200 个真实会话的普查结论是相当严峻的：5 个键与别的键 |rho| > 0.8（同一条轴换个说法），
  * 2 个键众数占比 96%，1 个键只有 38% 的会话有值。那 2 个 96% 的键后来查明是
  * **两种完全不同的病**（见下），旧判据把它们一起报成了 degenerate。
@@ -225,6 +225,14 @@ const TIE_HIGH_SHARE = 0.5
  *
  * 这是**第三份手抄表**（另两份：index.js 的 SESSION_SORT_KEYS、client.js 的下拉框）。
  * v1.99.0 它曾停在 17 键而其余两份是 18 键，当时整套测试全绿、靠人读文档才发现。
+ * 本版 25 → 26：readLinesMed 与 shellFailRate 两个候选先一起临时进这张 27 键表跑
+ * `--lens both --skip-overlap`（window 199 个会话 / full 1373 个会话，任一 |rho| > 0.8 即驳回）：
+ *   readLinesMed   0.4349 / 0.2754 → 通过，进表（插在 resultCharsPerCall 之后：同属「内容体量」一族）
+ *   shellFailRate  0.4330 / 0.2395 → 没被共线驳回，但**不进表**：分半信度只有 0.10
+ *                  （事件率不是会话稳定属性，排出来的是噪声），只进 /sessions 响应。
+ * 两个都判 low-coverage（窗口覆盖 19.5% / 21.5%、全量 49.4% / 46.6%）：覆盖不足不是驳回理由
+ * （toolEvenness 窗口覆盖 23.5% 照样是排序键），但 readLinesMed 的「八成会话没读过文件」是它
+ * 在窗口口径里的真实可用度 —— 与 toolEvenness 的「六成空」同一类事实，用户看得见空行。
  * 本版 22 → 24：最后两个候选（toolLatencyMedianMs / reasoningShare）在同一张 24 键候选表上
  *  跑 `--lens both --skip-overlap`，两个都通过：
  *    toolLatencyMedianMs  0.7305 / 0.5984 → 通过（⚠️ 距 0.8 只有 6.95pp；窗口那对只有 44 个样本）
@@ -250,6 +258,7 @@ const SORT_KEYS = [
   'argsCharsPerCall',
   'eventsPerCall',
   'resultCharsPerCall',
+  'readLinesMed',
   'tokenInputPerEvent',
   'outputInputRatio',
   'userMessageShare',

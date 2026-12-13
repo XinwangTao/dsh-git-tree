@@ -273,6 +273,11 @@
        * 返回字多可能是在读长文档，也可能是同一次调用把整页拉回来了，方向相反。
        * 与 eventsPerCall 共用同一个分母（工具调用条数），所以文案紧挨着它。 */
       sessionsSortResultCharsPerCall: '每次返回字数',
+      /* 读文件体量（本版新增）：该会话所有 read 结果报的**文件总行数**取中位数。
+       * 只描述「典型一次读的文件有多长」，不判好坏 —— 读长文件不一定更费、
+       * 读短文件也不一定更省，所以绝不用「重 / 轻 / 深 / 浅」这类评价词。
+       * 7 个字；没有顶破 395 的 en <= 25 / zh <= 11 那把尺子。 */
+      sessionsSortReadLinesMed: '读文件行数中位',
       /* 也只描述、不评价：token 多不代表坏（可能正是在读长文档），所以不带「上下文密度」
        * 「成本」「开销」这类判断词。单位就在名字里（输入 token ÷ 事件）。 */
       sessionsSortTokenInputPerEvent: '每事件输入 token',
@@ -713,6 +718,8 @@
       sessionsSortEventsPerCall: 'Events per call',
       // Same caliber as zh: characters returned per call only, no verdict (payload size, not quality).
       sessionsSortResultCharsPerCall: 'result chars per call',
+      // Same caliber as zh: median file total lines of the read results, no verdict (size only).
+      sessionsSortReadLinesMed: 'median file lines',
       // Same caliber as zh: descriptive only, the unit is in the name (input tokens ÷ events).
       sessionsSortTokenInputPerEvent: 'input tokens per event',
       // Same caliber as zh: descriptive only (output ÷ input), no verdict.
@@ -1084,7 +1091,7 @@
    *（与 streamElsPerMsg 共用 assistant/message 条数这个分母）。callGapCv 仍是最后一个键。
    * ⚠️ toolLatencyMedianMs 距 0.8 只有 6.95pp（窗口口径那 0.7305 更是只有 44 对样本），
    * 随语料增长可能越线 —— 那时按「共线」撤掉它，不是调高阈值。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'streamP90Ms', 'callGapCv'];
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'readLinesMed', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'streamP90Ms', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -1110,6 +1117,12 @@
      * 返回字多可能是在读长文档，也可能是同一次调用把整页都拉回来了，方向完全不同。
      * 与 eventsPerCall 共用同一个分母（工具调用条数），所以紧挨着它排。 */
     resultCharsPerCall: 'sessionsSortResultCharsPerCall',
+    /* 读文件体量（本版新增）：这个会话读过的文件有多大 —— 所有 read 结果报的**文件总行数**
+     * （meta.totalLines）的会话中位数。只描述「典型的文件有多长」，**不评价** ——
+     * 读长文件不一定更费、读短文件也不一定更省，方向本来就不确定。
+     * 与 argsCharsPerCall / resultCharsPerCall 同属「内容体量」一族，所以紧挨着它们排
+     * （一个问带进去多少字、一个问拿回多少字、一个问读的文件多长）。 */
+    readLinesMed: 'sessionsSortReadLinesMed',
     /* 每个事件的输入 token：同样只描述、不判好坏 —— token 多可能是在读长文档，不代表烧。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
     tokenInputPerEvent: 'sessionsSortTokenInputPerEvent',
@@ -2035,10 +2048,11 @@
    *
    * 只有七个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
    * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn，v1.82.0 起含 toolFailRatio）。
-   * 其余 18 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
-   * toolEvenness / callDensityTrend / argsCharsPerCall / resultCharsPerCall / streamElsPerMsg /
-   * reasoningShare / llmRetries / jobDurationMs / stepMedianMs / toolLatencyMedianMs / streamP90Ms）
-   * 在行上都不额外渲染（前九个各有固定格，argsCharsPerCall / resultCharsPerCall /
+   * 其余 19 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
+   * toolEvenness / callDensityTrend / argsCharsPerCall / resultCharsPerCall / readLinesMed /
+   * streamElsPerMsg / reasoningShare / llmRetries / jobDurationMs / stepMedianMs /
+   * toolLatencyMedianMs / streamP90Ms）
+   * 在行上都不额外渲染（前九个各有固定格，argsCharsPerCall / resultCharsPerCall / readLinesMed /
    * streamElsPerMsg / reasoningShare / llmRetries / jobDurationMs / stepMedianMs /
    * toolLatencyMedianMs / streamP90Ms 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」

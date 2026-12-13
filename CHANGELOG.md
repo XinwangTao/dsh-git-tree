@@ -2,6 +2,117 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.108.0] - 2026-12-13
+
+**这一版把最后一个候选接完（25 → 26），同时拒掉了一个「看起来够格」的指标 —— 判据不是 rho，是分半信度。** `readLinesMed` 与 `shellFailRate` 的双口径共线判定都远低于 0.8，但把每个会话的观测按到达顺序劈成两半、两半各算一个值再求 Spearman 之后，两者差 **6 倍**（0.6135 vs 0.1011）：排序键要的是「会话的稳定属性」，分半信度 0.10 意味着同一个会话前后两半的失败率几乎无关，按它排出来的顺序基本上是噪声。所以只有 `readLinesMed` 进三份表，`shellFailRate` 照发字段但不给下拉入口。同一版还做了三件「核实」的事：证实 `meta.totalLines` 量的是**文件总行数**而不是「本次读了多少行」；证实 `shellFailRate` 的两套失败信号（`exitCode` 与 `isError`）**完全不重叠**，所以它与 `toolFailRatio` 的 rho 只有 0.09 是结构性的，而不是采样偶然；把全仓 **30 处**「提取标识符」的正则逐处审完，结论是**上一版的三份表断言是真的、缺陷只在我那个临时核对脚本里**。而这次审计顺带揪出一处真缺口：`check-doc-refs` 抓文档引用的正则只认全大写文件名，`docs/DETAIL.zh.md` 这类引用**从来没被检查过存在性**。
+
+### Added
+
+- **`readLinesMed` —— 会话读过的文件的典型长度（所有 `read` 结果报的 `meta.totalLines` 的会话中位数），第 13 个键，插在 `resultCharsPerCall` 之后、`tokenInputPerEvent` 之前。** 位置按语义挑：`argsCharsPerCall`（一次调用带进去多少字）/ `resultCharsPerCall`（一次调用拿回多少字）/ `readLinesMed`（读的文件本身有多长）同属「内容体量」一族，相邻放便于对照；它换了分母（`read` 结果条数），所以不与那三个「每次调用」分母的键合并。zh 文案「读文件行数中位」、en 文案 `median file lines`。`0` 是有效观测（读到的都是空文件），只有 `null`（没读到 / 一条 `read` 结果都没有）交给末尾规则。
+- **`shellFailRate` —— 命令级失败率（带非 0 退出码的结果 ÷ 带退出码的结果，4 位小数），只进 `/sessions` 响应、不进排序键。** 有观测就发、没观测就是 `null`；铁律与 `toolFailRatio` 同一套：分母为 0 → `null`、有观测但一条非 0 退出码都没有 → **真实的 `0`**、分子大于分母 → `null`（坏数据不猜也不夹取）。
+- **25 → 26 三处同改**：Host 的 `SESSION_SORT_KEYS`、`client.js` 的键表与文案映射、`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS`；`docs/APPS.md` 与 `README.md` 里的键数枚举一并从 25 改到 26，并按代码顺序重排 —— `docs-check` 的「排序键数」与紧跟其后的集合比对因此都还绿。
+- **两级断言一起钉：`test/logic.mjs` 473 → 478（+5）、`test/apps-host.mjs` 595 → 603（+8）。** 逻辑层钉「形」：三份表 26 键、`readLinesMed` 紧跟 `resultCharsPerCall`、`shellFailRate` 不在键表 / 文案表 / 值格里、`callGapCv` 仍在末位、两个字段照发。Host 层钉「值」：`readLinesMed` 取中位数、`shellFailRate` 的边界（`1/3 = 0.3333`、`0/5 = 0`、分母 0 / 没读到文件 / 分子大于分母一律 `null`）。
+- **`check-doc-refs` 的文档引用范围放宽**：文件引用正则从只认全大写改为认 `[\w.-]`，覆盖小写、带点、带数字的文档名。
+
+### Changed
+
+- **① 双口径都过，但只有一个进表 —— 新判据是稳定性。** 同一套命令（window = 生产窗口、full = 全量；**任一 |rho| > 0.8 即驳回**）：
+
+  ```
+  readLinesMed    0.4349 / 0.2754   -> 通过并接线
+  shellFailRate   0.4330 / 0.2395   -> 共线没超标，但只进响应
+  ```
+
+  把每个会话的观测按到达顺序劈成两半、两半各算一个值再求 Spearman：
+
+  ```
+  readLinesMed    分半信度 0.6135  （517 个会话）
+  shellFailRate   分半信度 0.1011  （620 个会话）   <- 6 倍差距
+  ```
+
+  **排序键需要的是「会话的稳定属性」。分半信度 0.10 意味着同一个会话前后两半的失败率几乎无关，按它排出来的顺序基本是噪声。** 这是本版新引入的判据维度：一个指标可以既有区分度、又不与别的键共线，**但仍然不适合做排序键** —— 因为它测的不是会话属性，是事件噪声。
+
+- **② `meta.totalLines` 的语义核实：「文件总行数」，不是「本次读了多少行」。** 这个字段名有两种解释，必须对着数据确认：
+
+  ```
+  解释A「文件总行数」      <- 正确
+  解释B「本次读了多少行」
+
+  证据：7675 条全部来自 read 工具；
+        5678 条 lines < totalLines、0 条 lines > totalLines
+        典型例：offset 2860 / lines 120 / totalLines 3226
+  ```
+
+  **如果选错，这个指标量的就是「用户每次读多大块」而不是「文件有多大」。** 现在 `readLinesMed` 取的是 `totalLines` 的会话中位数，量的正是后者；`lines` 只在上面这组证据里出现，不参与计算。
+
+- **③ `shellFailRate` 的不重叠性是结构性的，被数据验证了。**
+
+  ```
+  30474 条带 exitCode 的 shell 结果里，isError=true 为 0 条
+  反过来：51 条 isError=true 的 ops_bash 结果，一条 exitCode 都没有
+  ```
+
+  **两套失败信号完全不重叠 —— 不是巧合**：`exitCode` 来自进程退出码，`isError` 来自工具层判定，是两条路。所以它与 `toolFailRatio` 的 rho 只有 0.09 是结构性的，不是采样偶然 —— 两个「失败率」同时存在并不矛盾，它们量的是不同层的失败。
+
+- **④ 全仓 30 处「提取标识符」的正则逐处审完：上一版的假绿是临时脚本的问题，产品一直是对的。** 上一版发现自己的核对脚本用 `/([a-zA-Z]+)/g` 会漏掉带数字的键，于是这一版把全仓所有提取标识符的正则都查了一遍：
+
+  ```
+  共 30 处；其中核心 9 处直接抓排序键表
+  结论：当前真实数据上 0 处漏数字，全仓 [a-zA-Z] 出现 0 次
+  278 用 split(',') 不是标识符正则      -> 数字安全
+  436 / 452 / 460 / 468 用 [A-Za-z0-9_] -> 数字安全
+  apps-host 的 M4 / M6 另有 length === 26 硬钉
+  ```
+
+  **所以那一版的三份表断言是真的有效，不是假绿；缺陷只在我的临时脚本里。** 但这条结论只对「当前这 26 个键名」成立 —— 见「已知限制」第 4 条。
+
+- **⑤ 审计揪出一处真实缺口（已修）：`docs/DETAIL.zh.md` 这类引用从来没被检查过。** `scripts/check-doc-refs.mjs` 里抓文档引用的正则只认全大写文件名：
+
+  ```
+  能匹配：docs/APPS.md、docs/ARCHITECTURE.md、docs/SECURITY.md
+  匹配不到：docs/DETAIL.zh.md        <- 这个文件真实存在
+            任何带数字的文档名
+  ```
+
+  **后果**：指向这类文件的引用**永远不会被检查存在性**。把字符类放宽到 `[\w.-]` 之后实测（本段写入之前）：
+
+  ```
+  C3 检查的引用数  967 -> 1132 处（多查了 165 处）
+  悬空引用         仍是 0
+  ```
+
+  **多查 165 处、全部通过** —— 说明放宽是对的，而且这批引用一直是健康的（只是没人看）。
+
+### Verified
+
+- **写本段之前：`node test/logic.mjs` → `PASS extras 478/478`**（473 → 478，+5 条；exit 0）。
+- **`node test/apps-host.mjs` → `603 ok`**（595 → 603，+8 条；exit 0）。
+- **`node scripts/audit-sort-keys.mjs --self-test` → 18/18**、**`node scripts/check-metric-candidates.mjs --self-test` → 15/15**（exit 0）。
+- **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条**；**`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（0 条警告）**；**`node scripts/pii-scan.mjs` → `PII clean`**（41 个文件 0 条命中）。
+- **`node test/fresh.mjs` 31、`node test/examples.mjs` 34 全过。**
+- **三份表 26 键逐字同序**：`index.js` 26 / `client.js` 26 / `scripts/audit-sort-keys.mjs` 26，`deepEqual` 为 `true`，`readLinesMed` 在第 13 位、`callGapCv` 仍在末位（用 `/'([\w]+)'/g` 核对，不是 `[a-zA-Z]`）。
+- **`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空引用 0 条**（C3 的 1132 处是本段写入之前的实测；本段自身新增的引用另计，悬空仍是 0）。
+- **变异验证（在隔离副本里做，工作区文件未动）**：
+
+  ```
+  撤掉 audit 表的 readLinesMed   -> 5 红
+  删 zh 文案                     -> 6 红
+  shellFailRate 塞进表           -> 14 红（设计上就不该在）
+  客户端表缺键                   -> 12 红
+  伪造分母 0 -> 0                -> 2 红
+  读错层（lines.length）         -> 3~7 红
+  ```
+
+- **`npm run changelog:pre-tag` → `PRE-TAG=PASS`**：P1–P3 全过，F1 / F3 按 pre-tag 语义跳过，F4 版本降序成立；P4 只提示不挡 —— 它检查的是 `package.json` 的 1.107.0 段，而顶部已经是 1.108.0，那正是「升 `package.json` + 打 tag」这一步还没做的信号。
+- **写入本段之后 `node test/logic.mjs` → `FAIL extras 477/478`、exit 1，红的是 424 这一条**（它真跑 CHANGELOG 闸门的非 pre-tag 模式并要求 exit 0，而 F3 的判据是「顶部版本 == `package.json` 版本 == 最新 tag」）。实测三个值是 `topVersion 1.108.0` / `pkgVersion 1.107.0` / `latestTag v1.107.0` —— **这是发布流程的预期中间态：本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段挪到别处。**
+
+### 已知限制
+
+1. **`shellFailRate` 只进响应、不进排序键** —— 若日后要进表，必须先推翻「分半信度 0.1011」这条证据；
+2. **分半信度这个判据是本版新引入的**，它还没有像 rho 那样被机制化成闸门，目前只是一次性计算加写在注释里；
+3. **`check-doc-refs` 的放宽只覆盖 `.md`** —— `docs/*.json`、`docs/*.svg` 仍不在检查范围；
+4. **审计的「0 处漏数字」是时点事实** —— 若将来某个键名带数字且用了窄字符类正则，仍会漏。
+
 ## [1.107.0] - 2026-12-13
 
 **这一版把「流式延迟族」接成第 25 个排序键（24 → 25）：同一条轴的三个切面只收一个，第二个只留响应字段，第三个连字段一起删。** `streamP90Ms` 双口径都过线且最低（0.2434 / 0.4535），进三份表、文案映射与断言；`streamMaxMs` 与它同源但更高（0.4345 / 0.6762），只保留在 `/sessions` 响应里、不进排序键；`dt[0]` 中位数不只不接线，**字段本身也删掉** —— 它不是 TTFT（首个 token 与 `time0` 同一时刻到达），众数 `0` 占 80%，**留一个名不副实的字段比不接线更糟**。同一轮把上一版列出的其余 12 族（约 28 条路径）全量扫完：**2 个候选、10 族排除**，两个候选都还没落地。而本版最值得记的一件事不在产品里：接线完成后我的核对脚本报「24 键、`streamP90Ms` 不在表里」，`grep` 却明明看到那一行 —— **产品一直是对的，错的是我的验证工具**（正则漏掉了名字里带数字的键）。这也意味着此前几轮的「N 键」核对都建立在那条错正则上，只是当时那些键名恰好没有数字，才一直没暴露。

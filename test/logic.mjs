@@ -1166,7 +1166,9 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 473; /* 本版 24 → 25：468 / 469 / 470 / 471 / 472 / 473（流式延迟族只收 streamP90Ms ——
+const EXTRA_TOTAL = 478; /* 本版 25 → 26：474 / 475 / 476 / 477 / 478（readLinesMed 落地 + shellFailRate 只进响应 ——
+ * 三份表 26 键且新键位置一致、shellFailRate 一份都没有 / 文案映射与 395 尺子 / 真能排（0 与 .5 参与、按数值比、null 末尾）/
+ * 不出值格 + 两个字段照发 + 两个纯函数导出 / shellFailRate 只进响应：不在任何排序表里也不出值格）+ 上一版 468 / 469 / 470 / 471 / 472 / 473（流式延迟族只收 streamP90Ms ——
  * 三份表 25 键且新键位置一致 / 位置（紧跟 toolLatencyMedianMs、callGapCv 仍末端 + 461 锚点改指新邻居）/
  * 文案映射与 395 尺子 / 真能排（0 参与、按数值比、null 末尾）/ 文案不判好坏 / 不出值格 + 两个字段照发 + 两个纯函数导出）。
  * 历史：460 / 461 / 462 / 463 / 464 / 465 / 466 / 467（上一版 22 → 24：最后两个候选过双口径后接线 —— 三份表 24 键且两个新键齐备 / 位置（reasoningShare 紧跟 streamElsPerMsg、toolLatencyMedianMs 紧跟 stepMedianMs、callGapCv 仍末端 + 447 锚点未动）/ 文案映射与 395 尺子 / reasoningShare 真能排（0 参与、null 末尾）/ toolLatencyMedianMs 真能排（0 与 .5 参与、按数值比）/ 文案不判好坏 / 新键不出值格 / 两个新字段照发）+ 426 / 427 / 428 / 429 / 430 / 431 / 432（v1.96.0 边界补钉：60 秒/分两侧 + ratio 0.67 / 1.5 + successRate 0.7 + kinds 1 + count 3 + 两位数补零 10 + 空转 tokenRatio 0.7）+ 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增）+ 433 / 434 / 435（v1.97.0 失效哨兵补钉：.gt-sessions-list:focus-visible 与 .gt-row:focus-visible 的「不占空间 + offset 负值」契约各自单独钉住（它们没有 all:unset，319–323 扫不到）+ 工具结果行 kind 闸门真喂无 kind / tool / tool-call 三种 kind 各自整行丢掉、command 走 xref 且丢 argsRaw/isError）+ 436（v1.101.0 第三份手抄表补钉：scripts/audit-sort-keys.mjs 的 SORT_KEYS 与 SESSION_SORT_KEYS 逐字一致（含顺序）—— v1.99.0「audit 停在 17 键」那种漂移以前整套测试全绿）+ 437 / 438 / 439 / 440 / 441 / 442 / 443 / 444 / 445（v1.102.0 三处字段假设缺陷：compaction/end.data.error 才是压缩失败信号（start.data.reason 实测 0/6725）、end 不产节点、command/run + command/done 不映射且 type==='command' 是死分支、未配对 tool/call 不再写 isError:false）+ 446 / 447 / 448 / 449 / 450 / 451（新维度接进排序键（18 → 20）：三份手抄表都是 22 键且逐字同序 / 位置与 callGapCv 末端锚点 / 每个键都有双语文案 / resultCharsPerCall 与 stepMedianMs 真能排（0 参与、null 排末尾）/ 两个新键文案不判好坏）+ 452 / 453 / 454 / 455 / 456 / 457 / 458 / 459（双口径复核后接线（20 → 22）：通过的两个三份表齐备、被驳回的两个一份都没有 / 位置锚点 / 文案与 395 尺子 / argsCharsPerCall 真能排（0 参与、null 末尾）/ streamElsPerMsg 按数值排 / 文案不判好坏 / 新键不出值格 / 被驳回的两个字段照发） */
@@ -7395,19 +7397,19 @@ testExtra('387 注释的「四个例外」= userMessageShare / toolFailRatio / c
 });
 
 /* 388 注释「其余 13 个键」与实际差集（20 − 7 = 13）逐个一致 */
-testExtra('388 注释「其余 18 个键」= SESSION_SORT_KEYS 减去七个值格键（逐个点名，顺序一致）', () => {
+testExtra('388 注释「其余 19 个键」= SESSION_SORT_KEYS 减去七个值格键（逐个点名，顺序一致）', () => {
   const doc = sortValueDocSrc();
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 25,
-    '排序键总数从 25 变了（注释里的「其余 18 个键」必须跟着改）');
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 26,
+    '排序键总数从 26 变了（注释里的「其余 19 个键」必须跟着改）');
   const branch = sortValueBranchKeys();
   // Array.from 先把 vm 域数组转成宿主域数组：deepStrictEqual 会连原型一起比
   const rest = Array.from(X.SESSION_SORT_KEYS).filter((k) => branch.indexOf(k) < 0);
-  assert.strictEqual(rest.length, 18, '注释说「其余 18 个键」，实际 ' + rest.length + ' 个：' + rest.join(','));
-  assert.ok(doc.indexOf('其余 18 个键') >= 0, '文档注释没有写「其余 18 个键」');
+  assert.strictEqual(rest.length, 19, '注释说「其余 19 个键」，实际 ' + rest.length + ' 个：' + rest.join(','));
+  assert.ok(doc.indexOf('其余 19 个键') >= 0, '文档注释没有写「其余 19 个键」');
   // 从注释里把括号中的列举原样切出来，与差集逐项对比（多一个 / 少一个 / 顺序变都红）
-  const open = doc.indexOf('（', doc.indexOf('其余 18 个键'));
+  const open = doc.indexOf('（', doc.indexOf('其余 19 个键'));
   const close = doc.indexOf('）', open);
-  assert.ok(open >= 0 && close > open, '「其余 17 个键」后面没有括号列举');
+  assert.ok(open >= 0 && close > open, '「其余 19 个键」后面没有括号列举');
   const listed = doc.slice(open + 1, close)
     .replace(/\s*\n\s*\*\s*/g, ' ') // 列举跨了两行，先把注释行首的 '* ' 抹成空格
     .split(' / ').map((s) => s.trim());
@@ -7543,7 +7545,7 @@ testExtra('393 六个无独立信息的键：下拉文案与审计结论一致�
   });
 
   // ⑤ 只改了文案：选项数、键名、文案键映射都不许动（删选项 = 破坏 localStorage 里的排序偏好）
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 25, '排序键数变了: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 26, '排序键数变了: ' + X.SESSION_SORT_KEYS.join(','));
   assert.strictEqual(X.SESSION_SORT_LABELS.burn, 'sessionsSortBurn');
   assert.strictEqual(X.SESSION_SORT_LABELS.records, 'sessionsSortRecords');
   assert.strictEqual(X.SESSION_SORT_LABELS.toolCalls, 'sessionsSortToolCalls');
@@ -7558,8 +7560,8 @@ testExtra('393 六个无独立信息的键：下拉文案与审计结论一致�
  * 228 / 283 / 291 只各盯一个键；v1.77.0 一次改了 6 个键的文案，如果只有个别键有尺子，
  * 剩下 9 个键谁超长也没人管。这条把 228 的尺子套到全表上 —— 只会更严，不会放松任何一条。
  * 这两条阈值仍是经验值（没有真实浏览器实测宽度）；真正数过字符的是 395。 */
-testExtra('394 全部 25 个排序键的文案都要短到不会把工具栏挤成两行（zh<=12 / en<=32）', () => {
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 25, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
+testExtra('394 全部 26 个排序键的文案都要短到不会把工具栏挤成两行（zh<=12 / en<=32）', () => {
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 26, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
   X.SESSION_SORT_KEYS.forEach((k) => {
     const labelKey = X.SESSION_SORT_LABELS[k];
     assert.ok(labelKey, k + ' 缺少文案键（下拉里会出现一行空白）');
@@ -9219,10 +9221,10 @@ testExtra('446 三份排序键表都是 25 键且逐字同序（Host / 客户端
   let hit;
   const body = auditSrc.slice(open + 1, close);
   while ((hit = re.exec(body)) !== null) auditKeys.push(hit[1]);
-  assert.strictEqual(hostKeys.length, 25, 'Host 排序键数不是 25: ' + hostKeys.join(','));
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 25,
-    '客户端排序键数不是 25: ' + X.SESSION_SORT_KEYS.join(','));
-  assert.strictEqual(auditKeys.length, 25, 'audit 排序键数不是 25: ' + auditKeys.join(','));
+  assert.strictEqual(hostKeys.length, 26, 'Host 排序键数不是 26: ' + hostKeys.join(','));
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 26,
+    '客户端排序键数不是 26: ' + X.SESSION_SORT_KEYS.join(','));
+  assert.strictEqual(auditKeys.length, 26, 'audit 排序键数不是 26: ' + auditKeys.join(','));
   assert.deepEqual(X.SESSION_SORT_KEYS, hostKeys,
     '客户端与 Host 的排序键表不一致：' + X.SESSION_SORT_KEYS.join(',') + ' / ' + hostKeys.join(','));
   assert.deepEqual(auditKeys, hostKeys,
@@ -9243,8 +9245,8 @@ testExtra('447 新键位置：resultCharsPerCall 紧跟 eventsPerCall、stepMedi
   };
   assert.strictEqual(keys[at('eventsPerCall') + 1], 'resultCharsPerCall',
     'resultCharsPerCall 必须紧跟 eventsPerCall（两者共用「工具调用条数」这个分母）: ' + keys.join(','));
-  assert.strictEqual(keys[at('tokenInputPerEvent') - 1], 'resultCharsPerCall',
-    'resultCharsPerCall 必须在 tokenInputPerEvent 之前（口径不被打断）: ' + keys.join(','));
+  assert.strictEqual(keys[at('tokenInputPerEvent') - 1], 'readLinesMed',
+    '本版在 resultCharsPerCall 与 tokenInputPerEvent 之间插入 readLinesMed（同属内容体量），锚点改指新邻居: ' + keys.join(','));
   assert.strictEqual(keys[at('jobDurationMs') + 1], 'stepMedianMs',
     'stepMedianMs 必须紧跟 jobDurationMs（两者同属墙钟耗时）: ' + keys.join(','));
   assert.strictEqual(keys[keys.length - 1], 'callGapCv',
@@ -9252,8 +9254,8 @@ testExtra('447 新键位置：resultCharsPerCall 紧跟 eventsPerCall、stepMedi
 });
 
 /* 448 每个键都有非空的双语文案；两个新键的文案与映射逐字钉住。 */
-testExtra('448 25 个排序键每个都有非空的 zh / en 文案，新键的文案与映射逐字可用', () => {
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 25, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
+testExtra('448 26 个排序键每个都有非空的 zh / en 文案，新键的文案与映射逐字可用', () => {
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 26, '排序键数变了: ' + X.SESSION_SORT_KEYS.length);
   X.SESSION_SORT_KEYS.forEach((k) => {
     const labelKey = X.SESSION_SORT_LABELS[k];
     assert.ok(labelKey, '排序键缺文案键（下拉里会出现一行空白）: ' + k);
@@ -9364,11 +9366,13 @@ testExtra('451 resultCharsPerCall / stepMedianMs 文案只描述量、中英都�
  *   · 被驳回不等于被删数据：Host 的 publicSession 仍在发那两个字段。
  */
 
-/* 452 键数 25；通过的四个（上一版再加两个、本版再加一个）在三份表里都有；
- * 被驳回的两个在三份表里都没有。 */
-testExtra('452 排序键 25 个：通过复核的四个三份表齐备，被驳回的两个三份表都没有', () => {
-  assert.strictEqual(X.SESSION_SORT_KEYS.length, 25,
-    '排序键数应为 25（20 + 双口径通过的四个 + 流式延迟族的一个）: ' + X.SESSION_SORT_KEYS.join(','));
+/* 452 键数 26（20 + 双口径通过的四个 + 流式延迟族一个 + 本版 readLinesMed 一个）；
+ * 通过的四个（上一版再加两个、本版再加一个）在三份表里都有；被驳回的两个在三份表里都没有。
+ * ⚠️ 本版只改**期望条数**（25 → 26）：这条断言的判据仍是「通过的都在、驳回的都不在」，
+ * 452 的历史口径（20 → 22 那批的位置）由 453 与 474 继续盯。 */
+testExtra('452 排序键 26 个：通过复核的四个三份表齐备，被驳回的两个三份表都没有', () => {
+  assert.strictEqual(X.SESSION_SORT_KEYS.length, 26,
+    '排序键数应为 26（20 + 双口径通过的四个 + 流式延迟族的一个 + 本版 readLinesMed）: ' + X.SESSION_SORT_KEYS.join(','));
 
   const hostSrc452 = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
   const hostMatch = hostSrc452.match(/const SESSION_SORT_KEYS = \[([^\]]*)\]/);
@@ -9750,8 +9754,10 @@ testExtra('467 两个新字段仍在 /sessions 响应里（publicSession 逐字�
  * 铁律：算不出来给 null（没有 dt / dt 全是 -1 哨兵）；真实 0ms 是有效观测（不是 null）。
  */
 
-/* 468 三份手抄表 25 键，streamP90Ms 在 Host / 客户端 / audit 三份里都出现且位置逐字一致。 */
-testExtra('468 三份表 25 键：streamP90Ms 在三份里都在、位置一致，且与 toolLatencyMedianMs / callGapCv 相邻', () => {
+/* 468 三份手抄表 26 键，streamP90Ms 在 Host / 客户端 / audit 三份里都出现且位置逐字一致。
+ * 本版 25 → 26 在第 13 位插入 readLinesMed 之后，streamP90Ms 从 0 基 23 移到 24 ——
+ * 这条锚点跟着移位（只改期望值，判据不变：仍是「三份表逐字同序 + 位置一致」）。 */
+testExtra('468 三份表 26 键：streamP90Ms 在三份里都在、位置一致（插入 readLinesMed 后位于第 25 个），且与 toolLatencyMedianMs / callGapCv 相邻', () => {
   const hostSrc468 = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
   const hostMatch468 = hostSrc468.match(/const SESSION_SORT_KEYS = \[([^\]]*)\]/);
   assert.ok(hostMatch468, 'index.js 里找不到 SESSION_SORT_KEYS 定义');
@@ -9769,9 +9775,9 @@ testExtra('468 三份表 25 键：streamP90Ms 在三份里都在、位置一致�
   while ((hit468 = re468.exec(auditBody468)) !== null) auditKeys468.push(hit468[1]);
   const tables468 = { host: hostKeys468, client: Array.from(X.SESSION_SORT_KEYS), audit: auditKeys468 };
   Object.keys(tables468).forEach((name) => {
-    assert.strictEqual(tables468[name].length, 25, name + ' 的排序键数不是 25: ' + tables468[name].join(','));
-    assert.strictEqual(tables468[name].indexOf('streamP90Ms'), 23,
-      name + ' 里 streamP90Ms 的位置不是 24（0 基 23）: ' + tables468[name].join(','));
+    assert.strictEqual(tables468[name].length, 26, name + ' 的排序键数不是 26: ' + tables468[name].join(','));
+    assert.strictEqual(tables468[name].indexOf('streamP90Ms'), 24,
+      name + ' 里 streamP90Ms 的位置不是 25（0 基 24）: ' + tables468[name].join(','));
   });
   assert.deepEqual(Array.from(X.SESSION_SORT_KEYS), hostKeys468, '客户端与 Host 的键表不一致');
   assert.deepEqual(auditKeys468, hostKeys468, 'audit 与 Host 的键表不一致');
@@ -9864,6 +9870,127 @@ testExtra('473 streamP90Ms 不出值格；publicSession 照发 streamP90Ms / str
     assert.strictEqual(hostSrc473.indexOf(needle), -1,
       'index.js 里还留着 ' + needle + '（它不是真 TTFT，已决定从代码里删掉，只保留注释里的记录）');
   });
+});
+
+/* ── 474~478 25 → 26：readLinesMed 落地、shellFailRate 只进响应 ──
+ *
+ * 两个候选先一起临时进 audit 的 27 键候选表跑 --lens both --skip-overlap（同一次跑）：
+ *   readLinesMed   0.4349 / 0.2754（window 39 对 / full 678 对）→ 通过，进表（第 13 位）
+ *   shellFailRate  0.4330 / 0.2395（window 43 对 / full 640 对）→ 没被共线驳回，但**不进表**：
+ *                  同一批有退出码的 shell 结果按到达顺序劈两半、两半各算一个比率，
+ *                  620 个会话上的分半 Spearman 只有 0.1011（readLinesMed 同一套检验是 0.6135）——
+ *                  事件率不是会话稳定属性，排出来的是噪声。字段照发，不给下拉入口。
+ * 覆盖：readLinesMed 窗口 19.5% / 全量 49.4%（678/1373）；shellFailRate 21.5% / 46.6%。
+ *  两个都判 low-coverage —— 覆盖不足不是驳回理由（toolEvenness 窗口 23.5% 照样是排序键），
+ *  但这个真实可用度写进了 index.js 那段注释，别读成「八成会话都读文件」。
+ */
+
+/* 474 三份手抄表 26 键：readLinesMed 三份都有、紧跟 resultCharsPerCall（在 tokenInputPerEvent 之前）；
+ * shellFailRate 三份**都没有**（只进响应，不给下拉入口）。 */
+testExtra('474 三份表 26 键：readLinesMed 三份都有且紧跟 resultCharsPerCall；shellFailRate 三份都没有（只进响应）', () => {
+  const hostSrc474 = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+  const hostMatch474 = hostSrc474.match(/const SESSION_SORT_KEYS = \[([^\]]*)\]/);
+  assert.ok(hostMatch474, 'index.js 里找不到 SESSION_SORT_KEYS 定义');
+  const hostKeys474 = hostMatch474[1].split(',')
+    .map((s) => s.trim().replace(/^['"]|['"]$/g, '')).filter((s) => s.length > 0);
+  const auditSrc474 = fs.readFileSync(new URL('../scripts/audit-sort-keys.mjs', import.meta.url), 'utf8');
+  const auditOpen474 = auditSrc474.search(/const SORT_KEYS = \[/);
+  assert.notStrictEqual(auditOpen474, -1, 'scripts/audit-sort-keys.mjs 里找不到 SORT_KEYS 定义');
+  const auditBracket474 = auditSrc474.indexOf('[', auditOpen474);
+  const auditClose474 = auditSrc474.indexOf(']', auditBracket474);
+  const auditKeys474 = [];
+  const re474 = /'([A-Za-z0-9_]+)'/g;
+  let hit474;
+  const auditBody474 = auditSrc474.slice(auditBracket474 + 1, auditClose474);
+  while ((hit474 = re474.exec(auditBody474)) !== null) auditKeys474.push(hit474[1]);
+  const tables474 = { host: hostKeys474, client: Array.from(X.SESSION_SORT_KEYS), audit: auditKeys474 };
+  Object.keys(tables474).forEach((name) => {
+    const keys = tables474[name];
+    assert.strictEqual(keys.length, 26, name + ' 的排序键数不是 26: ' + keys.join(','));
+    const at = keys.indexOf('readLinesMed');
+    assert.ok(at > 0, name + ' 里没有 readLinesMed: ' + keys.join(','));
+    assert.strictEqual(keys[at - 1], 'resultCharsPerCall',
+      name + ' 里 readLinesMed 没紧跟 resultCharsPerCall（同属内容体量一族）: ' + keys.join(','));
+    assert.strictEqual(keys[at + 1], 'tokenInputPerEvent',
+      name + ' 里 readLinesMed 之后不是 tokenInputPerEvent: ' + keys.join(','));
+    assert.strictEqual(keys[keys.length - 1], 'callGapCv', name + ' 的 callGapCv 末端锚点被挪走了');
+    assert.strictEqual(keys.indexOf('shellFailRate'), -1,
+      name + ' 里出现了 shellFailRate（它只进响应、不进排序键）: ' + keys.join(','));
+  });
+  assert.deepEqual(Array.from(X.SESSION_SORT_KEYS), hostKeys474, '客户端与 Host 的键表不一致');
+  assert.deepEqual(auditKeys474, hostKeys474, 'audit 与 Host 的键表不一致');
+});
+
+/* 475 文案：映射逐字、zh 逐字、en 写清「文件 + 中位」，且不顶破 395 的 en<=25 / zh<=11。 */
+testExtra('475 readLinesMed 的文案与映射逐字可用，en 写清 file / median，长度不顶破 395（en<=25 / zh<=11）', () => {
+  assert.strictEqual(X.SESSION_SORT_LABELS.readLinesMed, 'sessionsSortReadLinesMed',
+    'readLinesMed 的文案键被改了');
+  assert.strictEqual(X.STRINGS.zh.sessionsSortReadLinesMed, '读文件行数中位',
+    'zh 文案: ' + X.STRINGS.zh.sessionsSortReadLinesMed);
+  const en = String(X.STRINGS.en.sessionsSortReadLinesMed);
+  assert.ok(/file/i.test(en), 'en 文案没写清量的是文件: ' + en);
+  assert.ok(/median/i.test(en), 'en 文案没写清是中位数: ' + en);
+  assert.ok(en.length <= 25, 'en 文案超过 395 的实测最长（25 字符）: ' + en.length);
+  assert.ok(String(X.STRINGS.zh.sessionsSortReadLinesMed).length <= 11,
+    'zh 文案超过 395 的实测最长（11 字）: ' + X.STRINGS.zh.sessionsSortReadLinesMed.length);
+  assert.strictEqual(X.t('zh', 'sessionsSortReadLinesMed'), '读文件行数中位');
+  assert.strictEqual(X.t('en', 'sessionsSortReadLinesMed'), en);
+});
+
+/* 476 能排序：0 是有效观测（不沉底）、.5 按数值参与、null 两个方向都排末尾、按数值而不是字符串比。 */
+testExtra('476 readLinesMed 能排序：0 参与、.5 按数值比、null 两个方向都排末尾、按数值比较（50.5 < 204.5）', () => {
+  const rows = [
+    { id: 'nil', readLinesMed: null },
+    { id: 'zero', readLinesMed: 0 },
+    { id: 'half', readLinesMed: 50.5 },
+    { id: 'mid', readLinesMed: 204.5 },
+    { id: 'big', readLinesMed: 3000 },
+  ];
+  assert.deepEqual(X.sortSessions(rows, 'readLinesMed', 'desc').map((s) => s.id),
+    ['big', 'mid', 'half', 'zero', 'nil'],
+    'desc 顺序: ' + X.sortSessions(rows, 'readLinesMed', 'desc').map((s) => s.id).join(','));
+  assert.deepEqual(X.sortSessions(rows, 'readLinesMed', 'asc').map((s) => s.id),
+    ['zero', 'half', 'mid', 'big', 'nil'],
+    'asc 顺序: ' + X.sortSessions(rows, 'readLinesMed', 'asc').map((s) => s.id).join(','));
+  assert.strictEqual(X.isSessionSortKey('readLinesMed'), true,
+    'isSessionSortKey 拒了 readLinesMed（onChange 会把用户的选项打回 burn）');
+  assert.deepEqual(X.sortSessions([{ id: 'nil', readLinesMed: null }, { id: 'zero', readLinesMed: 0 }],
+    'readLinesMed', 'desc').map((s) => s.id), ['zero', 'nil'],
+    '0 被当成 null 沉底了（0 是有效观测：读到的都是空文件）');
+});
+
+/* 477 新键不出值格；Host 仍把两个字段发出去（能排不等于只给排序用）；两个纯函数都导出。 */
+testExtra('477 readLinesMed 不出值格；publicSession 照发 readLinesMed / shellFailRate；两个纯函数已导出', () => {
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', readLinesMed: 204.5 }, 'readLinesMed', 'zh'), '',
+    'readLinesMed 不该出值格（行上没有它的常驻格，同一个数字不许出现两次）');
+  const hostSrc477 = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+  ['readLinesMed', 'shellFailRate'].forEach((k) => {
+    assert.ok(hostSrc477.indexOf(k + ": typeof session." + k + " === 'number' ? session." + k + ' : null') >= 0,
+      'index.js 的 publicSession 不再发 ' + k + ' 了（能排 / 能看 不等于只给排序用）');
+  });
+  ['readLinesMedOf', 'shellFailRateOf'].forEach((name) => {
+    assert.ok(hostSrc477.indexOf('export function ' + name + '(') >= 0,
+      'index.js 没导出 ' + name + '（Host 自测直接依赖它）');
+  });
+});
+
+/* 478 shellFailRate 只进响应：不在任何排序表里、也没有文案键/值格 —— 加了它会红。
+ * 反过来 readLinesMed 的入口必须在（它是这一版唯一新加的排序键），否则「两个都只进响应」
+ * 这种误改也能全绿。 */
+testExtra('478 shellFailRate 只进响应：不在三份表 / 文案表 / 值格里；readLinesMed 的入口必须在', () => {
+  assert.strictEqual(Array.from(X.SESSION_SORT_KEYS).indexOf('shellFailRate'), -1,
+    'shellFailRate 进了客户端排序表（分半信度 0.10，排出来是噪声，只该进响应）');
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(X.SESSION_SORT_LABELS, 'shellFailRate'), false,
+    'shellFailRate 有了文案键（说明它被当成排序键接进去了）');
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(X.STRINGS.zh, 'sessionsSortShellFailRate'), false,
+    'zh 里出现了 sessionsSortShellFailRate');
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(X.STRINGS.en, 'sessionsSortShellFailRate'), false,
+    'en 里出现了 sessionsSortShellFailRate');
+  assert.strictEqual(X.isSessionSortKey('shellFailRate'), false, 'isSessionSortKey 认了 shellFailRate');
+  assert.strictEqual(X.sessionSortKeyValueText({ id: 'x', shellFailRate: 0.3333 }, 'shellFailRate', 'zh'), '',
+    'shellFailRate 不该出值格');
+  assert.strictEqual(X.isSessionSortKey('readLinesMed'), true,
+    'readLinesMed 的入口丢了（这一版唯一新加的排序键）');
 });
 
 if (extraFailures.length) {
