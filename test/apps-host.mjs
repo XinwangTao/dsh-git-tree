@@ -6230,8 +6230,8 @@ const m4HostSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
 const m4SortKeysSrc = (/const SESSION_SORT_KEYS = \[([^\]]*)\]/.exec(m4HostSrc) || [])[1] || ''
 const m4SortKeys = m4SortKeysSrc.split(',').map(k => k.trim().replace(/^'|'$/g, '')).filter(Boolean)
 const m4Idx = (k) => m4SortKeys.indexOf(k)
-ok('接线：SESSION_SORT_KEYS 24 个（本段钉住 20 → 22 那一批的位置）；argsCharsPerCall 紧跟 callDensityTrend、streamElsPerMsg 紧跟 userMessageShare；被驳回的 asstCharsPerMsg / outputTokensPerMsg 不在表里',
-  m4SortKeys.length === 24
+ok('接线：SESSION_SORT_KEYS 25 个（本段钉住 20 → 22 那一批的位置）；argsCharsPerCall 紧跟 callDensityTrend、streamElsPerMsg 紧跟 userMessageShare；被驳回的 asstCharsPerMsg / outputTokensPerMsg 不在表里',
+  m4SortKeys.length === 25
   && m4Idx('argsCharsPerCall') > 0 && m4Idx('argsCharsPerCall') === m4Idx('callDensityTrend') + 1
   && m4Idx('streamElsPerMsg') > 0 && m4Idx('streamElsPerMsg') === m4Idx('userMessageShare') + 1
   && m4SortKeys[m4SortKeys.length - 1] === 'callGapCv'
@@ -6433,13 +6433,199 @@ ok('toolLatencyMedianMsOf 边界：乱序按 id 配=105；同毫秒=0（真实 0
 
 // M5-9) 接线（22 → 24）：两个新键都在表里且位置符合语义分组，callGapCv 仍是最后一个，
 //    447 的 resultCharsPerCall 紧邻 eventsPerCall 锚点未被打断。
-ok('接线（22 → 24）：reasoningShare 紧跟 streamElsPerMsg、toolLatencyMedianMs 紧跟 stepMedianMs、callGapCv 仍末端、447 锚点未动',
-  m4SortKeys.length === 24
+ok('接线（22 → 25，本段断言的是 22 → 24 那一批的位置；24 → 25 的 streamP90Ms 由 M6-9 盯）：reasoningShare 紧跟 streamElsPerMsg、toolLatencyMedianMs 紧跟 stepMedianMs、callGapCv 仍末端、447 锚点未动',
+  m4SortKeys.length === 25
   && m4Idx('reasoningShare') > 0 && m4Idx('reasoningShare') === m4Idx('streamElsPerMsg') + 1
   && m4Idx('toolLatencyMedianMs') > 0 && m4Idx('toolLatencyMedianMs') === m4Idx('stepMedianMs') + 1
   && m4SortKeys[m4SortKeys.length - 1] === 'callGapCv'
   && m4Idx('resultCharsPerCall') === m4Idx('eventsPerCall') + 1,
   'n=' + m4SortKeys.length + ' keys=' + m4SortKeys.join(','))
+
+/* ===== 流式延迟族（本版）：三个同源切面只收 streamP90Ms 一个进排序键 =====
+ * 与 M5 同一套做法：真写 fixture 会话文件，走 /git-sessions 的路由，断具体值。
+ *
+ * 口径（实测形状，见 index.js 流式延迟族的注释）：
+ *   data.stream 元素里只有 text-chunks / reasoning-chunks / tool-call-chunks 带 dt 数组，
+ *   dt[i] = 第 i 段到第 i+1 段的间隔毫秒，time0 = 第 0 段 —— 所以「间隔」本身就在数据里，
+ *   不需要再拿相邻元素的 time 相减（那种算法在只有 chunk 元素时会造出一堆假间隔）。
+ * 断言要咬住的三件事：
+ *   ① **P90 是最近秩**：10 个值取第 ceil(0.9×10)=9 个 → 90；线性插值会得 91、中位数 55。
+ *   ② **口径是全会话池化**：两个元素的 dt 合在一起排序再取，不是每个元素各取 P90 再合并。
+ *   ③ 铁律：没有 dt / dt 全是 -1 哨兵 → null；真实的 0ms → 0（不是 null）。
+ */
+const M6_ROOT = join(FIXTURE_DIR, 'sessions-metric6')
+const M6_PROJECT = join(M6_ROOT, '--metric6--')
+mkdirSync(M6_PROJECT, { recursive: true })
+
+/** 一条 assistant/message：stream 里放真形状的流式元素（time0 + dt + texts/args）。 */
+const m6Msg = (seq, stream) => ({
+  type: 'assistant/message', seq, time: 2000 + seq,
+  data: {
+    turn: 1, step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], source: { kind: 'model' }, id: 'msg-' + seq },
+    stream,
+  },
+})
+/** 一个带 dt 的文本块：texts 比 dt 多一个（dt 长度 = 段数 - 1，实测 100% 如此）。 */
+const m6TextBlock = (time0, dt) => ({
+  type: 'text-chunks', index: 0, time0,
+  texts: new Array(dt.length + 1).fill('x'),
+  dt,
+})
+/** 一个只有绝对时间的 chunk 元素（真实数据里 797297 个元素是这种，**没有 dt**）。 */
+const m6Chunk = (time, kind) => ({ type: 'chunk', time, chunk: { type: kind, index: 0 } })
+
+// ① 具体值：dt 10 个值 [10..100] → 最近秩 P90 = 90（插值 91 / 中位数 55 / 最大值 100 都红）
+writePlainSession(join(M6_PROJECT, 'm6-ratio'), [
+  { type: 'session', version: 4 },
+  m6Msg(1, [m6Chunk(1000, 'block-start'), m6TextBlock(1000, [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]), m6Chunk(1550, 'block-end')]),
+], new Date(NOW - 8000))
+
+// ② 真实 0ms：dt 全是 0（相邻两段同一毫秒到达，实测 72.9% 的 dt 值就是 0）→ 0，不是 null
+writePlainSession(join(M6_PROJECT, 'm6-zero'), [
+  { type: 'session', version: 4 },
+  m6Msg(1, [m6Chunk(1000, 'block-start'), m6TextBlock(1000, [0, 0, 0]), m6Chunk(1000, 'block-end')]),
+], new Date(NOW - 7500))
+
+// ③ 有消息、但 stream 里**一个 dt 都没有**（只有 chunk 元素）→ null（没量到，不是 0）
+writePlainSession(join(M6_PROJECT, 'm6-nodt'), [
+  { type: 'session', version: 4 },
+  m6Msg(1, [m6Chunk(1000, 'block-start'), m6Chunk(1100, 'block-end')]),
+], new Date(NOW - 7000))
+
+// ④ 连 stream 字段都没有 → null（不是「间隔 0」）
+writePlainSession(join(M6_PROJECT, 'm6-nostream'), [
+  { type: 'session', version: 4 },
+  { type: 'assistant/message', seq: 2, time: 3000, data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } } },
+], new Date(NOW - 6500))
+
+// ⑤ 全是 -1 哨兵 → null（实测全量 52116625 个 dt 值里只有 7 个 -1，最小负值就是 -1）。
+//    不过滤的实现会把 P90 算成 -1（甚至一个负数排序键），这里直接钉 null。
+writePlainSession(join(M6_PROJECT, 'm6-sentinel'), [
+  { type: 'session', version: 4 },
+  m6Msg(1, [m6Chunk(1000, 'block-start'), m6TextBlock(1000, [-1, -1]), m6Chunk(1000, 'block-end')]),
+], new Date(NOW - 6000))
+
+// ⑥ 哨兵必须从**分母**里也剔掉，不只是「别让负数当最小值」：
+//    dt = [-1, 0×9, 250]（11 个值）→ 过滤后 10 个值取第 9 个 = 0；
+//    不过滤则 11 个值取第 ceil(9.9)=10 个 = 250（负值被当有效观测，秩目标整体后移一格）。
+//    纯函数里对 key 的 >= 0 过滤会掩盖这个错误（它只把负数从取值里删掉、不修分母），
+//    所以这一条专门咬「扫描时按 >= 0 过滤」这件事。
+writePlainSession(join(M6_PROJECT, 'm6-sentinel-mix'), [
+  { type: 'session', version: 4 },
+  m6Msg(1, [m6Chunk(1000, 'block-start'), m6TextBlock(1000, [-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 250]), m6Chunk(1200, 'block-end')]),
+], new Date(NOW - 5800))
+
+// ⑥ 池化口径：元素 A 的 dt = [100]（单个值），元素 B 的 dt = 9 个 0 → 池化 10 个值取第 9 个 = 0。
+//    每个元素各取 P90 再合并（取中位数 50 / 最大值 100）会红。
+writePlainSession(join(M6_PROJECT, 'm6-pool'), [
+  { type: 'session', version: 4 },
+  m6Msg(1, [m6Chunk(1000, 'block-start'), m6TextBlock(1000, [100]), m6TextBlock(1200, [0, 0, 0, 0, 0, 0, 0, 0, 0])]),
+], new Date(NOW - 5500))
+
+// ⑦ P90 与最大值是两件事：dt 9 个 0 + 一个 250 → P90 = 0、最大值 = 250。
+//    把最大值当 P90（或反过来）都会红。
+writePlainSession(join(M6_PROJECT, 'm6-max'), [
+  { type: 'session', version: 4 },
+  m6Msg(1, [m6Chunk(1000, 'block-start'), m6TextBlock(1000, [0, 0, 0, 0, 0, 0, 0, 0, 0, 250])]),
+], new Date(NOW - 5000))
+
+process.env.GITTREE_SESSIONS_ROOT = M6_ROOT
+mod.resetSessionsCache()
+const m6Res = await call('/git-tree/sessions?limit=200')
+const m6Rows = (m6Res.body || {}).sessions || []
+const m6ById = Object.fromEntries(m6Rows.map(s => [s.id, s]))
+const m6Val = (id, k) => (m6ById[id] || {})[k]
+
+// M6-1) 字段契约：每行都有这两个键；值只允许 null 或**有限非负整数**（dt 是整毫秒，P90 不插值）
+ok('每行都有 streamP90Ms / streamMaxMs 键，值为 null 或有限非负整数（P90 不插值 → 不会出现 .5）',
+  m6Rows.length === 8
+  && m6Rows.every(s => Object.prototype.hasOwnProperty.call(s, 'streamP90Ms')
+    && (s.streamP90Ms === null
+      || (typeof s.streamP90Ms === 'number' && Number.isFinite(s.streamP90Ms) && s.streamP90Ms >= 0
+        && Number.isInteger(s.streamP90Ms))))
+  && m6Rows.every(s => Object.prototype.hasOwnProperty.call(s, 'streamMaxMs')
+    && (s.streamMaxMs === null
+      || (typeof s.streamMaxMs === 'number' && Number.isFinite(s.streamMaxMs) && s.streamMaxMs >= 0
+        && Number.isInteger(s.streamMaxMs)))),
+  JSON.stringify(m6Rows.map(s => s.id + ':' + [s.streamP90Ms, s.streamMaxMs].join('/'))))
+
+// M6-2) 最近秩：10 个间隔 [10..100] → 第 9 个 = 90；插值得 91、中位数 55、最大值 100
+ok('streamP90Ms = 90（10 个值 [10..100] 的最近秩第 9 个；插值 91 / 中位数 55 / 最大值 100 都会红）且 streamMaxMs = 100',
+  m6Val('m6-ratio', 'streamP90Ms') === 90 && m6Val('m6-ratio', 'streamMaxMs') === 100,
+  'p90=' + m6Val('m6-ratio', 'streamP90Ms') + ' max=' + m6Val('m6-ratio', 'streamMaxMs'))
+
+// M6-3) 真实 0 不是 null：dt 全是 0 → 0（把它写成 null 的实现会红）
+ok('真实 0：m6-zero 的 dt 全是 0ms → streamP90Ms === 0（不是 null）且 streamMaxMs === 0',
+  Object.is(m6Val('m6-zero', 'streamP90Ms'), 0) && Object.is(m6Val('m6-zero', 'streamMaxMs'), 0),
+  'p90=' + m6Val('m6-zero', 'streamP90Ms') + ' max=' + m6Val('m6-zero', 'streamMaxMs'))
+
+// M6-4) 铁律三连：只有 chunk 元素 / 没有 stream 字段 / dt 全是 -1 哨兵 → 一律 null
+ok('铁律：m6-nodt（只有 chunk 元素）/ m6-nostream（没有 stream 字段）/ m6-sentinel（dt 全是 -1）→ 两个字段都是 null',
+  m6Val('m6-nodt', 'streamP90Ms') === null && m6Val('m6-nodt', 'streamMaxMs') === null
+  && m6Val('m6-nostream', 'streamP90Ms') === null && m6Val('m6-nostream', 'streamMaxMs') === null
+  && m6Val('m6-sentinel', 'streamP90Ms') === null && m6Val('m6-sentinel', 'streamMaxMs') === null,
+  JSON.stringify({ nodt: m6Val('m6-nodt', 'streamP90Ms'), nostream: m6Val('m6-nostream', 'streamP90Ms'), sentinel: m6Val('m6-sentinel', 'streamP90Ms') }))
+
+// M6-5) 池化口径：一个元素 [100] + 一个元素 9 个 0 → 池化 10 个值第 9 个 = 0。
+//    每个元素各取 P90 再合并（中位数 50 / 最大值 100）会红 —— 这条专门咬「口径错但数得出来」的实现。
+ok('池化口径：m6-pool（元素 A [100] + 元素 B 9 个 0）→ streamP90Ms === 0（按元素各算再合并会是 50 / 100）',
+  m6Val('m6-pool', 'streamP90Ms') === 0,
+  'm6-pool=' + m6Val('m6-pool', 'streamP90Ms'))
+
+// M6-5b) 哨兵要从**分母**里剔掉：[−1, 0×9, 250] 过滤后 10 个值第 9 个 = 0；
+//    不过滤会变成 11 个值第 10 个 = 250（负值占了名额，秩目标后移一格）。
+//    纯函数对 key 的 >= 0 过滤只删取值、不修分母，遮不住这个错 —— 它必须在扫描时就剔掉。
+ok('哨兵从分母里剔除：m6-sentinel-mix（[-1, 0×9, 250]）→ streamP90Ms === 0（不过滤会是 250）且 streamMaxMs === 250',
+  m6Val('m6-sentinel-mix', 'streamP90Ms') === 0 && m6Val('m6-sentinel-mix', 'streamMaxMs') === 250,
+  'p90=' + m6Val('m6-sentinel-mix', 'streamP90Ms') + ' max=' + m6Val('m6-sentinel-mix', 'streamMaxMs'))
+
+// M6-6) P90 ≠ 最大值：9 个 0 + 一个 250 → P90 = 0、最大值 = 250（互相顶替就红）
+ok('P90 与最大值是两件事：m6-max（9 个 0 + 一个 250）→ streamP90Ms === 0 且 streamMaxMs === 250',
+  m6Val('m6-max', 'streamP90Ms') === 0 && m6Val('m6-max', 'streamMaxMs') === 250,
+  'p90=' + m6Val('m6-max', 'streamP90Ms') + ' max=' + m6Val('m6-max', 'streamMaxMs'))
+
+// M6-7) 纯函数边界（streamP90MsOf）：最近秩 90 / 不插值（9 个 0 + 1 个 100 → 0）/ 真实 0 /
+//    空直方图 / 分母 0（全是哨兵）/ 没读到文件 → null
+const m6PureP90 = [
+  mod.streamP90MsOf(new Map([[10, 1], [20, 1], [30, 1], [40, 1], [50, 1], [60, 1], [70, 1], [80, 1], [90, 1], [100, 1]]), 10, 1), // 90
+  mod.streamP90MsOf(new Map([[0, 9], [100, 1]]), 10, 1),  // 0（最近秩；插值会得 90 或 100）
+  mod.streamP90MsOf(new Map([[0, 5]]), 5, 1),             // 0（真实 0）
+  mod.streamP90MsOf(new Map(), 0, 1),                     // null（空直方图 = 一条 dt 都没有）
+  mod.streamP90MsOf(new Map([[5, 1]]), 0, 1),             // null（分母 0 = 全是哨兵）
+  mod.streamP90MsOf(new Map([[5, 1]]), 1, 0),             // null（没读到文件）
+]
+ok('streamP90MsOf 边界：最近秩 90；9 个 0 + 1 个 100 → 0（不插值）；5 个 0 → 0（真实 0）；空直方图 / 分母 0 / 没读到文件 → null',
+  m6PureP90[0] === 90 && Object.is(m6PureP90[1], 0) && Object.is(m6PureP90[2], 0)
+  && m6PureP90[3] === null && m6PureP90[4] === null && m6PureP90[5] === null,
+  JSON.stringify(m6PureP90))
+
+// M6-8) 纯函数边界（streamMaxMsOf）：最大值取到 / 真实 0 / 空 / 分母 0 / 没读到文件 → null
+const m6PureMax = [
+  mod.streamMaxMsOf(new Map([[0, 3], [250, 1]]), 4, 1),  // 250
+  mod.streamMaxMsOf(new Map([[0, 4]]), 4, 1),            // 0（真实 0）
+  mod.streamMaxMsOf(new Map(), 0, 1),                    // null
+  mod.streamMaxMsOf(new Map([[5, 1]]), 0, 1),            // null（分母 0）
+  mod.streamMaxMsOf(new Map([[5, 1]]), 1, 0),            // null（没读到文件）
+]
+ok('streamMaxMsOf 边界：{0:3,250:1} → 250；4 个 0 → 0（真实 0）；空 / 分母 0 / 没读到文件 → null',
+  m6PureMax[0] === 250 && Object.is(m6PureMax[1], 0) && m6PureMax[2] === null
+  && m6PureMax[3] === null && m6PureMax[4] === null,
+  JSON.stringify(m6PureMax))
+
+// M6-9) 接线（24 → 25）：streamP90Ms 紧跟 toolLatencyMedianMs、callGapCv 仍是末端；
+//     被否掉的两个（streamMaxMs / ttft）都不在表里（后者连字段都没有了）
+const m6HostSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
+const m6SortKeysSrc = (/const SESSION_SORT_KEYS = \[([^\]]*)\]/.exec(m6HostSrc) || [])[1] || ''
+const m6SortKeys = m6SortKeysSrc.split(',').map(k => k.trim().replace(/^'|'$/g, '')).filter(Boolean)
+const m6Idx = (k) => m6SortKeys.indexOf(k)
+ok('接线（24 → 25）：SESSION_SORT_KEYS 25 个；streamP90Ms 紧跟 toolLatencyMedianMs、在 callGapCv 之前；streamMaxMs / ttftMedianMs 都不在表里',
+  m6SortKeys.length === 25
+  && m6Idx('streamP90Ms') > 0 && m6Idx('streamP90Ms') === m6Idx('toolLatencyMedianMs') + 1
+  && m6Idx('streamP90Ms') === m6Idx('callGapCv') - 1
+  && m6SortKeys[m6SortKeys.length - 1] === 'callGapCv'
+  && m6Idx('streamMaxMs') < 0 && m6Idx('ttftMedianMs') < 0,
+  'n=' + m6SortKeys.length + ' keys=' + m6SortKeys.join(','))
 
 delete process.env.GITTREE_SESSIONS_ROOT
 mod.resetSessionsCache()

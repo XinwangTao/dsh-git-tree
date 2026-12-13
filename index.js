@@ -607,7 +607,34 @@ const SESSIONS_MAX_OFFSET = 100000
  *  **reasoning 占比取「非空文本」而不是「有块」** —— 后者在 1366 个会话上有 43.3% 正好等于 1.0
  *  （114911 个 reasoning 块里 41221 个是空串占位），那是开关不是指标。
  *  排序值同样由 sortValue 的通用数字分支给出（0 是有效观测，只有 null 交给末尾规则）。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'callGapCv']
+/* 本版 24 → 25 键：**流式延迟族**（同一份 dt 原料的三个切面，最多只取一个）。
+ *  复核命令仍是 `node scripts/audit-sort-keys.mjs --lens both --skip-overlap`
+ *  （window = 生产窗口 200 个会话 / full = 全量 1370 个会话，任一 |rho| > 0.8 即否决）。
+ *  27 键候选表（既有 24 键 + 三个候选，三个一起进表才看得见它们互相的关系）实测的
+ *  max|rho|（window / full，括号里是最高相关那对）：
+ *    streamP90Ms     0.2434 / 0.4535  → **通过并接线**（jobDurationMs / llmRetries）
+ *    streamMaxMs     0.4345 / 0.6762  → 不进排序键（stepMedianMs）—— 与 P90 同一条轴的另一端
+ *    ttftMedianMs    0.3046 / 0.3791  → 不进排序键（streamMaxMs）—— 见下，它已从代码里移除
+ *  ⚠️ window 口径的数字会随 8 秒解压预算抖动（同一张表两次跑，streamP90Ms 是 0.2434 / 0.2632，
+ *  两次分别扫了 199 / 193 个会话）；全量口径稳定（0.4535 / 0.4534，1340 对）。
+ *  所以判据看「两个口径里大的那个」，具体数字取**同一次跑**的那一列，不要把两次的数字混着引。
+ *  ⚠️ **三个同源**（全部来自 data.stream[].dt 与 time0，见流式延迟族的注释），
+ *  互相之间的 rho 是 -0.43（P90 ~ 最大值，负相关）、0.31 / -0.38 —— 都没到 0.8，
+ *  但这不代表可以收两个：它们量的是同一件事（流式增量到得多快），多收一个等于给下拉框
+ *  多一行「看起来能排、其实同一份列表」的选项。**只取 |rho| 最低且分布没退化的那个**：
+ *  ttftMedianMs 的 rho 更低，但它的众数占比 80.0%（全量；窗口口径 46.2%）、只有 25~66 种取值，
+ *  且 dt[0] 根本不是「请求发出 → 第一个 token」（time0 与第 0 段内容同一时刻到达）——
+ *  一个名字骗人、分布又接近恒定值的键不能进下拉框。所以它连 /sessions 字段都不保留。
+ *  streamMaxMs 保留在 /sessions 响应里（字段照发，与 asstCharsPerMsg 的处理一致）：
+ *  它量的是「最坏一次停顿」这个 P90 看不见的事实，但不进排序键 —— 与 stepMedianMs 的
+ *  0.6762 距 0.8 只剩 12.38pp，随语料增长越线的风险比 P90 大得多。
+ *  streamP90Ms（第 24 个位置）插在 toolLatencyMedianMs 之后、callGapCv 之前：与
+ *  jobDurationMs / stepMedianMs / toolLatencyMedianMs 同属**墙钟耗时**一族，相邻放便于对照
+ *  「时间花在哪一层」（后台任务 / 一个推理步骤 / 一次工具调用 / 流式增量的典型尾部）。
+ *  仍然不在末尾：callGapCv 继续守着 373 号用例的「列表最后一个键」锚点。
+ *  排序值由 sortValue 的通用数字分支给出（0 是有效观测 —— 实测 72.9% 的 dt 值就是 0，
+ *  只有 null 交给末尾规则），不需要新的显式分支。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'streamP90Ms', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -771,6 +798,14 @@ function makeSession(id, project, dir, files) {
      * null = 没量到 / 没有 assistant/message / **一条带 stream 数组的消息都没有**；
      * 有消息、stream 是空数组 → 真实的 0。 */
     streamElsPerMsg: null,
+    /* 流式增量的 90 分位（整数毫秒，本版，**本版起也是排序键**）：data.stream 里带 dt 数组的元素
+     * （text-chunks / reasoning-chunks / tool-call-chunks）的**全部间隔**取最近秩 P90。
+     * null = 没量到 / 没有带 dt 的流式块 / dt 全是 -1 哨兵；**真实的 0 是有效观测**（同一毫秒到达）。
+     * 口径见 streamP90MsOf 的注释（三个同源切面只收一个的取舍也在那里）。 */
+    streamP90Ms: null,
+    /* 流式增量的最大值（整数毫秒，本版，**不进排序键**：与 streamP90Ms 同源，见其注释）。
+     * null = 没量到 / 没有带 dt 的流式块 / dt 全是哨兵；真实的 0 会原样发出去。 */
+    streamMaxMs: null,
     /* 这一行的统计算出来了没有（布尔）：这里初始值是 false（还没量），
      * 由 enrichSessions 在真的跑完 measureSession 之后改写。宁可先说「没算」，
      * 也不要让一个没量过的会话在出口冒充「算过了」。 */
@@ -1190,6 +1225,15 @@ function publicSession(session, burn) {
      * null = 没量到 / 没有消息 / **一条带 stream 数组的消息都没有**；
      * 有消息而 stream 全空 → **0 会原样发出去**。 */
     streamElsPerMsg: typeof session.streamElsPerMsg === 'number' ? session.streamElsPerMsg : null,
+    /* 流式增量的 90 分位（整数毫秒，本版起也是排序键）：同一个 measureSession 在同一趟扫描里
+     * 累出来的 dt 直方图上取最近秩 P90（dt = 流式块内相邻两段的间隔毫秒）。
+     * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）**或没有任何带 dt 的
+     * 流式块，或 dt 全是 -1 哨兵**；**0 会原样发出去** —— 那是「相邻两段真的在同一毫秒到达」
+     * 这个有效观测（实测 52116625 个 dt 值里 37988728 个就是 0）。 */
+    streamP90Ms: typeof session.streamP90Ms === 'number' ? session.streamP90Ms : null,
+    /* 流式增量的最大值（整数毫秒，本版，**不进排序键**：与 streamP90Ms 同源，两个口径的
+     * 复核结论写在 SESSION_SORT_KEYS 的注释里）。null 与 0 的分工同上。 */
+    streamMaxMs: typeof session.streamMaxMs === 'number' ? session.streamMaxMs : null,
     /* 工具调用延迟中位数（毫秒，本版起也是排序键）：同一个 measureSession 里按 callId
      * 配对 tool/call → tool/result 后的耗时中位数（偶数个配对可能带 .5）。
      * null = 没量到 / 一对都配不上（没有工具调用，或结果都没带 callId）/ 耗时全坏；
@@ -1521,6 +1565,21 @@ function makeCounter() {
     asstUsageHits: 0,
     asstStreamEls: 0,
     asstStreamHits: 0,
+    /* 流式延迟族（本版）的原料：data.stream 里**带 dt 数组**的元素。
+     * 实测（1370 个会话 / 967679 行 / 123232 条 assistant/message）：stream 元素有三种形状 ——
+     *   {type:'chunk', time, chunk}                             797297 个（只有绝对时间，**没有 dt**）
+     *   {type:'text-chunks'|'reasoning-chunks', texts, time0, dt} 105000 个
+     *   {type:'tool-call-chunks', args, time0, dt}               129177 个
+     *   dt[i] = 第 i 段到第 i+1 段的**间隔毫秒**，time0 = 第 0 段的时间戳（dt 长度 = 段数 - 1）。
+     *   实测 time0 + Σdt 落在该块末尾（例：time0 1796970672224、Σdt 79、消息最后一个 chunk 1796970672303）。
+     * ⚠️ **dt 里有 -1 哨兵**：全量 52116625 个 dt 值里只有 7 个，且最小负值就是 -1（没有别的负数）
+     *   —— 上一版记的「dt 含 -1 哨兵」核实为真，按 >= 0 过滤（与 stepMedianMs / toolLatencyMedianMs
+     *   的「负耗时是坏数据，不参与也不夹成 0」同一条纪律）。
+     * 只留「值 → 次数」的直方图：把「大会话上百万个 dt 值」压成「不同取值个数」这一档
+     * （与 toolNames 同一条纪律）—— 不留原始值、也不留每个元素的 dt[0]
+     * （流式延迟族最终只收 P90 这一个切面；被否掉的两个切面见 SESSION_SORT_KEYS 的注释）。 */
+    streamDtHist: new Map(),
+    streamDtValues: 0,
     carry: '',
     line(line) {
       /* records 的口径是「非空行」，**不能变**。大行上 line.trim() 会复制整个字符串
@@ -1628,10 +1687,23 @@ function makeCounter() {
               acc.asstOutTokens += outTokens
               acc.asstUsageHits += 1
             }
-            const streamEls = asstStreamEls(record)
-            if (streamEls !== null) {
-              acc.asstStreamEls += streamEls
+            const streamArr = asstStreamArray(record)
+            if (streamArr !== null) {
+              acc.asstStreamEls += streamArr.length
               acc.asstStreamHits += 1
+              /* 流式延迟族（本版）与 streamElsPerMsg **共用同一次取数组**：
+               * 元素里带 dt 数组的，把每个 >= 0 的间隔记进直方图 ——
+               * 不为它再 parse 一遍记录（大会话 3 万行，第二遍是纯白烧）。
+               * -1 哨兵与其它负值在这里就剔掉（实测只有 -1，共 7 个）。 */
+              for (const el of streamArr) {
+                const dt = el && typeof el === 'object' && Array.isArray(el.dt) ? el.dt : null
+                if (!dt) continue
+                for (const gap of dt) {
+                  if (typeof gap !== 'number' || !Number.isFinite(gap) || gap < 0) continue
+                  acc.streamDtHist.set(gap, (acc.streamDtHist.get(gap) || 0) + 1)
+                  acc.streamDtValues += 1
+                }
+              }
             }
             /* reasoning 占比（reasoningShare）的分子：这条消息里**非空 reasoning 文本**的
              * 字数 > 0 才算「有推理正文」；「有块但 text 是空串」不算（实测占 35.9% 的块）。 */
@@ -1956,9 +2028,16 @@ function asstOutputTokens(record) {
  * 「元素个数」不是「字符串长度」：把数组当字符串量会把整个 JSON 的长度算进去。
  * 没有 stream 数组（坏记录）→ **null**（这一条没量到），空数组 → 真实的 0。
  */
-function asstStreamEls(record) {
+function asstStreamArray(record) {
   const data = record && record.data && typeof record.data === 'object' ? record.data : null
-  const stream = data && Array.isArray(data.stream) ? data.stream : null
+  return data && Array.isArray(data.stream) ? data.stream : null
+}
+
+/* 取数组的那一步单独拆出来，是为了让**流式延迟族**（streamP90Ms / streamMaxMs）与
+ * streamElsPerMsg 共用同一次取值 —— 后者要多一个「数组长度」，各写一遍等于同一份判断有两份实现。
+ * 返回值契约不变：没有 stream 数组 → null（这一条没量到），空数组 → 0（真实的 0）。 */
+function asstStreamEls(record) {
+  const stream = asstStreamArray(record)
   return stream ? stream.length : null
 }
 
@@ -2572,6 +2651,11 @@ const NO_STATS = {
   /* 每条 assistant 消息平均几个 stream 元素同理：没量到 / 没有消息 / 一条带 stream 数组的消息都没有
    * → null；有消息而 stream 为空数组才是真实的 0。 */
   streamElsPerMsg: null,
+  /* 流式增量 P90（整数毫秒，本版起也是排序键）同理：没量到 / 一条带 dt 的流式块都没有 /
+   * dt 全是 -1 哨兵 → null，绝不拿 0 冒充「零停顿」（0 是「同一毫秒到达」这个有效观测）。 */
+  streamP90Ms: null,
+  /* 流式增量最大值（整数毫秒，本版，不进排序键）同理：不可知只能是 null。 */
+  streamMaxMs: null,
   /* 工具调用延迟中位数（毫秒）同理：没量到 / 一对 call+result 都配不上 → null，
    * 绝不拿 0 冒充「零延迟」（0 是「同一毫秒返回」这个有效观测，由 measureSession 给）。 */
   toolLatencyMedianMs: null,
@@ -2682,6 +2766,11 @@ async function measureSession(session, deadline) {
   /* reasoning 占比（reasoningShare，本版）：分子是「带非空 reasoning 文本的消息条数」
    * （与 asstMessages 同一次解析数出来），分母复用 asstMessages —— 不另起一套消息口径。 */
   const reasoningShare = reasoningShareOf(counter.asstReasonMsgs, counter.asstMessages, readFiles)
+  /* 流式延迟族（本版）：同一趟扫描里累出来的 dt 直方图上取 P90 / 最大值，dt[0] 数组上取中位数。
+   * 三个都是从**同一份原料**算的（同源），最终只把按双口径复核过的那一个接进排序键；
+   * 直方图与 dt[0] 数组到这一行就折算掉，不进 /sessions 的 200 条清单。 */
+  const streamP90Ms = streamP90MsOf(counter.streamDtHist, counter.streamDtValues, readFiles)
+  const streamMaxMs = streamMaxMsOf(counter.streamDtHist, counter.streamDtValues, readFiles)
   /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
@@ -2755,6 +2844,12 @@ async function measureSession(session, deadline) {
      * ⚠️ 一条 assistant/message 都没有 → **null**；有消息、一条非空 reasoning 都没有 → 真实的 0。
      * 口径选「非空文本」而不是「有块」的理由见 reasoningShareOf 的注释（后者接近恒定值）。 */
     reasoningShare,
+    /* 流式增量的 90 分位（整数毫秒，本版起也是排序键）：dt 直方图上的最近秩 P90。
+     * ⚠️ 没有任何带 dt 的流式块 / dt 全是 -1 哨兵 → **null**，不是 0 ——
+     * 0 读起来是「相邻两段都在同一毫秒到达」，那是有效观测（实测 72.9% 的 dt 值就是 0）。 */
+    streamP90Ms,
+    /* 流式增量的最大值（整数毫秒，本版，不进排序键）：与 streamP90Ms 同源，见其注释的取舍。 */
+    streamMaxMs,
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
@@ -3094,6 +3189,112 @@ export function toolLatencyMedianMsOf(calls, results, readFiles) {
   durations.sort((a, b) => a - b)
   const mid = durations.length >> 1
   return durations.length % 2 === 1 ? durations[mid] : (durations[mid - 1] + durations[mid]) / 2
+}
+
+/* ── 流式延迟族（本版）：同一份 dt 原料上的三个切面，**最多只取一个进排序键** ──
+ *
+ * 原料（实测口径，1370 个会话 / 967679 行，**不是猜的**）：
+ *   data.stream 里只有三种元素带 dt 数组（234203 个元素 / 52116625 个 dt 值）——
+ *   text-chunks / reasoning-chunks / tool-call-chunks；第四种 `chunk` 元素只有绝对 time。
+ *   dt[i] = 第 i 段到第 i+1 段的**间隔毫秒**，time0 = 第 0 段的时间戳（dt 长度 = 段数 - 1），
+ *   且 time0 + Σdt 落在该块末尾（取样核对：time0 1796970672224、Σdt 79、消息末 chunk 1796970672303）。
+ *   ⚠️ **dt 里有 -1 哨兵**：52116625 个值里 7 个，且全量最小负值就是 -1（没有别的负数）。
+ *   扫描时就按 >= 0 过滤（与 stepMedianMs / toolLatencyMedianMs 同一支）。
+ *
+ * 三个切面（都是在**已过滤**的 dt 值上算，readFiles / 观测条数任一为 0 → null）：
+ *   streamP90Ms    全会话 dt 的 90 分位（最近秩）：这个会话的「典型较差间隔」是多少毫秒
+ *   streamMaxMs    全会话 dt 的最大值：最坏的一次停顿多长
+ *   ttftMedianMs   每个 dt 块 dt[0] 的中位数 —— **评估过、没落地，代码已删**，理由见下
+ *
+ * 覆盖与分布（同一次全量实测，1370 个会话里 1340 个有 dt，= 97.7%）：
+ *   streamP90Ms    127 种取值，众数 1ms 占 9.8%，p50 = 21ms   ← 真的在分布
+ *   streamMaxMs    1220 种取值，众数 0.2%，p50 = 2371ms
+ *   第三个切面     dt[0] 的中位数：66 种取值、**众数 0 占 80.0%**（窗口口径 46.2%）← 接近恒定值
+ *
+ * ⚠️ **三个同源**（同一份 dt / 同一批会话），最多只取一个进排序键：
+ *   双口径实测（window 200 / full 1370，括号里是最高相关那对）：
+ *     streamP90Ms   0.2434 / 0.4535（jobDurationMs / llmRetries）→ **通过并接线**
+ *     streamMaxMs   0.4345 / 0.6762（stepMedianMs）               → 只进响应，不进排序键
+ *     dt[0] 中位数  0.3046 / 0.3791（streamMaxMs）                → **否掉，已删**
+ *   三者之间 rho = -0.43（P90 ~ 最大值，负相关）、0.31 / -0.38 —— 都没到 0.8，
+ *   但这不代表可以收三个：它们量的是同一件事（流式增量到得多快），多收一个等于给下拉框
+ *   多一行「看起来能排、其实同一份列表」的选项。
+ *   **被删掉的那一个有两处硬伤，不是「rho 不好看」**：
+ *     ① 名字骗人 —— dt[0] 是「块首段之后的第一个间隔」，time0 与第 0 段内容同一时刻到达，
+ *        所以它不是「请求发出 → 第一个 token」。真正的 TTFT 要配 step/start.time（另一条记录），
+ *        那已经不是这一个族的原料；把 dt[0] 叫 ttft 是字段名坑人的第六次。
+ *     ② 分布接近恒定值 —— 全量 80.0% 的会话中位数正好是 0，按本仓库既有判据
+ *        （众数占比 > 50%）它连「可排序的指标」都算不上。吊销比留着一个 80% 是 0 的下拉项好。
+ *   streamP90Ms ~ streamMaxMs 是**负**相关，读法：P90 高（整体匀速偏慢）的会话往往没有
+ *   极端的单次停顿，而 P90 低（平时很顺）的会话才偶尔有一次长停 —— 长尾与中位尾部是两个方向。
+ *
+ * 三条铁律（与其它指标同一套）：
+ *   · readFiles === 0（空目录 / 全读不到 / 解压失败 / 超预算）→ null（没量到，绝不伪造 0）；
+ *   · 一个有 dt 的元素都没有（stream 全是 `chunk` 元素 / 没有 assistant/message）→ null；
+ *   · dt 全是哨兵（-1）→ null：这是「有流式块、但没有一条可信间隔」，不是「间隔 0」。
+ *   · 而**真实的 0ms**（相邻两段在同一毫秒到达，实测 37988728 个值就是 0）→ **0 会原样发出去**。
+ */
+
+/** 直方图与分母都合法才算「有观测」：两支分工是「直方图有没有值」×「分母是不是 0」。 */
+function streamGapObserved(hist, valueCount, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return false
+  if (!(hist instanceof Map) || hist.size === 0) return false
+  return typeof valueCount === 'number' && Number.isFinite(valueCount) && valueCount > 0
+}
+
+/**
+ * 流式增量的 90 分位（整数毫秒）：这个会话里「十个间隔里有九个不超过多少毫秒」。
+ *
+ * 为什么是 P90 而不是中位数：dt 的分布极度零膨胀（52116625 个值里 37988728 个是 0，占 72.9%），
+ * 中位数在大多数会话上就是 0 —— 那是个开关，不是指标。P90 问的是「尾部有多长」，
+ * 在零膨胀分布上仍然能分开「每 10 段卡 1 段」与「每 1000 段卡 1 段」。
+ *
+ * 算法是**最近秩**（nearest-rank）：把直方图按值升序铺开，取第 ceil(0.9 × N) 个值（N = 有效值个数）。
+ * 不插值：插值会在 0 与 1 之间造出 0.5 这种时间戳上不存在的值，而这里量的是整数毫秒。
+ *   · 观测不合法（没读到文件 / 没有 dt / dt 全是哨兵）→ null（见上面三条铁律）；
+ *   · 全部间隔都是 0（相邻段同一毫秒到达）→ **0**，是有效观测。
+ * 导出给自测：直方图 + 分母这两支与「真实 0」那一支相邻而行，变异必红。
+ */
+export function streamP90MsOf(hist, valueCount, readFiles) {
+  if (!streamGapObserved(hist, valueCount, readFiles)) return null
+  let total = 0
+  for (const [, count] of hist) {
+    if (typeof count === 'number' && Number.isFinite(count) && count > 0) total += count
+  }
+  if (!(total > 0)) return null
+  const target = Math.ceil(0.9 * total)
+  let seen = 0
+  const values = [...hist.keys()]
+    .filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+    .sort((a, b) => a - b)
+  for (const value of values) {
+    const count = hist.get(value)
+    if (!(typeof count === 'number' && Number.isFinite(count) && count > 0)) continue
+    seen += count
+    if (seen >= target) return value // 最近秩：落在哪个取值上就报哪个（整数毫秒，不插值）
+  }
+  return values.length ? values[values.length - 1] : null
+}
+
+/**
+ * 流式增量的最大值（整数毫秒）：这个会话里最长的一次「两段内容之间停了多久」。
+ *
+ * 与 streamP90Ms 是**同一条轴的两端**（一个问典型尾部、一个问最坏一次），互测 rho = -0.43 ——
+ * 并不高，因为长尾与整体节奏本来就不同向：P90 高的会话常常是「匀速偏慢、没有极端停顿」，
+ * P90 低的会话才可能偶尔卡一次几十秒（等审批 / 等子 Agent / 网络停摆）。
+ *   · 观测不合法 → null（同上）；全部是 0 → **0** 是有效观测。
+ * 上限才是它比 P90 多出来的信息：P90 会把一次 262 秒的停顿藏在尾部里看不见。
+ * 导出给自测：直方图取最大值的这一支与 null 那一支相邻而行，变异必红。
+ */
+export function streamMaxMsOf(hist, valueCount, readFiles) {
+  if (!streamGapObserved(hist, valueCount, readFiles)) return null
+  let max = null
+  for (const [value, count] of hist) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue
+    if (!(typeof count === 'number' && Number.isFinite(count) && count > 0)) continue
+    if (max === null || value > max) max = value
+  }
+  return max
 }
 
 /**

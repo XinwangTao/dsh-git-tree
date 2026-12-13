@@ -312,6 +312,10 @@
        * 慢可能正是在读大文件或跑长命令，绝不用「卡 / 拖沓 / 低效 / 性能」这类词。
        * 与「步骤耗时中位数」「后台任务总耗时」同属墙钟耗时，只是粒度不同（工具这一跳）。 */
       sessionsSortToolLatencyMedianMs: '工具延迟中位数',
+      /* 流式增量的 90 分位（毫秒）：只描述「十个间隔里九个不超过多少毫秒」，不评价 ——
+       * 间隔长可能正是在等一次大计算，绝不用「卡 / 流畅 / 性能」这类词。
+       * 8 个字（含空格）与英文 14 字符，都没顶破 395 那把 en <= 25 / zh <= 11 的尺子。 */
+      sessionsSortStreamP90Ms: '流式间隔 P90',
       /* 每次工具调用平均带多少字参数（整数）：只描述「一次调用带进去多大的正文」，
        * 不判好坏 —— 参数长可能是在写一个大文件，也可能是一次塞了一整页，方向完全不同。
        * 6 个字，没有顶破 395 的 en <= 25 / zh <= 11 那把尺子。 */
@@ -731,6 +735,8 @@
       sessionsSortStepMedianMs: 'median step time',
       // Same caliber as zh: median wall time of one tool call (result.time - call.time), never "slow".
       sessionsSortToolLatencyMedianMs: 'median tool latency',
+      // Same caliber as zh: p90 of the gaps between adjacent stream chunks (ms), never "laggy".
+      sessionsSortStreamP90Ms: 'stream gap p90',
       // Same caliber as zh: chars per tool call only, no verdict.
       sessionsSortArgsCharsPerCall: 'Arg chars per call',
       // Same caliber as zh: stream elements per assistant message, count only.
@@ -1064,14 +1070,21 @@
    * 位置与 Host 逐字一致：argsCharsPerCall 在 callDensityTrend 之后、eventsPerCall 之前
    *（与 eventsPerCall / resultCharsPerCall 共用「工具调用条数」这个分母），streamElsPerMsg
    * 在 userMessageShare 之后、callsPerTurn 之前（按单位计的条数），callGapCv 仍是最后一个键。 */
-  /* toolLatencyMedianMs / reasoningShare（本版，22 → 24 键）：最后两个候选走同一套双口径判定，
+  /* streamP90Ms（本版，24 → 25 键）：流式延迟族（同一份 dt 原料的三个切面）只取这一个。
+   * 双口径实测 max|rho|（27 键候选表，同一趟跑）：streamP90Ms 0.2434 / 0.4535 → 通过
+   *（window 口径随 8s 预算抖动，重跑是 0.2632；全量口径稳定 0.4534，1340 对）；streamMaxMs 0.4345 / 0.6762、
+   * dt[0] 中位数 0.3046 / 0.3791 虽然也没到 0.8，但它们是**同一条轴**（三者之间 rho -0.43 / 0.31 / -0.38），
+   * 而且后两个一个距 0.8 只剩 12.38pp、一个众数 0 占 80% —— 都不进排序键（后者连字段都删了）。
+   * 位置与 Host 逐字一致：插在 toolLatencyMedianMs 之后、callGapCv 之前（同属墙钟耗时一族），
+   * callGapCv 仍是最后一个键（373 号用例的锚点不动）。 */
+  /* toolLatencyMedianMs / reasoningShare（上一版，22 → 24 键）：最后两个候选走同一套双口径判定，
    * 两个都通过（toolLatency 0.7305 / 0.5984、reasoning 0.3527 / 0.3834）。
    * 位置与 Host 逐字一致：toolLatencyMedianMs 在 stepMedianMs 之后、callGapCv 之前
    *（同属墙钟耗时），reasoningShare 在 streamElsPerMsg 之后、callsPerTurn 之前
    *（与 streamElsPerMsg 共用 assistant/message 条数这个分母）。callGapCv 仍是最后一个键。
    * ⚠️ toolLatencyMedianMs 距 0.8 只有 6.95pp（窗口口径那 0.7305 更是只有 44 对样本），
    * 随语料增长可能越线 —— 那时按「共线」撤掉它，不是调高阈值。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'callGapCv'];
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'streamP90Ms', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -1146,6 +1159,12 @@
      * 与 stepMedianMs / jobDurationMs 同属墙钟耗时（一个管工具这一跳、一个管推理步骤、
      * 一个管后台任务），所以紧挨着 stepMedianMs 排。 */
     toolLatencyMedianMs: 'sessionsSortToolLatencyMedianMs',
+    /* 流式增量的 90 分位（毫秒，本版新增）：一个会话里流式块内相邻两段的间隔，十个里有九个
+     * 不超过这个毫秒数。只描述「尾部有多长」，**不评价** —— 间隔长可能正是在等一次大计算，
+     * 绝不写「卡 / 流畅 / 性能」这类词。
+     * 与 jobDurationMs / stepMedianMs / toolLatencyMedianMs 同属墙钟耗时，所以紧挨着它们排
+     * （一个管后台任务、一个管推理步骤、一个管工具这一跳、一个管流式增量的尾部）。 */
+    streamP90Ms: 'sessionsSortStreamP90Ms',
     /* 调用间隔变异系数：也只描述、不评价 —— 波动大可能正是「先想很久再连着做」，
      * 那是正常的工作方式，所以绝不用「规律性 / 节奏感 / 稳定性」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
@@ -2016,12 +2035,12 @@
    *
    * 只有七个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
    * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn，v1.82.0 起含 toolFailRatio）。
-   * 其余 17 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
+   * 其余 18 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
    * toolEvenness / callDensityTrend / argsCharsPerCall / resultCharsPerCall / streamElsPerMsg /
-   * reasoningShare / llmRetries / jobDurationMs / stepMedianMs / toolLatencyMedianMs）
+   * reasoningShare / llmRetries / jobDurationMs / stepMedianMs / toolLatencyMedianMs / streamP90Ms）
    * 在行上都不额外渲染（前九个各有固定格，argsCharsPerCall / resultCharsPerCall /
    * streamElsPerMsg / reasoningShare / llmRetries / jobDurationMs / stepMedianMs /
-   * toolLatencyMedianMs 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
+   * toolLatencyMedianMs / streamP90Ms 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
    * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
    * ⚠️ 但上面「也不画 0」有**四个例外**——它们都是「量出来的 0」（有效观测），必须上屏，

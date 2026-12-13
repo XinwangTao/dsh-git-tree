@@ -4,7 +4,7 @@
  *
  * ## 为什么要有这个脚本
  *
- * 插件有 24 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
+ * 插件有 25 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
  * 一次 200 个真实会话的普查结论是相当严峻的：5 个键与别的键 |rho| > 0.8（同一条轴换个说法），
  * 2 个键众数占比 96%，1 个键只有 38% 的会话有值。那 2 个 96% 的键后来查明是
  * **两种完全不同的病**（见下），旧判据把它们一起报成了 degenerate。
@@ -261,6 +261,14 @@ const SORT_KEYS = [
   'jobDurationMs',
   'stepMedianMs',
   'toolLatencyMedianMs',
+  /* 本版 24 → 25：流式延迟族（同一份 dt 原料的三个切面）只取 streamP90Ms 一个进表。
+   * 三个候选先一起临时进这张 27 键表（既有 24 + 三个候选）跑 `--lens both --skip-overlap`，
+   * 双口径 max|rho|（window 随 8s 解压预算抖动：同表重跑 streamP90Ms 是 0.2632；全量稳定）：
+   *   streamP90Ms   0.2434 / 0.4535 → 通过（jobDurationMs / llmRetries），插在 toolLatencyMedianMs 之后
+   *   streamMaxMs   0.4345 / 0.6762 → 不进表（stepMedianMs；距 0.8 只剩 12.38pp，且与 P90 同一条轴）
+   *   ttftMedianMs  0.3046 / 0.3791 → 不进表（它根本不是 TTFT，且众数 0 占 80%，字段已从代码里删掉）
+   * 位置与 index.js 逐字一致；callGapCv 仍是最后一个键。 */
+  'streamP90Ms',
   'callGapCv',
 ]
 
