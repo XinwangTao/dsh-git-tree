@@ -1166,7 +1166,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 435; /* 426 / 427 / 428 / 429 / 430 / 431 / 432（v1.96.0 边界补钉：60 秒/分两侧 + ratio 0.67 / 1.5 + successRate 0.7 + kinds 1 + count 3 + 两位数补零 10 + 空转 tokenRatio 0.7）+ 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增）+ 433 / 434 / 435（v1.97.0 失效哨兵补钉：.gt-sessions-list:focus-visible 与 .gt-row:focus-visible 的「不占空间 + offset 负值」契约各自单独钉住（它们没有 all:unset，319–323 扫不到）+ 工具结果行 kind 闸门真喂无 kind / tool / tool-call 三种 kind 各自整行丢掉、command 走 xref 且丢 argsRaw/isError） */
+const EXTRA_TOTAL = 436; /* 426 / 427 / 428 / 429 / 430 / 431 / 432（v1.96.0 边界补钉：60 秒/分两侧 + ratio 0.67 / 1.5 + successRate 0.7 + kinds 1 + count 3 + 两位数补零 10 + 空转 tokenRatio 0.7）+ 390 + 272b（4 位渲染）+ 272c（该格无定宽）+ 393 / 394（v1.77.0 排序文案）+ 395（v1.78.0 实测最长）+ 396（v1.79.0 llmRetries 文案不判好坏）+ 397（v1.80.0 jobDurationMs 文案不判好坏）+ 398 / 399（v1.82.0 toolFailRatio 文案不判好坏 + 值格 4 位精度/上屏）+ 400 / 401 / 402（v1.83.0 statsReady 行级占位 vs 真 0 + statsMissing 响应级说明）+ 403 / 404 / 405 / 406 / 407（Host /history 的 incomplete：数据不全提示 + 空树区分 + 老 Host 向后兼容 + 说明条复用 + 接线）+ 408 / 409 / 410 / 411（磁盘历史跨会话污染：复位常量 = 初值 + 换会话复位 + 接线依赖 + 同会话翻页不变）+ 412 / 413 / 414 / 415 / 416（在飞回调跨会话污染：切走后响应整页丢弃 + 失败不污染 B + 同会话逐字不变 + 3s 探测不误判 + 复位收在飞灯/清定时器）+ 417 / 418 / 419 / 420 / 421（CSS 几何实测豁免：两条误报不再报 + 伪造第三条仍报 + 结构守卫失效即报 + 死豁免点名 + --strict 语义不变）+ 422 / 423 / 424 / 425（CHANGELOG 闸门自指豁免：自指提交记为 selfref 不进未匹配 + 豁免不过度（没改的照报、纯删一行也算没写）+ e227957 移出基线且被匹配器命中 + --pre-tag 只报当版区间新增）+ 433 / 434 / 435（v1.97.0 失效哨兵补钉：.gt-sessions-list:focus-visible 与 .gt-row:focus-visible 的「不占空间 + offset 负值」契约各自单独钉住（它们没有 all:unset，319–323 扫不到）+ 工具结果行 kind 闸门真喂无 kind / tool / tool-call 三种 kind 各自整行丢掉、command 走 xref 且丢 argsRaw/isError）+ 436（v1.101.0 第三份手抄表补钉：scripts/audit-sort-keys.mjs 的 SORT_KEYS 与 SESSION_SORT_KEYS 逐字一致（含顺序）—— v1.99.0「audit 停在 17 键」那种漂移以前整套测试全绿） */
 let extraPassed = 0;
 const extraFailures = [];
 
@@ -8983,6 +8983,60 @@ testExtra('435 工具结果行的 kind 闸门：无 kind / tool / tool-call 整�
   assert.notEqual(cmd[0].glyph, hit[0].glyph, 'command 与 tool-result 的 glyph 必须不同（否则两种 kind 无法从行上区分）');
   assert.strictEqual(cmd[0].isError, false, "kind:'command' 丢掉 isError（恒 false）");
   assert.equal(cmd[0].detail, '', "kind:'command' 丢掉 argsRaw（detail 取 node.command/message，不取 argsRaw）");
+});
+
+/* 436 第三份手抄表也要钉：scripts/audit-sort-keys.mjs 的 SORT_KEYS 必须与
+ *     SESSION_SORT_KEYS 逐字一致（**含顺序**）。
+ * 背景：排序键在仓库里有三份手抄表 —— index.js 的 SESSION_SORT_KEYS（权威源）、
+ * client.js 的下拉框键表、scripts/audit-sort-keys.mjs 的 SORT_KEYS。278 钉的是
+ * 「客户端 <-> index.js」、279 钉的是「下拉框 <-> 客户端」，**第三份谁都没钉**：
+ * v1.99.0 那次 bug 就是 audit 停在 17 键、其余两份 18 键，整套测试全绿，事后靠人读
+ * 文档才发现（docs/APPS.md 自己也写着「--self-test 不会替你比对这两份手抄表」）。
+ * 这条用例把第三份接进来：同样的漂移现在会直接变红，不必再靠人眼。
+ *
+ * 读法照 278（三份都是模块内 const，都没导出，源码文本是唯一真源），区别是 audit 的数组
+ * 是多行的带引号字面量，所以按字符扫一遍：跳过行注释与块注释、收集引号里的键名、
+ * 遇到收尾的 ] 就停 —— 不猜展开运算符，也不依赖缩进/换行格式。 */
+testExtra('436 audit 脚本的 SORT_KEYS 与 SESSION_SORT_KEYS 逐字一致（含顺序）', () => {
+  const auditSrc = fs.readFileSync(new URL('../scripts/audit-sort-keys.mjs', import.meta.url), 'utf8');
+  const start = auditSrc.search(/const SORT_KEYS = \[/);
+  assert.notStrictEqual(start, -1, 'scripts/audit-sort-keys.mjs 里找不到 SORT_KEYS 定义');
+  const auditKeys = [];
+  let index = auditSrc.indexOf('[', start) + 1;
+  assert.ok(index > 0, 'SORT_KEYS 的左方括号没找到');
+  while (index < auditSrc.length) {
+    const char = auditSrc[index];
+    if (char === ']') break;
+    if (char === '/' && auditSrc[index + 1] === '/') {
+      const end = auditSrc.indexOf('\n', index);
+      if (end < 0) break;
+      index = end + 1;
+      continue;
+    }
+    if (char === '/' && auditSrc[index + 1] === '*') {
+      const end = auditSrc.indexOf('*/', index + 2);
+      if (end < 0) break;
+      index = end + 2;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      const quote = char;
+      let end = index + 1;
+      let text = '';
+      while (end < auditSrc.length && auditSrc[end] !== quote) {
+        text += auditSrc[end];
+        end += 1;
+      }
+      auditKeys.push(text);
+      index = end + 1;
+      continue;
+    }
+    index += 1;
+  }
+  assert.ok(auditKeys.length > 0, 'SORT_KEYS 里一个键都没解析出来（数组写法变了？）');
+  assert.deepEqual(auditKeys, X.SESSION_SORT_KEYS,
+    '第三份手抄表与 SESSION_SORT_KEYS 不一致：audit [' + auditKeys.join(',')
+    + '] / 客户端 [' + X.SESSION_SORT_KEYS.join(',') + ']');
 });
 
 if (extraFailures.length) {

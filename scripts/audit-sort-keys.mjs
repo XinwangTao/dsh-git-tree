@@ -171,7 +171,14 @@ const TOP_DENSE_RATIO = 0.9
 const TIE_HIGH_SHARE = 0.5
 
 /** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 18 个键。
- *  v1.80.0 新增 llmRetries，插在 callGapCv 之前 —— 与 index.js 的顺序逐字保持一致。 */
+ *  v1.80.0 新增 llmRetries，插在 callGapCv 之前 —— 与 index.js 的顺序逐字保持一致。
+ *
+ * 这是**第三份手抄表**（另两份：index.js 的 SESSION_SORT_KEYS、client.js 的下拉框）。
+ * v1.99.0 它曾停在 17 键而其余两份是 18 键，当时整套测试全绿、靠人读文档才发现。
+ * 自 v1.101.0 起 **test/logic.mjs 的 436 会把本数组与 SESSION_SORT_KEYS 逐字比对（含顺序）**：
+ * 只改这里、不改 index.js（或反过来）会直接让 logic 变红，不必再靠人工核对。
+ * `--self-test` 仍然只用内联 fixture 跑本脚本自己的 18 条断言 —— 它读不到 index.js，
+ * 不替人做这份比对；那份比对在 logic 436 里。 */
 const SORT_KEYS = [
   'burn',
   'mtime',

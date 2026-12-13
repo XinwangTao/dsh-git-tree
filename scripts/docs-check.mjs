@@ -27,6 +27,9 @@
  *   8. 文档里的「N 个排序键」/「N 个键」/「N 键」（无「个」的写法也算）/「键数现为 N」/
  *      「键表 … N 键」必须等于 index.js 里 SESSION_SORT_KEYS 的真实条数。
  *      只 WARN：文档里有大量历史口径（「本节保留 v1.66.0 的说法」），写旧数字是对的。
+ *      8b 同类的**集合比对**：紧跟「排序键共 N 个：」的那串反引号键链（链长 >= 10 才算全量枚举）
+ *      必须与 SESSION_SORT_KEYS 是同一个键集合 —— 只比数字看不出「改名 / 删一个加一个 / 拼错」。
+ *      只比集合、不比顺序（换位置是排版）；同样只 WARN。
  *
  * ## 设计取舍：宁可少查一类，也不要假红
  * 本仓库有过「假红教人忽略闸门」的先例（见 README 的 CHANGELOG 闸门一段），所以：
@@ -741,6 +744,78 @@ if (SORT_KEY_COUNT !== null) {
       detail: [
         "该行出现的数量：" + claims.map((claim) => claim.value).join(" | "),
         "若这是历史口径（旧版本的键数，不是现状），忽略即可；本类只 WARN",
+      ],
+    });
+  });
+}
+
+/* ── 第 8 类的子判据：**键名集合比对**（只 WARN；并入第 8 类，不新开第 9 类）─────────────
+ *
+ * 为什么需要：上面那几条判据只**数数字**。把某个键改名（callGapCv -> callGapCV）、
+ * 删一个再加一个（总数仍是 18）、把键名大小写拼错 —— 数字一个都不错，第 8 类安静放行。
+ * 而 index.js 遇到未知 sort 会**静默回落 burn**（HTTP 200、无报错）：文档里多写一个
+ * 不存在的键，用户点了只会看到「什么都没发生」，**而文档正是这张词表唯一的对外权威**。
+ *
+ * 锚定规则（普查过，故意只认这一种写法）：只认「排序键共 N 个：」后面**紧跟**的那串
+ * 反引号键链（`burn` / `mtime` / …）。今天 README + docs/*.md 里命中 1 处
+ * （docs/APPS.md:425），229 条反引号键链里误命中 0 处。别的写法（键名散落在散文里、
+ * 多行表格）不猜 —— 猜就会假红，本文件的第一原则是「宁漏勿误」。
+ *
+ * 三个护栏：
+ *   1. **链长 >= 10 才算全量枚举**：只列 6 个常用键的子集（「18 个里 6 个」）不该被判成
+ *      漏了 12 个 —— 这个假红实测过；
+ *   2. **集合优先，顺序不管**：两个键换位置只是排版，不是缺陷，**不报**；
+ *   3. 真实键表复用上面的 sessionSortKeysOf(index.js)，不在这里再写一份解析器。
+ *
+ * 为什么只 WARN：与第 8 类同一条理由 —— 修法在文档，判 FAIL 会逼人先关闸门。
+ * 为什么可以长期留着：**它的历史命中是 0**。194 个提交里这张键表只变过 12 次、全是尾部追加；
+ * 92 个带锚定枚举的提交里文档不同步 6 次，那 6 次的**数字同时是错的**，第 8 类的数字判据
+ * 100% 抓到了 —— 也就是说这条集合判据到今天为止一次都没抓到过东西。
+ * 留着它是因为「猜错的键会让用户看见一个点不动的选项」，不是因为「它抓到过」；
+ * 后人别把它当成从实战里长出来的判据（同 §84「闸门看不见它自己」的自我记录）。
+ */
+const SORT_KEY_CHAIN_ANCHOR_RE = /排序键共\s*[*_~]{0,4}\s*(\d+)\s*个[*_~]{0,4}\s*[:：]/;
+const SORT_KEY_CHAIN_MIN = 10;
+
+/** 取「：」后面那串 `键` / `键` / … 的键名；遇到不是反引号简单标识符或分隔符就停。 */
+function sortKeyChainOf(text) {
+  const keys = [];
+  let index = 0;
+  for (;;) {
+    const item = /^[\s\u3000]*`([A-Za-z][A-Za-z0-9_]*)`\s*/.exec(text.slice(index));
+    if (!item) break;
+    keys.push(item[1]);
+    index += item[0].length;
+    const separator = /^[\/／、]\s*/.exec(text.slice(index));
+    if (!separator) break;
+    index += separator[0].length;
+  }
+  return keys;
+}
+
+if (SESSION_SORT_KEYS_ACTUAL) {
+  eachLine((rel, lineNo, line) => {
+    const anchor = SORT_KEY_CHAIN_ANCHOR_RE.exec(line);
+    if (!anchor) return; // 不是「排序键共 N 个：」的全量枚举写法，不归这条判据管
+    if (STORAGE_LITERAL_RE.test(line)) return; // 隐私段的 localStorage 键链，同上面那道门
+    const chain = sortKeyChainOf(line.slice(anchor.index + anchor[0].length));
+    if (chain.length < SORT_KEY_CHAIN_MIN) return; // 子集枚举，不是全量，见护栏 1
+    const documented = new Set(chain);
+    const actual = new Set(SESSION_SORT_KEYS_ACTUAL);
+    const missing = SESSION_SORT_KEYS_ACTUAL.filter((key) => !documented.has(key));
+    const extra = chain.filter((key) => !actual.has(key));
+    if (missing.length === 0 && extra.length === 0) return; // 集合一致；顺序不同不算问题（护栏 2）
+    warns.push({
+      section: 8,
+      file: rel,
+      line: lineNo,
+      msg: "文档枚举的键集合与 index.js 的 SESSION_SORT_KEYS 不一致"
+        + (missing.length ? "（缺 " + missing.join(" / ") + "）" : "")
+        + (extra.length ? "（多 " + extra.join(" / ") + "）" : ""),
+      detail: [
+        "文档枚举 " + chain.length + " 个：" + chain.join(" / "),
+        "代码实际 " + SESSION_SORT_KEYS_ACTUAL.length + " 个：" + SESSION_SORT_KEYS_ACTUAL.join(" / "),
+        "键名对不上时，用户点那个 sort 会静默回落 burn（HTTP 200、无报错）；本类只 WARN",
       ],
     });
   });
