@@ -145,6 +145,8 @@
  *   node scripts/audit-sort-keys.mjs --limit 50   只看前 50 个
  *   node scripts/audit-sort-keys.mjs --lens both  两个口径都算（collinear 取任一超标），逐口径打印
  *   node scripts/audit-sort-keys.mjs --lens full  只跑全量口径（全部会话；慢）
+ *   node scripts/audit-sort-keys.mjs --reliability           分半信度表（默认 200 个会话；稀疏键用 --limit 600）
+ *   node scripts/audit-sort-keys.mjs --reliability --json    分半信度的机器可读输出
  *   node scripts/audit-sort-keys.mjs --json       机器可读（合法 JSON，不含表格）
  *   node scripts/audit-sort-keys.mjs --self-test  用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
  *   node scripts/audit-sort-keys.mjs --help
@@ -156,10 +158,14 @@
  * 不写会话目录、不联网。
  */
 
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Writable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import process from 'node:process'
+import * as zlib from 'node:zlib'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = dirname(HERE)
@@ -1167,6 +1173,419 @@ function lensVerdictCounts(perLens) {
   return out
 }
 
+/* ---------- 分半信度（--reliability）：一个键自己的两个半场对不对得上 ---------- */
+
+/*
+ * 为什么要有这一段：G1–G5 与双口径全部在问「这个键与别的键 / 与分母是什么关系」，
+ * 没有一条问「这个键测的是会话的属性，还是事件的噪声」。代价已经付过一次 —— 判据写在
+ * SESSION_SORT_KEYS 的注释里：shellFailRate 的双口径 max|rho| 是 0.4330 / 0.2395，
+ * 比很多已上线的键还干净，但把每个会话的 shell 结果按到达顺序劈成两半、两半各算一个失败率，
+ * 620 个会话上的 Spearman 只有 0.1011 —— 排序出来的是噪声，所以它没进表。
+ * 同一套检验下 readLinesMed 是 0.6135（517 个会话）：一个能复现，一个不能。
+ * 那个判断只活在 CHANGELOG 里，没有脚本、没有断言 —— 这一段把它变成可复跑的测量。
+ *
+ * 算法（三件事都定死在这里，改这里就等于改判据）：
+ *  1) **怎么切**：按事件**到达顺序**（会话文件的行序 = 时间序）对半切 ——
+ *     前半 = 前 floor(n/2) 条非空行，后半 = 剩下 ⌈n/2⌉ 条；奇数条多出来的那条**固定落在后半**。
+ *     为什么不按时间中位数切：会话中间有大段空闲（等人、等后台任务），按时间切常切出
+ *     「前半 1 条 / 后半 400 条」，那不是两个可比的观测。
+ *  2) **每半太短怎么办**：每半至少 RELIABILITY_MIN_HALF 条事件（即会话至少 8 条），
+ *     不够的整条会话跳过。只有 1~3 条事件的半场，比率只能取 0 / 0.5 / 1，
+ *     量到的是「刀切在哪」，不是键。
+ *  3) **相关系数**：tie-aware **Spearman**（并列取平均秩），null 成对剔除（任一半没量到就丢这一对）。
+ *     为什么是秩相关而不是 Pearson：这些键的用途是**排序**，用户看到的是列表；比值类键的取值
+ *     大量并列（0、0.5、1），Pearson 会被并列堆出的尖峰带偏。与仓库其它判据用同一种相关，
+ *     数字之间才能互相比。
+ *
+ * 两半的指标由**生产的同一段代码**算：把两半各写成一个临时 .jsonl，交给 index.js 的
+ * enrichSessions（内部就是 measureSession）去量。**不在这里重抄 26 个公式** —— 抄一遍
+ * 就等于从那一刻起有了第二份实现，下一次改口径必然漂。代价是每半多一次读盘 + 一次解析。
+ *
+ * **哪些键不适用**（逐条写进表里，不是「没测」）：
+ *  · 外部量（mtime / bytes）：两半共享同一个文件 stat，根本没有两个值可相关；
+ *  · 计数 / 求和（records / compactions / toolCalls / llmRetries / jobDurationMs）：
+ *    半场值是 extent，两半同时被会话长度支配（h1 + h2 = n），高相关是**算术恒等式**不是信度。
+ *    records 最假：按序号对半切后 h1 ≡ ⌊n/2⌋、h2 ≡ ⌈n/2⌉，两列的秩相关只反映 n。
+ *    → 这类键**照样测、照样打印那个数**，但判 inapplicable —— 让下一个人一眼看见
+ *      「假高」（0.99）长什么样，而不是以为它真过了。
+ *  · 全队列归一化分（burn）：分母是这批会话三项各自的最大值，半场的分母是另一批最大值 ——
+ *    两半不是同一把尺，且 burnMap 不外露，这里不重算第二个版本。
+ *  · 跨切点的配对（stepMedianMs / toolLatencyMedianMs / callsPerTurn / jobDurationMs）：
+ *    每半各丢约 1 对 start/end。对强度指标（中位数）影响可忽略；计数类本来就不适用。
+ */
+
+/** 每半至少 4 条事件（会话至少 8 条）：更短的半场里比率只可能取 0 / 0.5 / 1。 */
+const RELIABILITY_MIN_HALF = 4
+/* 分半信度的两条线。**与 check-metric-candidates.mjs 的 G6_MIN_RELIABILITY /
+ * G6_REJECT_RELIABILITY 必须是同一个数**：测量在这里，判定在那里；两处各写一个数，
+ * 等于给自己留了一个可以悄悄放宽的口子。
+ *
+ * 位置由实测分布定，不是按「看起来合理」取的整数。本版实测（`--reliability --limit 600`，
+ * 599 个成对会话，17 个可测键）：
+ *   -0.3992  userMessageShare      0.2154  resultCharsPerCall     0.4875  streamP90Ms
+ *   -0.1986  callDensityTrend      0.2479  outputInputRatio       0.5004  streamElsPerMsg
+ *    0.1774  toolFailRatio         0.3078  argsCharsPerCall       0.5321  callGapCv
+ *    0.3184  tokenInputPerEvent    0.5376  stepMedianMs
+ *    0.3777  toolEvenness          0.6474  toolLatencyMedianMs
+ *    0.4755  reasoningShare        0.6963  readLinesMed
+ *                                  0.7293  pressure
+ *                                  0.8011  eventsPerCall
+ * 两条线各自落在**空档**里：
+ *   0.30 在 0.2479 与 0.3078 之间（两侧余量 0.052 / 0.008）；
+ *   0.50 在 0.4875 与 0.5004 之间（空档只有 0.013，压线的 streamElsPerMsg 0.5004 确实是边界键；
+ *        想要更宽的空档只能把线上移到 0.55 —— 0.5376~0.6474 宽 0.11，代价是 callGapCv /
+ *        stepMedianMs 也落进观察带。判据的意义没有变，所以不为了整洁挪线）。
+ * 历史锚点（两边都留了 ≥ 0.08 的余量，这就是「线为什么不能更严 / 更松」的直接证据）：
+ *   shellFailRate  0.2205（本版 202 对）/ 0.1011（CHANGELOG 记的 620 会话）→ 必须 reject；
+ *   readLinesMed   0.6963（本版 119 对）/ 0.6135（CHANGELOG 记的 517 会话）→ 必须 pass。
+ * 任何「不驳回 shellFailRate 那一档」的线（>= 0.23 都不行）都不合格；任何把 readLinesMed
+ * 判成噪声的线（> 0.61）也不合格。0.50 / 0.30 是唯一同时满足两边且各自站在空档上的组合。
+ * ⚠️ 同一台机器两次运行在第 3~4 位小数上会抖（窗口随新会话移动）：实测 toolFailRatio 0.1774 / 0.1831、
+ *    argsCharsPerCall 0.3078 / 0.3171。**线与空档的关保持不变** —— 所以判据挂在档位边界上，
+ *    不挂在「某个具体数字」上。 */
+const RELIABILITY_PASS = 0.5
+const RELIABILITY_REJECT = 0.3
+/** 成对会话少于 30 个时只报数、判 n/a —— **样本不足不是低信度**，不能拿 8 对算出一个 0.1 去定罪。 */
+const RELIABILITY_MIN_PAIRS = 30
+/** 一个会话两半的测量预算（毫秒）。与 index.js 的 8 秒窗口同量级：整条会话能在这个预算里量完，
+ *  两半各自只会更小。超预算的半场 statsReady=false → 这一对剔除，不猜。 */
+const RELIABILITY_HALF_BUDGET_MS = 8000
+/** zstd 帧魔数：与会话文件同一种格式（index.js 的 ZSTD_MAGIC）。
+ *  多帧文件必须逐帧解 —— zstdDecompressSync 只吃第一帧（30MB 只出 248 字节）。 */
+const RELIABILITY_ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+/** Node < 22.15 没有 zstd：本机测不了信度，**明说**，不退回一个空表冒充「都通过」。 */
+const reliabilityZstd = typeof zlib.zstdDecompressSync === 'function' ? zlib.zstdDecompressSync : null
+
+/** 分半信度的**锚点行**：不在 SORT_KEYS 里，但每次都要测 —— 它们是这条判据的历史校准点。
+ *  shellFailRate：SESSION_SORT_KEYS 的注释记着「620 个会话上 0.1011，所以不进表」。
+ *  这个数以前只活在 CHANGELOG 里；把它每次一起测出来，算法一旦漂就能立刻看见，
+ *  而不是等下一个人再拿 CHANGELOG 的数字来对。它不参与「可测键分布」的统计。 */
+const RELIABILITY_ANCHOR_KEYS = ['shellFailRate']
+
+/** 键 -> [适用范围, 理由]。只有 intensive 能用分半信度判；其余三档逐条写明为什么不用。 */
+const RELIABILITY_SCOPE = {
+  burn: ['cohort', '全队列归一化分：分母是这批会话三项各自的最大值，半场的分母是另一批最大值 —— 两半不是同一把尺；且 burnMap 不外露，这里不重算第二份实现'],
+  mtime: ['external', '纯外部量（文件 mtime）：两半共享同一个 stat，没有两个值可相关'],
+  bytes: ['external', '纯外部量（文件字节数）：同上'],
+  records: ['extensive', '计数：按序号对半切后 h1 ≡ ⌊n/2⌋、h2 ≡ ⌈n/2⌉，秩相关只反映 n —— 下面那个「假高」就是这个机制'],
+  compactions: ['extensive', '计数：两半同时被会话长度支配（h1 + h2 = n），高相关是算术恒等式'],
+  toolCalls: ['extensive', '计数：同上'],
+  llmRetries: ['extensive', '计数：同上（且多数会话是 0，两半的 0 天然一致）'],
+  jobDurationMs: ['extensive', '时长之和：半场值是这半场的总和，同样受会话长度支配'],
+}
+
+/** 临时抬扫盘窗口跑一次（只给 --reliability 取更多 id 用）：跑完原样还原，
+ *  与 withFullLensEnv 同一条纪律 —— 环境残留会让后续路径吃到抬高的窗口。 */
+async function withScanWindow(limit, fn) {
+  const prev = process.env.GITTREE_SESSIONS_LIMIT
+  process.env.GITTREE_SESSIONS_LIMIT = String(limit)
+  try {
+    return await fn()
+  } finally {
+    if (prev === undefined) delete process.env.GITTREE_SESSIONS_LIMIT
+    else process.env.GITTREE_SESSIONS_LIMIT = prev
+  }
+}
+
+/** 一个键的适用范围。没登记的键默认 intensive（半场值是可比的强度量）。 */
+function reliabilityScopeOf(key) {
+  const entry = RELIABILITY_SCOPE[key]
+  return entry === undefined ? ['intensive', null] : entry
+}
+
+/** 半场值：多数键直接读 measureSession 交出来的字段；pressure 是 publicSession 里算的比率
+ *  （measureSession 不发它），这里调生产那一个 pressureOf，公式仍然只有一份。 */
+function reliabilityValueOf(measured, key, mod) {
+  if (key === 'pressure') return mod.pressureOf(measured)
+  return numeric(measured[key])
+}
+
+/**
+ * 把一个会话的所有行读出来（多帧 zstd 逐帧解，纯 .jsonl 直读）。
+ * 与 index.js 的 readSessionLines 是同一套帧切法；不导出那个函数是因为 index.js 只允许**加**
+ * 纯函数、不许动现有代码。ZSTD_MAGIC 是格式常量，不是口径 —— 这里不复制任何口径。
+ * 返回 { lines } / { lines, timedOut: true } / { lines, degraded: true }（本机解不动）。
+ */
+async function readLinesForSplit(files, deadline) {
+  const lines = []
+  const collect = (text) => {
+    for (const part of text.split('\n')) if (part.trim()) lines.push(part)
+  }
+  for (const file of files) {
+    if (Date.now() > deadline) return { lines, timedOut: true }
+    if (file.zstd) {
+      if (!reliabilityZstd) return { lines, degraded: true }
+      let buffer
+      try {
+        buffer = await readFile(file.path)
+      } catch {
+        continue
+      }
+      const starts = []
+      for (let at = buffer.indexOf(RELIABILITY_ZSTD_MAGIC, 0); at >= 0; at = buffer.indexOf(RELIABILITY_ZSTD_MAGIC, at + 4)) {
+        starts.push(at)
+      }
+      if (!starts.length) continue
+      let index = 0
+      while (index < starts.length) {
+        if (Date.now() > deadline) return { lines, timedOut: true }
+        const start = starts[index]
+        let end = index
+        let text = null
+        while (end < starts.length) {
+          const stop = end + 1 < starts.length ? starts[end + 1] : buffer.length
+          try {
+            text = reliabilityZstd(buffer.subarray(start, stop)).toString('utf8')
+            break
+          } catch {
+            end += 1
+          }
+        }
+        // 一个解不开的帧 = 这份数据不完整：如实降级，绝不当成「这半已经读完」。
+        if (text === null) return { lines, degraded: true }
+        collect(text)
+        index = end + 1
+      }
+    } else {
+      let text
+      try {
+        text = await readFile(file.path, 'utf8')
+      } catch {
+        continue
+      }
+      collect(text)
+    }
+  }
+  return { lines }
+}
+
+/** 对半切：前 floor(n/2) 条 / 剩下 ⌈n/2⌉ 条。不够两半各 RELIABILITY_MIN_HALF 条 → null（整条跳过）。 */
+function splitHalves(lines) {
+  const n = lines.length
+  if (n < RELIABILITY_MIN_HALF * 2) return null
+  const cut = Math.floor(n / 2)
+  return [lines.slice(0, cut), lines.slice(cut)]
+}
+
+/** 量一个会话的两半：写成两个临时 .jsonl，交给生产的 enrichSessions 去算 26 个字段。
+ *  临时目录整个删掉（哪怕中途抛错），不在盘上留残余。 */
+async function measureHalves(halves, mod) {
+  const dir = mkdtempSync(join(tmpdir(), 'gt-reliability-'))
+  try {
+    const rows = halves.map((lines, i) => {
+      const path = join(dir, 'half' + (i + 1) + '.jsonl')
+      writeFileSync(path, lines.join('\n') + '\n', 'utf8')
+      /* zstd:false + 明文 .jsonl：走的正是生产里「未压缩会话」那一条路径，
+       * 连 readFiles 的语义都对得上（两半各读到 1 个文件 → null/0 的分工与生产一致）。 */
+      return { id: 'half' + (i + 1), files: [{ path, size: 0, mtime: 0, zstd: false }] }
+    })
+    await mod.enrichSessions(rows, RELIABILITY_HALF_BUDGET_MS)
+    return rows
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 27 个键的分半信度普查。返回 { sampleSize, used, skipped, keys }，keys 里每行：
+ * { key, kind, applicable, reliability, pearson, pairs, why }。
+ * 只读：扫盘 + 读会话 + 写自己创建的临时目录，不碰会话目录、不联网、不改任何会话文件。
+ */
+async function reliabilitySurvey(options) {
+  const mod = await import(pathToFileURL(join(REPO, 'index.js')).href)
+  if (typeof mod.enrichSessions !== 'function' || typeof mod.findSessionById !== 'function' || typeof mod.pressureOf !== 'function') {
+    throw new Error('index.js 没有导出 enrichSessions / findSessionById / pressureOf，无法测量分半信度')
+  }
+  if (!reliabilityZstd) {
+    const err = new Error('本机 Node 没有 zlib.zstdDecompressSync（需要 >= 22.15）：多帧 .zstd 会话读不出来，' +
+      '分半信度**测不了**。这是「测不了」，不是「都通过」。')
+    err.untestable = true
+    throw err
+  }
+  const root = mod.sessionsRoot()
+  /* 大于 DEFAULT_LIMIT 的样本要抬窗口上限才拿得到（/sessions 的行数上限是 max(200, 窗口)）：
+   * 只抬窗口不抬预算也是白抬，预算沿用默认（这一步只要 id，统计没量完不影响名单）。 */
+  const window = options.limit > DEFAULT_LIMIT
+    ? await withScanWindow(options.limit, () => fetchSessions(options.limit))
+    : await fetchSessions(options.limit)
+  const ids = window.samples.map((s) => s.id).filter((id) => typeof id === 'string' && id)
+  const skipped = { missing: 0, short: 0, timeout: 0, unmeasured: 0, degraded: 0 }
+  const pairs = []
+  for (const id of ids) {
+    const found = mod.findSessionById(root, id)
+    if (!found || !Array.isArray(found.files) || found.files.length === 0) { skipped.missing += 1; continue }
+    /* 解压预算与生产同量级：读一趟是为了切两半，不是要重算整条会话；两半的测量另有各一份预算。 */
+    const read = await readLinesForSplit(found.files, Date.now() + RELIABILITY_HALF_BUDGET_MS)
+    if (read.degraded) { skipped.degraded += 1; continue }
+    if (read.timedOut) { skipped.timeout += 1; continue }
+    const halves = splitHalves(read.lines)
+    if (halves === null) { skipped.short += 1; continue }
+    const measured = await measureHalves(halves, mod)
+    if (!measured.every((row) => row.statsReady)) { skipped.unmeasured += 1; continue }
+    pairs.push({ id, n: read.lines.length, halves: measured })
+  }
+  const keys = [...SORT_KEYS, ...RELIABILITY_ANCHOR_KEYS].map((key) => {
+    const [kind, why] = reliabilityScopeOf(key)
+    const xs = []
+    const ys = []
+    for (const pair of pairs) {
+      const a = reliabilityValueOf(pair.halves[0], key, mod)
+      const b = reliabilityValueOf(pair.halves[1], key, mod)
+      if (a === null || b === null) continue
+      xs.push(a)
+      ys.push(b)
+    }
+    const rho = spearman(xs, ys)
+    const r = pearson(xs, ys)
+    const enough = xs.length >= RELIABILITY_MIN_PAIRS
+    let verdict
+    if (kind !== 'intensive') verdict = 'inapplicable'
+    else if (rho === null) verdict = 'n/a'
+    else if (!enough) verdict = 'n/a'
+    else if (rho >= RELIABILITY_PASS) verdict = 'pass'
+    else if (rho < RELIABILITY_REJECT) verdict = 'reject'
+    else verdict = 'observe'
+    return {
+      key,
+      kind,
+      anchor: RELIABILITY_ANCHOR_KEYS.includes(key),
+      applicable: kind === 'intensive',
+      verdict,
+      reliability: rho,
+      pearson: r,
+      pairs: xs.length,
+      enough,
+      why: why === null
+        ? (rho === null
+          ? '两半都不为空的会话不足 ' + MIN_PAIRED + ' 对，或某一半没有方差 —— 算不出相关'
+          : (enough ? null : '成对会话 ' + xs.length + ' 个 < ' + RELIABILITY_MIN_PAIRS + '：样本不足，不判（不足 ≠ 低信度）'))
+        : why,
+    }
+  })
+  return {
+    root,
+    sampleSize: ids.length,
+    windowTotal: window.total,
+    used: pairs.length,
+    skipped,
+    keys,
+  }
+}
+
+
+const RELIABILITY_VERDICT_WORD = {
+  pass: 'pass', observe: 'observe', reject: 'reject', 'n/a': 'n/a', inapplicable: 'inapplicable',
+}
+
+function fmtRhoOrDash(v) { return v === null ? 'n/a' : v.toFixed(4) }
+
+/** 打印分半信度表。行序：可测键按信度升序（最该担心的排前面），不适用键排最后按名字。 */
+function printReliability(survey) {
+  /* 锚点行（shellFailRate 这类历史校准点）单独一块：它们不是排序键，不参与「可测键分布」的统计，
+   * 但每次都要打印 —— 算法一旦漂，那个历史数字就是最先变的一个。 */
+  const anchors = survey.keys.filter((row) => row.anchor === true)
+  const applicable = survey.keys.filter((row) => row.applicable && row.anchor !== true)
+  const inapplicable = survey.keys.filter((row) => !row.applicable)
+  const measured = applicable.filter((row) => row.reliability !== null && row.pairs >= RELIABILITY_MIN_PAIRS)
+  const ordered = applicable.slice().sort((a, b) => (
+    (a.reliability === null ? 2 : 0) - (b.reliability === null ? 2 : 0)
+    || (a.reliability === null ? 0 : a.reliability) - (b.reliability === null ? 0 : b.reliability)
+    || a.key.localeCompare(b.key)
+  )).concat(anchors.slice().sort((a, b) => a.key.localeCompare(b.key)))
+    .concat(inapplicable.slice().sort((a, b) => a.key.localeCompare(b.key)))
+  const head = ['键', '半场类型', '信度', 'Pearson', '成对', '判定']
+  const body = ordered.map((row) => [
+    row.key,
+    row.kind,
+    fmtRhoOrDash(row.reliability),
+    fmtRhoOrDash(row.pearson),
+    String(row.pairs),
+    RELIABILITY_VERDICT_WORD[row.verdict] || row.verdict,
+  ])
+  const widths = head.map((h, i) => Math.max(h.length, ...body.map((r) => r[i].length)))
+  const line = (cells) => '  ' + cells.map((c, i) => (i === 0 ? c.padEnd(widths[i]) : c.padStart(widths[i]))).join('  ')
+  console.log('')
+  console.log('分半信度（--reliability）：把一个键自己的前半 / 后半相关起来 —— 高 = 会话属性，低 = 事件噪声')
+  console.log('  样本 ' + survey.sampleSize + ' 个生产窗口会话（root=' + survey.root + '，total=' + survey.windowTotal +
+    '）| 参与成对 ' + survey.used + ' 个')
+  console.log('  跳过：事件太短 ' + survey.skipped.short + ' / 超预算 ' + survey.skipped.timeout +
+    ' / 没量到 ' + survey.skipped.unmeasured + ' / 会话定位不到 ' + survey.skipped.missing +
+    ' / 解压降级 ' + survey.skipped.degraded)
+  console.log('  切法：按事件到达顺序对半切（前半 ⌊n/2⌋ 条、后半 ⌈n/2⌉ 条），奇数条多出来的那条固定落在后半；' +
+    '每半至少 ' + RELIABILITY_MIN_HALF + ' 条事件，不够的会话整条跳过')
+  console.log('  两半的指标由生产的 measureSession 算（两半各写一个临时 .jsonl 交给 enrichSessions），不重抄公式')
+  console.log('  相关：tie-aware Spearman，null 成对剔除；成对会话 < ' + RELIABILITY_MIN_PAIRS +
+    ' 判 n/a（样本不足 ≠ 低信度）；>= ' + RELIABILITY_PASS + ' pass / < ' + RELIABILITY_REJECT + ' reject / 中间 observe')
+  console.log('')
+  console.log(line(head))
+  console.log('  ' + widths.map((w) => '─'.repeat(w)).join('  '))
+  for (const cells of body) console.log(line(cells))
+  console.log('')
+  if (measured.length > 0) {
+    const values = measured.map((row) => row.reliability).sort((a, b) => a - b)
+    const median = values.length % 2 === 1
+      ? values[(values.length - 1) / 2]
+      : (values[values.length / 2 - 1] + values[values.length / 2]) / 2
+    const low = measured.filter((row) => row.reliability < RELIABILITY_REJECT)
+    const mid = measured.filter((row) => row.reliability >= RELIABILITY_REJECT && row.reliability < RELIABILITY_PASS)
+    const high = measured.filter((row) => row.reliability >= RELIABILITY_PASS)
+    const label = (list) => (list.length === 0 ? '无' : list.map((row) => row.key + ' ' + row.reliability.toFixed(4)).join('、'))
+    console.log('  分布（' + measured.length + ' 个可测键）：最低 ' + values[0].toFixed(4) + '（' +
+      measured.find((row) => row.reliability === values[0]).key + '）/ 中位 ' + median.toFixed(4) +
+      ' / 最高 ' + values[values.length - 1].toFixed(4) + '（' +
+      measured.find((row) => row.reliability === values[values.length - 1]).key + '）')
+    console.log('    < ' + RELIABILITY_REJECT + '（' + low.length + ' 个，事件噪声）：' + label(low))
+    console.log('    ' + RELIABILITY_REJECT + ' ~ ' + RELIABILITY_PASS + '（' + mid.length + ' 个，观察带）：' + label(mid))
+    console.log('    >= ' + RELIABILITY_PASS + '（' + high.length + ' 个，会话属性）：' + label(high))
+  } else {
+    console.log('  ⚠ 没有一个键凑够 ' + RELIABILITY_MIN_PAIRS + ' 对：这份样本测不出信度（测不了，不是通过）')
+  }
+  const nulls = applicable.filter((row) => row.reliability === null)
+  if (nulls.length > 0) {
+    console.log('  算不出相关（' + nulls.length + ' 个）：' + nulls.map((row) => row.key + '（' + row.pairs + ' 对）').join('、'))
+  }
+  if (anchors.length > 0) {
+    console.log('')
+    console.log('  锚点行（不在排序键里、但每次一起测）：' + anchors.map((row) => row.key + ' ' +
+      (row.reliability === null ? 'n/a' : row.reliability.toFixed(4)) + '（成对 ' + row.pairs + '）').join('、') +
+      '　—— shellFailRate 这一档（≈0.10）就是「不进表」的那一条判据；每次重测它，算法漂了立刻看得见')
+  }
+  if (inapplicable.length > 0) {
+    console.log('')
+    console.log('  分半信度**不适用**（' + inapplicable.length + ' 个）—— 逐条理由：')
+    for (const row of inapplicable) {
+      console.log('    ' + row.key.padEnd(20) + row.kind.padEnd(11) + (row.reliability === null ? '参考值 n/a' : '参考值 ' + row.reliability.toFixed(4) + '（假高，别读成信度）') + '　' + row.why)
+    }
+  }
+  console.log('')
+}
+
+/** --reliability --json 的机器可读载荷。字段是**新加的一层**：默认（不带 --reliability）的 JSON 一个字都不变。 */
+function reliabilityPayload(survey) {
+  return {
+    ok: true,
+    mode: 'reliability',
+    generatedAt: new Date().toISOString(),
+    sample: {
+      sessions: survey.sampleSize,
+      root: survey.root,
+      total: survey.windowTotal,
+      used: survey.used,
+      skipped: survey.skipped,
+    },
+    criteria: {
+      minHalfEvents: RELIABILITY_MIN_HALF,
+      minPairs: RELIABILITY_MIN_PAIRS,
+      pass: RELIABILITY_PASS,
+      reject: RELIABILITY_REJECT,
+      split: '按事件到达顺序对半切：前半 ⌊n/2⌋ 条、后半 ⌈n/2⌉ 条（奇数条多的落后半）',
+      correlation: 'tie-aware Spearman，null 成对剔除',
+      halfValues: '两半各写一个临时 .jsonl，交给 index.js 的 enrichSessions（= measureSession）测量，不重抄公式',
+    },
+    keys: survey.keys,
+  }
+}
+
 /* ---------- self-test：内联 fixture，18 条断言 ---------- */
 
 /** 用「键 -> 一列值」的列式 fixture 造样本行；行长 = 最长那一列（旧的 8 条断言用 10 行，新加的 3 条用 20 行）。 */
@@ -1488,6 +1907,11 @@ function usage() {
                  both 时 collinear = **任一**口径 max|rho| > ${COLLINEAR_MAX_RHO}，逐口径的 max|rho| 与 n 都会打印
   --lens-budget-ms <n>  全量口径的解压预算毫秒（默认 ${FULL_LENS_BUDGET_MS}）
   --json         输出 JSON（合法 JSON，不含表格）
+  --reliability  测 ${SORT_KEYS.length} 个键的**分半信度**：把一个会话的事件按到达顺序对半切，两半各算一遍
+                 同一个键，再对足够多的会话求两半的秩相关 —— 高 = 这个键量的是会话属性，
+                 低 = 量的是事件噪声（shellFailRate 0.1011 就是这一档，见 SESSION_SORT_KEYS 的注释）。
+                 读真实会话文件（--limit 个生产窗口会话），每半的指标由生产的 measureSession 算。
+                 不加这个参数时输出与历史逐字节一致。
   --self-test    用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
   --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 24 个键各排一次，约 40 秒）
   --help         显示本说明
@@ -1546,6 +1970,10 @@ function parseArgs(argv) {
     selfTest: false,
     help: false,
     skipOverlap: false,
+    /* 分半信度模式（--reliability）：只测「这个键自己两半对不对得上」，与另外三道判据无关，
+     * 所以默认关闭 —— 不加这个参数时本脚本的输出与历史逐字节一致。 */
+    reliability: false,
+    lensGiven: false,
     /* 默认仍是单口径 window：不加 --lens 时输出与历史逐字一致（既有断言与历次普查数字的
      * 可比性靠这一条 —— 默认口径一改，以前每一次 collinear 结论都得重读）。 */
     lens: LENS_WINDOW,
@@ -1557,7 +1985,9 @@ function parseArgs(argv) {
     if (arg === '--self-test') { options.selfTest = true; continue }
     if (arg === '--help' || arg === '-h') { options.help = true; continue }
     if (arg === '--skip-overlap') { options.skipOverlap = true; continue }
+    if (arg === '--reliability') { options.reliability = true; continue }
     if (arg === '--lens') {
+      options.lensGiven = true;
       const raw = argv[i + 1]
       if (raw === 'both') options.lens = 'both'
       else if (raw === LENS_WINDOW || raw === LENS_FULL) options.lens = raw
@@ -1583,11 +2013,27 @@ function parseArgs(argv) {
       if (raw === undefined || !Number.isInteger(value) || value <= 0) {
         return { error: '--limit 需要一个正整数（拿到 ' + JSON.stringify(raw) + '）' }
       }
-      options.limit = Math.min(value, DEFAULT_LIMIT)
+      /* 普查口径：与 Host 的 SESSIONS_LIMIT 一致，封顶 DEFAULT_LIMIT。
+       * --reliability 例外：信度是**测量**，稀疏键（readLinesMed / toolEvenness / shellFailRate）
+       * 只有几十个会话两半都有观测，200 个样本凑不够 30 对就判不了 —— 那时允许往上抬。
+       * 这里只记原值，封不封顶在循环结束后按 options.reliability 决定（参数顺序不影响语义）。 */
+      options.limitRaw = value
+      options.limit = options.reliability ? value : Math.min(value, DEFAULT_LIMIT)
       i += 1
       continue
     }
     return { error: '未知参数：' + arg }
+  }
+  /* --reliability 测的是「这个键自己两半对不对得上」，与「数了谁」无关：它固定按生产窗口样本
+   * （--limit）测，不切口径。同时传 --lens 是有歧义的（读者会以为表里两个口径各一个数），
+   * 所以直接拒绝，而不是静默忽略一个用户明确写出来的参数。 */
+  /* 参数顺序不该改语义：--limit 写在 --reliability 前面时，上面按当时的 reliability 值封了顶。
+   * 结束时统一重算一次（没给 --limit 就没有 limitRaw，保持默认）。 */
+  if (options.limitRaw !== undefined) {
+    options.limit = options.reliability ? options.limitRaw : Math.min(options.limitRaw, DEFAULT_LIMIT)
+  }
+  if (options.reliability && options.lensGiven) {
+    return { error: '--reliability 与 --lens 不能同时用：分半信度固定按生产窗口（--limit）样本测，没有逐口径版本' }
   }
   return { options }
 }
@@ -1608,6 +2054,23 @@ async function main() {
   }
   if (options.selfTest) {
     process.exit(runSelfTest() ? 0 : 1)
+  }
+  /* 分半信度是**独立的一次测量**（读会话文件、写临时 .jsonl），与下面的普查/双口径互不影响：
+   * 不走那两条路径，也就不可能改变它们任何一行的输出。 */
+  if (options.reliability) {
+    let survey
+    try {
+      survey = await reliabilitySurvey(options)
+    } catch (error) {
+      console.error('分半信度测不了：' + (error instanceof Error ? error.message : String(error)))
+      process.exit(2)
+    }
+    if (options.json) {
+      console.log(JSON.stringify(reliabilityPayload(survey), null, 2))
+      process.exit(0)
+    }
+    printReliability(survey)
+    process.exit(0)
   }
 
   const dual = options.lens === 'both'

@@ -2,6 +2,74 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.109.0] - 2026-12-13
+
+**这一版把上一版的一次性判断变成机制：候选校验加第 6 道闸门 G6 —— 分半信度。** 上一版用「分半信度只有 0.1011」拒掉了 `shellFailRate`，那个判断是对的，但它只活在 CHANGELOG 里：下一版谁再提一个指标，双口径 rho 过了就会进表，**没有任何机制会问「它稳吗」**。G6 就是那个机制 —— 把一个会话的事件按到达顺序切成前后两半，两半各算一遍同一个键，再对足够多的会话求这两列的秩相关。相关高 = 测的是「会话的属性」（前后一致），相关低 = 测的是「事件噪声」（前后无关，排序等于抛硬币）。测量放在 `audit-sort-keys --reliability`（读真实会话），判定放在 `check-metric-candidates`（查候选输入），两处阈值写成同一对数并在两边注释里互相点名；同时给 8 个「分半信度不适用」的键逐条写上机制性理由，而不是一句「测不了」。
+
+### Added
+
+- **G6（分半信度）进 `check-metric-candidates.mjs`。** 前五道门槛全在问「关系」（取值数 / 与已发布指标 / 与分母 / 零的成因 / 跨子样本），没有一条问「这个键自己稳不稳」。候选的 `reliability` 认三种形状：数字（两半的 Spearman）、`{ rho, pairs }`（额外声明成对会话数）、`"inapplicable"`（必须同时给 `reliabilityWhy`）。三档 + 三种特殊结论：
+
+  ```
+  >= 0.50            PASS          半场排序基本能复现（会话属性）
+  0.30 ~ 0.50        observe       观察带：不否决，也不当它是会话属性
+  <  0.30            REJECT        两半对不上（事件噪声）
+  声明 inapplicable  inapplicable  外部量 / 计数 / 全队列归一化分（必须带理由）
+  pairs < 30         insufficient  样本不足不等于低信度，但也不能当通过
+  没给               SKIP          没查（双口径下 = INSUFFICIENT）
+  ```
+
+- **`audit-sort-keys.mjs` 加 `--reliability`：测量端读真实会话。** 切法定死在文件头：按事件到达顺序（会话文件行序）对半切，前半 `floor(n/2)`、后半 `ceil(n/2)`，奇数多出来的那条固定落后半 —— 不按时间中位数切（会话中间常有等人、等后台任务的大段空闲，按时间切会切出「前半 1 条 / 后半 400 条」）。每半至少 4 条事件（会话至少 8 条），不够的整条跳过：只有 1~3 条事件的半场里比率只能取 0 / 0.5 / 1，量到的是「刀切在哪」。相关用 tie-aware Spearman（并列取平均秩）、null 成对剔除。两半的指标交给生产的同一段代码（`index.js` 的 `enrichSessions` → `measureSession`）去算，**不在脚本里重抄 26 个公式** —— 抄一遍就等于从那一刻起有了第二份实现。
+- **8 个键声明 `inapplicable`，每个都写清机制，不是「没测」。** `mtime` / `bytes` 两半共享同一个 stat，没有两个值可相关；`records` / `compactions` / `toolCalls` / `llmRetries` / `jobDurationMs` 的半场值是 extent，两半同时被会话长度支配（`h1 + h2 = n`），高相关是算术恒等式；`burn` 的分母是这批会话三项各自的最大值，半场的分母是另一批最大值 —— 两半不是同一把尺，且 `burnMap` 不外露，这里不重算第二份实现。`records` 最假：按序号对半切后 `h1 ≡ ⌊n/2⌋`、`h2 ≡ ⌈n/2⌉`，秩相关只反映 n。
+- **`records` 那个 0.9999 被明确标成「假高，别读成信度」，连同算法一起打印。** 8 个不适用键照样测、照样打出数字（80 会话小样本实跑：`records` 0.9999 / `toolCalls` 0.8978 / `compactions` 0.8715 / `jobDurationMs` 0.6024 / `llmRetries` 0.5693），让下一个人一眼看见「假高」长什么样，而不是以为它真过了 —— 给一个漂亮数字比标出「这个数字不算数」容易得多。
+- **`shellFailRate` 成了锚点行**：它不在 `SORT_KEYS` 里，但每次 `--reliability` 都一起测。它就是这条判据的历史校准点（上一版记的 0.1011 只存在于那一次运行），算法一旦漂立刻看得见，而不是等下一个人再拿 CHANGELOG 的数字来对。这一行不参与「可测键分布」的统计。
+- **自测 15 → 23（+8 条）**，把三档与三种特殊结论各钉一次，故意不是只测「低分驳回」：0.1081 必驳回、0.70 必通过、0.40 只观察、`pairs = 12` 判 insufficient（0.9 好看也只有 12 对）、单口径没给信度是 SKIP 且状态不许写成 PASS、`inapplicable` 带理由不否决、双口径没给信度 → INSUFFICIENT、`inapplicable` 不给理由 → 输入错误（`exit 2`）。只测驳回的话，一个把 SKIP 当 PASS 的实现也能全绿。
+
+### Changed
+
+- **① 默认行为不变：不加 `--reliability` 时 `audit-sort-keys` 的输出逐字节不变。** 唯一 diff 是 `scanned=195/196` —— 同一版本连跑两次同样差，是 8 秒预算抖动，不是本版引入的。
+- **② SKIP 的两个语义被分开，与 G2 同一条纪律。** 单口径（历史 15 条用例的兼容面）→ SKIP、不否决；双口径（真正的判定入口）→ SKIP 视为 INSUFFICIENT、退出码 2；`pairs < 30` → insufficient。**「不足」与「低信度」分开处理** —— 这两件事混在一起是前面几版踩过的坑；`inapplicable` 不写理由直接 `exit 2`，因为豁免的唯一作用就是免除一次检查，不写理由它就是个随手可按的静音键。
+- **③ 阈值 0.5 / 0.3 是从实测分布的空档里定的，不是拍的整数。** 本版 `--reliability --limit 600`（599 个成对会话、17 个可测键）：最低 -0.3992 / 中位 0.4755 / 最高 0.8011。`0.30` 落在 0.2479（`outputInputRatio`）与 0.3078（`argsCharsPerCall`）之间；`0.50` 落在 0.4875（`streamP90Ms`）与 0.5004（`streamElsPerMsg`）之间 —— 后一个空档只有 0.013，压线的 `streamElsPerMsg` 确实是边界键；想要更宽的空档只能把线提到 0.55（0.5376~0.6474 宽 0.11），代价是 `callGapCv` / `stepMedianMs` 也落进观察带，判据的意义没有变，所以不为了整洁挪线。两侧锚点各留 >= 0.08 余量：`shellFailRate` 0.2205（史载 0.1011）必拒、`readLinesMed` 0.6963（史载 0.6135）必过。
+- **④ 没取 0.6 的原因写进常量注释。** 0.6 以上只剩 3 个已上线键；而 0.5~0.6 那几个在半场里排序是一致的（`stepMedianMs` 0.5376、`callGapCv` 0.5321），拿 0.6 当线会把「基本能复现」判成「噪声」。至于「不驳回 `shellFailRate` 那一档」的线（>= 0.23 都不行）与「把 `readLinesMed` 判成噪声」的线（> 0.61），任何一条都不合格 —— 0.50 / 0.30 是唯一同时满足两边且各自站在空档上的组合。
+- **⑤ 回溯审查跑了两条独立路径（两套实现、不同切法门槛），六个键的档位结论同向。**
+
+  ```
+                      G6 实跑（两次运行）        独立重审
+userMessageShare          -0.3992 / -0.3999       -0.218
+callDensityTrend          -0.1986 / -0.1983       -0.189
+toolFailRatio              0.1774 /  0.1831        0.210
+resultCharsPerCall         0.2154 /  0.2116        0.222
+outputInputRatio           0.2479 /  0.2512        0.286
+readLinesMed               0.6963 /  0.6963        0.614
+  ```
+
+  **独立重审还诊断出了机制**（比只知道「信度低」有用）：`toolFailRatio` 在有失败的 504 个会话上 rho = -0.44（固定总量症状，换半就换榜）；`userMessageShare` 702 个会话前半有用户消息、后半为 0（反向仅 7 个），且与 `records` 的 rho = -0.60 —— 它其实是「倒排长度」；`resultCharsPerCall` 前半 3693 / 后半 1408，整份值 ≈ 前半（相位效应）；`llmRetries` 表面 0.574，在 301 个有重试的会话上只有 0.099。
+
+### Verified
+
+- **`node scripts/check-metric-candidates.mjs --self-test` → `23/23`**（15 → 23，+8 条；exit 0）。**`node scripts/audit-sort-keys.mjs --self-test` → `18/18`**（一条没改，exit 0）。
+- **`node test/logic.mjs` → `PASS extras 478/478`、`node test/apps-host.mjs` → `603 ok`**（写本段之前的窗口；本版没动任何测试文件，两处都只是加法）。写入本段之后 logic 只剩 F3 一条红，见下。
+- **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条**；**`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（0 条警告）**；**`node scripts/pii-scan.mjs` → `PII clean`**；**`node scripts/check-doc-refs.mjs` → C1 / C2 / C3 全绿、悬空引用 0 条**。
+- **`node scripts/audit-sort-keys.mjs --reliability --limit 80` 在本机跑通**（exit 0）：8 个 `inapplicable` 键全部带理由打印，`records` 打出 0.9999 并被标「假高」；锚点行 `shellFailRate` 一起测。**小样本下各键档位与 600 会话窗口不一致是预期**（`readLinesMed` 只有 12 对、`shellFailRate` 13 对 → n/a），所以判据只认 `pairs >= 30` 的档位结论。
+- **变异验证（在隔离副本里做，工作区文件未动）**：
+
+  ```
+  去掉 G6 的 SKIP->INSUFFICIENT 接线  -> 第 22 条红
+  把 G6 阈值放宽到 0.1                -> 第 16 条红
+  声明 inapplicable 却不给理由        -> 第 23 条红
+  ```
+
+- **`npm run changelog:pre-tag` → `PRE-TAG=PASS`**：P1–P3 全过，F1 / F3 按 pre-tag 语义跳过，F4 版本降序成立；P4 只提示不挡 —— 它检查的是 `package.json` 的 1.108.0 段，而顶部已经是 1.109.0，那正是「升 `package.json` + 打 tag」这一步还没做的信号。
+- **写入本段之后 `node test/logic.mjs` 的 F3 会红**（顶部 1.109.0 ≠ `package.json` 1.108.0 ≠ 最新 tag `v1.108.0`）：这是发布流程的预期中间态 —— 本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段挪走。
+
+### 已知限制
+
+1. **G6 不回溯** —— 它只拦新指标；已上线的 5 个低信度键（`userMessageShare` / `callDensityTrend` / `toolFailRatio` / `resultCharsPerCall` / `outputInputRatio`）仍在表里，**本版没动它们**；
+2. **没有任何一条能驳回 `shellFailRate`（0.10~0.22）的线不会同时判那 5 个不过** —— 这是下一步要决策的事，不是本版能顺手改的；
+3. **不做 Spearman-Brown 校正** —— 保持与历史 CHANGELOG 的原始半场相关可比，代价是数字比校正后偏低；
+4. **同一台机器两次跑第 3~4 位小数会漂**（窗口在动；实测 `toolFailRatio` 0.1774 / 0.1831、`argsCharsPerCall` 0.3078 / 0.3171），所以判据挂在档位边界上，不挂在某个具体数字上；
+5. **`compactions` / `pressure` 97.3% 的会话为 0、`callsPerTurn` 只有 57 个可算会话（4%）** —— 这几个键的信度数字由极少数会话决定，覆盖面有限，读的时候别当成全体会话的性质。
+
 ## [1.108.0] - 2026-12-13
 
 **这一版把最后一个候选接完（25 → 26），同时拒掉了一个「看起来够格」的指标 —— 判据不是 rho，是分半信度。** `readLinesMed` 与 `shellFailRate` 的双口径共线判定都远低于 0.8，但把每个会话的观测按到达顺序劈成两半、两半各算一个值再求 Spearman 之后，两者差 **6 倍**（0.6135 vs 0.1011）：排序键要的是「会话的稳定属性」，分半信度 0.10 意味着同一个会话前后两半的失败率几乎无关，按它排出来的顺序基本上是噪声。所以只有 `readLinesMed` 进三份表，`shellFailRate` 照发字段但不给下拉入口。同一版还做了三件「核实」的事：证实 `meta.totalLines` 量的是**文件总行数**而不是「本次读了多少行」；证实 `shellFailRate` 的两套失败信号（`exitCode` 与 `isError`）**完全不重叠**，所以它与 `toolFailRatio` 的 rho 只有 0.09 是结构性的，而不是采样偶然；把全仓 **30 处**「提取标识符」的正则逐处审完，结论是**上一版的三份表断言是真的、缺陷只在我那个临时核对脚本里**。而这次审计顺带揪出一处真缺口：`check-doc-refs` 抓文档引用的正则只认全大写文件名，`docs/DETAIL.zh.md` 这类引用**从来没被检查过存在性**。

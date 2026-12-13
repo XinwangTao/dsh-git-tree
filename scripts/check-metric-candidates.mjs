@@ -13,7 +13,11 @@
 //    三段全负、从不翻转；而且 records 段第三段的均值（0.0146）并不比第二段（0.0144）高。
 // 6) 切段量是纯外部量（mtime）时判 inapplicable：时间分箱与「指标随内容规模退化」无关。
 //    「mtime 切段下 0 个报警」不是「没有退化」，是**切段量不合格** —— 不能静默当成通过。
-// 五道门槛各自独立判定、逐条给出理由；任一否决档驳回即整体驳回（observe / inapplicable 不否决）。
+// 六道门槛各自独立判定、逐条给出理由；任一否决档驳回即整体驳回（observe / inapplicable 不否决）。
+// 6) 前五道全在问「关系」，没有一条问「这个键自己稳不稳」。G6 要求输入自带**分半信度**：
+//    把一个会话的事件对半切、两半各算一遍同一个键，再对足够多的会话求两半的秩相关。
+//    高 = 量的是会话属性；低 = 量的是事件噪声。历史锚点：shellFailRate 0.1011（所以不进表）、
+//    readLinesMed 0.6135（所以进表）—— 那个判断以前只活在 CHANGELOG 里，没有机制。
 //
 // 用法：
 //   node scripts/check-metric-candidates.mjs --input metrics.json
@@ -45,7 +49,9 @@
 //       "denominator": { "window": [1, 2, null], "full": [1, 2, null] },  // 可选；也可单口径给数组
 //       "sizes": { "window": [40, 900, null], "full": [40, 900, null] },  // 可选：G5 的切段量
 //       "sizesKind": "content",                            // 不分口径：两个口径必须同一套测法
-//       "sizesName": "records"
+//       "sizesName": "records",
+//       "reliability": { "rho": 0.42, "pairs": 599 },       // 可选但**双口径下不给就是 INSUFFICIENT**（G6）
+//       // 或明确声明不适用（必须写理由）："reliability": "inapplicable", "reliabilityWhy": "计数：两半被 n 支配"
 //     }]
 //   }
 //
@@ -97,6 +103,28 @@ const G5_SEGMENTS = 3;          // 按规模量切几段（三等分：小样本
 const G5_MIN_RANGE_SEG = 5;     // 每段至少 5 对，否则 insufficient（段内的 rho 也不可信）
 const G5_SIZES_KINDS = new Set(["content", "external"]); // 切段量种类：内容量 / 纯外部量
 const MIN_PAIRED = 3;           // 算相关系数至少要 3 对、且两列都要有方差
+/* G6 分半信度阈值。**必须与 scripts/audit-sort-keys.mjs 的 RELIABILITY_PASS /
+ * RELIABILITY_REJECT 是同一个数** —— 测量在那边（--reliability，读真实会话），判定在这边；
+ * 两处各写一个数，等于给自己留了一个可以悄悄放宽的口子。
+ *
+ * 0.50 与 0.30 都是从 600 个生产窗口会话的实测分布里定的（scripts/audit-sort-keys.mjs
+ * --reliability --limit 600，17 个可测键）：最低 -0.3992 / 中位 0.4755 / 最高 0.8011。
+ * 两条线各自落在实测分布的**空档**里，不是按「看起来合理」取的整数：
+ *   0.30 在 0.2479（outputInputRatio）与 0.3078（argsCharsPerCall）之间；
+ *   0.50 在 0.4875（streamP90Ms）与 0.5004（streamElsPerMsg）之间（这条空档只有 0.013，
+ *        压线的 streamElsPerMsg 确实是「边界键」；想要更宽的空档只能把线上移到 0.55，
+ *        代价是 callGapCv / stepMedianMs 也落进观察带 —— 判据的意义没有变，所以不为了整洁挪线）。
+ * 历史锚点（同一把尺，两边都留了余量）：
+ *   shellFailRate  0.2205（本版实测）/ 0.1011（CHANGELOG 记的 620 会话）→ 必须 < 0.30；
+ *   readLinesMed   0.6963（本版实测）/ 0.6135（CHANGELOG 记的 517 会话）→ 必须 >= 0.50。
+ * 为什么不是「>= 0.6 才算稳」：0.6 以上只剩 3 个已上线键，而 0.5~0.6 那几个（stepMedianMs 0.5376、
+ * callGapCv 0.5321）在半场里排序是一致的 —— 拿 0.6 当线会把「基本能复现」判成「噪声」。
+ * ⚠️ 实测数字在第 3~4 位小数上会随窗口抖动（见 audit-sort-keys.mjs 同名注释）：判据挂在**档位边界**上，
+ *    不挂在某个精确数字上。 */
+const G6_MIN_RELIABILITY = 0.5;      // 分半信度 >= 0.5 视为「是会话属性」
+const G6_REJECT_RELIABILITY = 0.3;   // < 0.3 视为事件噪声（与 shellFailRate 0.10~0.22 同一档）
+const G6_MIN_PAIRS = 30;             // 成对会话 < 30 个：样本不足，判不了（不足 ≠ 低信度）
+const G6_RELIABILITY_WORDS = new Set(["inapplicable"]); // 唯一允许的字符串声明（必须附理由）
 
 /** 会让整条候选被驳回的结论。G5 的两个非 PASS 结论也在内：
  *  unstable = 全样本 rho 掩盖了退化（只剩 masked 一档），等于 G2 的证据作废；
@@ -254,6 +282,56 @@ function lensArrayField(raw, lens, dual, where, lensNames) {
   return seriesArray(raw[lens], where + "." + lens);
 }
 
+/** reliability 里的 rho 必须是 [-1, 1] 内的有限数字：拿到 "大概0.6" 这种要 exit 2，
+ *  而不是猜一个数去判据 —— 这个字段唯一的作用就是当一个数用。 */
+function assertRho(v, where) {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < -1 || v > 1) {
+    throw new InputError(where + " 必须是 [-1, 1] 内的有限数字（拿到 " + JSON.stringify(v) + "）");
+  }
+  return v;
+}
+
+/** 解析候选的分半信度（G6 的唯一输入）。三种形状：
+ *    number                      分半信度本身（两半的 Spearman）
+ *    { "rho": number, "pairs": n } 同上，额外声明成对会话数（< G6_MIN_PAIRS 判不了）
+ *    "inapplicable"              + reliabilityWhy 说明为什么这个量不适用（**必须**写理由）
+ *  没给 = 没查（G6 SKIP；双口径下这与 G2 SKIP 同一条纪律：没查不能当通过）。 */
+function parseReliability(c, label) {
+  const raw = c.reliability;
+  const where = label + ".reliability";
+  if (raw === undefined || raw === null) return { kind: "missing", rho: null, pairs: null, why: null };
+  if (typeof raw === "number") return { kind: "value", rho: assertRho(raw, where), pairs: null, why: null };
+  if (typeof raw === "string") {
+    if (!G6_RELIABILITY_WORDS.has(raw)) {
+      throw new InputError(where + " 只认数字 / { rho, pairs } / \"inapplicable\"（拿到 " + JSON.stringify(raw) + "）");
+    }
+    /* 声明的唯一作用就是免除一次检查 —— 不写理由就退化成一个可以随手按的静音键。
+     * 所以「声明不适用」必须带一句为什么，否则整份输入 exit 2（不是判 REJECT：那是输入不对）。 */
+    const why = typeof c.reliabilityWhy === "string" ? c.reliabilityWhy.trim() : "";
+    if (!why) {
+      throw new InputError(where + " 声明 inapplicable 时必须同时给 reliabilityWhy（写清为什么这个量不适用：外部量 / 计数 / 全队列归一化…）");
+    }
+    return { kind: "inapplicable", rho: null, pairs: null, why };
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const rho = assertRho(raw.rho, where + ".rho");
+    let pairs = null;
+    if (raw.pairs !== undefined && raw.pairs !== null) {
+      if (!Number.isInteger(raw.pairs) || raw.pairs < 0) {
+        throw new InputError(where + ".pairs 必须是非负整数（拿到 " + JSON.stringify(raw.pairs) + "）");
+      }
+      pairs = raw.pairs;
+    }
+    let why = null;
+    if (raw.why !== undefined && raw.why !== null) {
+      if (typeof raw.why !== "string") throw new InputError(where + ".why 必须是字符串");
+      why = raw.why.trim() || null;
+    }
+    return { kind: "value", rho, pairs, why };
+  }
+  throw new InputError(where + " 必须是数字 / { rho, pairs } / \"inapplicable\"（拿到 " + JSON.stringify(raw) + "）");
+}
+
 function normalizeInput(raw) {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new InputError("输入顶层必须是一个对象");
@@ -332,6 +410,9 @@ function normalizeInput(raw) {
       sizesName = c.sizesName;
     }
 
+    /* G6 的输入在候选层解析一次：分半信度是「这个键自己两半对不对得上」，
+     * 与「数了谁」（口径）无关，所以不按口径给 —— 按口径给等于允许每个口径各挑一个好看的数字。 */
+    const reliability = parseReliability(c, label);
     const valuesByLens = {};
     const missing = [];
     if (dual) {
@@ -390,7 +471,9 @@ function normalizeInput(raw) {
       }
       /* index = 候选在**输入数组里的原始位置**：主口径那列视图因此能按名字/位置回到原候选，
        *  缺某个口径的候选不会把后面的编号挤乱。 */
-      viewsByLens[lens].push({ name: label, lens, index: ci, values, denominator, sizes, sizesKind, sizesName });
+      viewsByLens[lens].push({
+        name: label, lens, index: ci, values, denominator, sizes, sizesKind, sizesName, reliability,
+      });
     }
   });
 
@@ -728,8 +811,72 @@ function gateG5(cand, refs) {
   return result("PASS", base + "；分档 pass（极差 <= " + G5_NOISY_RANGE + "）", null);
 }
 
+/* G6：分半信度 —— 「这个键稳吗」。
+ *
+ * 前五道门槛全部在问关系（取值数 / 与已发布指标 / 与分母 / 零的成因 / 跨子样本），
+ * 没有一条问「这个键自己的两半对不对得上」。代价已经付过：shellFailRate 的双口径 max|rho| 是
+ * 0.4330 / 0.2395，比很多已上线的键还干净，但把每个会话的事件对半切、两半各算一遍这个比率，
+ * 620 个会话上的 Spearman 只有 0.1011 —— 两半换一份列表，量的是事件噪声。
+ * 那个判断以前只活在 CHANGELOG 里（没有脚本、没有断言），于是下一版谁再提一个指标，
+ * rho 过了就会进表，没有任何机制会问「它稳吗」。G6 就是那个机制：
+ * 输入必须**自带**分半信度（由 scripts/audit-sort-keys.mjs --reliability 在真实会话上测出来）。
+ *
+ * 三档 + 三种特殊结论：
+ *   >= 0.50            PASS     半场的排序基本能复现（会话属性）；
+ *   0.30 ~ 0.50        observe  观察带：不否决，但也不当它是会话属性（结论里写明）；
+ *   <  0.30            REJECT   两半对不上（事件噪声，与 shellFailRate 0.10~0.22 同一档）；
+ *   声明 inapplicable  inapplicable  外部量 / 计数 / 全队列归一化分 —— **必须写理由**，不否决；
+ *   成对会话 < 30      insufficient  算得出来也不可信：不足不是低信度，但也不能当通过；
+ *   没给              SKIP     没查。单口径老形状里 SKIP 仍按不否决读（历史 15 条用例不变），
+ *                             双口径（真正的判定入口）里 SKIP = INSUFFICIENT，退出码 2 ——
+ *                             与 G2「没查冗余不能当通过」同一条纪律。
+ * 阈值与 audit-sort-keys.mjs 的 RELIABILITY_PASS / RELIABILITY_REJECT 是**同一个数**（见文件头常量）。 */
+function gateG6(cand) {
+  const rel = cand.reliability;
+  if (!rel || rel.kind === "missing") {
+    return {
+      id: "G6", status: "SKIP",
+      detail: "没给分半信度（reliability）—— 这个键稳不稳没查过；用 scripts/audit-sort-keys.mjs --reliability 测",
+      reason: null,
+    };
+  }
+  if (rel.kind === "inapplicable") {
+    return {
+      id: "G6", status: "inapplicable",
+      detail: "声明分半信度不适用（不否决）：" + rel.why,
+      reason: null,
+    };
+  }
+  const head = "分半信度 rho = " + rel.rho.toFixed(4) +
+    (rel.pairs === null ? "" : "（成对 n=" + rel.pairs + "）") +
+    "，阈值 >= " + G6_MIN_RELIABILITY + " / < " + G6_REJECT_RELIABILITY + " 即驳回";
+  if (rel.pairs !== null && rel.pairs < G6_MIN_PAIRS) {
+    return {
+      id: "G6", status: "insufficient",
+      detail: head + "；成对会话 " + rel.pairs + " 个 < " + G6_MIN_PAIRS + "，样本不足判不了",
+      reason: "分半信度的样本不足（" + rel.pairs + " 对 < " + G6_MIN_PAIRS + " 对）：没验过稳定性不能当通过",
+    };
+  }
+  if (rel.rho < G6_REJECT_RELIABILITY) {
+    return {
+      id: "G6", status: "REJECT", detail: head,
+      reason: "分半信度 " + rel.rho.toFixed(4) + " < " + G6_REJECT_RELIABILITY +
+        "：把同一个会话的事件切成两半，两半排出来的顺序对不上 —— 量的是事件噪声，不是会话属性",
+    };
+  }
+  if (rel.rho < G6_MIN_RELIABILITY) {
+    return {
+      id: "G6", status: "observe",
+      detail: head + "；落在观察带 " + G6_REJECT_RELIABILITY + "~" + G6_MIN_RELIABILITY +
+        "（不否决，但别把这个键当成会话属性）",
+      reason: null,
+    };
+  }
+  return { id: "G6", status: "PASS", detail: head, reason: null };
+}
+
 function reviewCandidate(cand, refs) {
-  const gates = [gateG1(cand), gateG2(cand, refs), gateG3(cand), gateG4(cand), gateG5(cand, refs)];
+  const gates = [gateG1(cand), gateG2(cand, refs), gateG3(cand), gateG4(cand), gateG5(cand, refs), gateG6(cand)];
   const reasons = gates.filter((g) => BLOCKING_STATUS.has(g.status)).map((g) => g.reason);
   return { name: cand.name, gates, verdict: reasons.length > 0 ? "REJECT" : "PASS", reasons };
 }
@@ -759,9 +906,17 @@ function reviewCandidateDual(primaryView, lenses, viewsByLens, refsByLens, index
       }
       continue;
     }
-    const skip = rev.gates.find((g) => g.id === "G2" && g.status === "SKIP");
-    if (skip && insufficient === null) {
-      insufficient = "[" + lens + "] G2 SKIP：" + skip.detail + " —— 没查冗余不能当通过";
+    /* 两道「没查」都必须落成 INSUFFICIENT，不能当通过：
+     *   G2 SKIP = 没有参照值 → 冗余没查；
+     *   G6 SKIP = 没有分半信度 → 稳定性没查（本版新增：以前这条根本没被问过）。
+     * 顺序固定 G2 先、G6 后：两个都缺时沿用历史上那句话，不让新增的一条改写旧的输出。 */
+    const skipG2 = rev.gates.find((g) => g.id === "G2" && g.status === "SKIP");
+    if (skipG2 && insufficient === null) {
+      insufficient = "[" + lens + "] G2 SKIP：" + skipG2.detail + " —— 没查冗余不能当通过";
+    }
+    const skipG6 = rev.gates.find((g) => g.id === "G6" && g.status === "SKIP");
+    if (skipG6 && insufficient === null) {
+      insufficient = "[" + lens + "] G6 SKIP：" + skipG6.detail + " —— 没查分半信度不能当通过";
     }
   }
   const verdict = reasons.length > 0 ? "REJECT" : (insufficient !== null ? "INSUFFICIENT" : "PASS");
@@ -785,12 +940,13 @@ function gateLine(g, lens) {
 function report(input, reviews, label) {
   const lines = [];
   lines.push("指标候选审查");
-  lines.push("  判据 G1 取值数 | G2 与已发布指标冗余 | G3 分母污染 | G4 假零密度 | G5 rho 跨子样本稳定性");
+  lines.push("  判据 G1 取值数 | G2 与已发布指标冗余 | G3 分母污染 | G4 假零密度 | G5 rho 跨子样本稳定性" +
+    " | G6 分半信度（两半排序对不对得上）");
   lines.push("  输入 " + label);
   const refNames = input.refs.map((r) => (Array.isArray(r.series) ? r.name : r.name + "(无参照值)"));
   lines.push("  已发布参照 " + (refNames.length === 0 ? "（无）" : refNames.join(", ")));
   lines.push("  口径 " + input.lenses.join(" / ") +
-    (input.dual ? "（每个口径各算一遍五道门槛，任一否决即整体否决）" : "（单口径：不判定）"));
+    (input.dual ? "（每个口径各算一遍六道门槛，任一否决即整体否决）" : "（单口径：不判定）"));
   lines.push("");
   if (reviews.length === 0) lines.push("  （没有候选）");
   reviews.forEach((rev, i) => {
@@ -834,7 +990,7 @@ function report(input, reviews, label) {
     lines.push("    => " + rev.verdict +
       (rev.verdict === "INSUFFICIENT"
         ? "（" + (rev.insufficient || "口径不齐") + "；不给结论，退出码 2）"
-        : (rev.reasons.length ? "（" + rev.reasons.join("；") + "）" : "（五道门槛未发现该驳回的问题）")));
+        : (rev.reasons.length ? "（" + rev.reasons.join("；") + "）" : "（六道门槛未发现该驳回的问题）")));
     lines.push("");
   });
   const pass = reviews.filter((r) => r.verdict === "PASS").length;
@@ -846,7 +1002,7 @@ function report(input, reviews, label) {
     lines.push("汇总：" + reviews.length + " 条候选（口径 " + input.lenses.join(" / ") + "）| PASS " + pass +
       " | REJECT " + reject + (insufficient > 0 ? " | INSUFFICIENT " + insufficient : "") + " | 审查结论：" +
       (insufficient > 0
-        ? "有 " + insufficient + " 条口径不齐 / 没查冗余，不给结论（exit 2）"
+        ? "有 " + insufficient + " 条口径不齐 / 没查（冗余或分半信度），不给结论（exit 2）"
         : (reject === 0 ? "全部通过（exit 0）" : "有 " + reject + " 条被驳回（exit 1）")));
   }
   return lines.join("\n");
@@ -1125,6 +1281,102 @@ function selfTestCases() {
     expectVerdict: "PASS",
   });
 
+  /* ── G6：分半信度（「这个键稳吗」）──────────────────────────────────────
+   * 前五道全在问「关系」，G6 问「两半对不对得上」。下面 7 条把三档 + 三种特殊结论
+   * 各钉一次，**故意不是只测「低分驳回」**：只测驳回的话，一个把 SKIP 当 PASS 的实现也能全绿，
+   * 而「没查不能当通过」正是这条判据存在的理由。 */
+  const rndG6 = mulberry32(20250101);
+  const refG6 = Array.from({ length: 80 }, () => Math.round(rndG6() * 1000));
+  const cleanG6 = Array.from({ length: 80 }, () => Number((rndG6() * 10).toFixed(4)));
+  const g6Input = (reliability, extra) => ({
+    published: ["burn"],
+    publishedValues: { burn: refG6 },
+    candidates: [Object.assign({ name: "g6candidate", values: cleanG6, reliability }, extra || {})],
+  });
+
+  // 信度低 → 驳回：0.1081 就是实测里 toolFailRatio 那一档（与 shellFailRate 0.1011 同一档）。
+  cases.push({
+    title: "G6 信度 0.1081 → 驳回",
+    why: "两半排出来的顺序对不上（shellFailRate 一档）：量的是事件噪声不是会话属性，其余五道全 PASS 也必须驳回",
+    input: g6Input(0.1081),
+    expectGates: { G6: "REJECT", G1: "PASS", G2: "PASS" },
+    expectVerdict: "REJECT",
+  });
+
+  // 信度够 → 通过（顺带钉 { rho, pairs } 形状）。
+  cases.push({
+    title: "G6 信度 0.70（n=599）→ 通过",
+    why: "半场排序能复现：readLinesMed 实测 0.6963 / pressure 0.7293 都是这一档 —— 不能把「稳」也一起拦掉",
+    input: g6Input({ rho: 0.7, pairs: 599 }),
+    expectGates: { G6: "PASS" },
+    expectVerdict: "PASS",
+  });
+
+  // 观察带 → observe，不否决：0.4 落在 0.30~0.50。
+  cases.push({
+    title: "G6 观察带 0.40 → 不否决",
+    why: "观察带的语义是「不否决但别当会话属性」：stepMedianMs 实测 0.5376、toolEvenness 0.3777 都在这一带，把这一档也驳回会让一半已上线的键失去资格",
+    input: g6Input(0.4),
+    expectGates: { G6: "observe" },
+    expectVerdict: "PASS",
+  });
+
+  // 成对样本不足 → insufficient（**否决**）：0.9 好看，但只有 12 对。
+  cases.push({
+    title: "G6 成对只有 12 → insufficient",
+    why: "样本不足不是低信度，但也不能当通过：12 对上的 0.9 是运气，稳定性没验过",
+    input: g6Input({ rho: 0.9, pairs: 12 }),
+    expectGates: { G6: "insufficient" },
+    expectVerdict: "REJECT",
+  });
+
+  // 没给信度 → SKIP（单口径老路径不否决；判定入口由下面的双口径用例钉）。
+  cases.push({
+    title: "G6 没给信度 → SKIP（单口径不否决）",
+    why: "没给 = 没查：单口径老路径为兼容历史 15 条用例仍按不否决读，但状态必须是 SKIP，不能被写成 PASS",
+    input: g6Input(undefined),
+    expectGates: { G6: "SKIP" },
+    expectVerdict: "PASS",
+  });
+
+  // 声明不适用（带理由）→ inapplicable，不否决：records 这类计数就是这一档。
+  cases.push({
+    title: "G6 声明 inapplicable（带理由）→ 不否决",
+    why: "计数 / 外部量（records / mtime）本来就没有两个半场值可相关：允许豁免，但**必须**说明为什么",
+    input: g6Input("inapplicable", { reliabilityWhy: "计数：按序号对半切后 h1≡⌊n/2⌋、h2≡⌈n/2⌉，秩相关只反映 n" }),
+    expectGates: { G6: "inapplicable" },
+    expectVerdict: "PASS",
+  });
+
+  /* 双口径 = **真正的判定入口**：同一份「没给信度」的输入，在单口径路径里是 SKIP（不否决，
+   * 历史兼容），在双口径路径里必须是 INSUFFICIENT（exit 2）。两条路径分开测 ———
+   * 只测单口径的话，把 G6 的 SKIP 接进 reviewCandidateDual 这件事等于没测。 */
+  cases.push({
+    title: "G6 双口径没给信度 → INSUFFICIENT",
+    why: "「没查信度不能当通过」与 G2 SKIP 同一条纪律：判定入口拒绝给结论（exit 2），不许拿「少给一个字段」换通过",
+    dualCase: {
+      input: {
+        lenses: {
+          window: { publishedValues: { burn: refG6 } },
+          full: { publishedValues: { burn: refG6 } },
+        },
+        candidates: [{ name: "dualNoReliability", values: { window: cleanG6, full: cleanG6 } }],
+      },
+      expectGates: { G6: "SKIP", G2: "PASS" },
+      expectInsufficient: "G6 SKIP",
+    },
+    expectVerdict: "INSUFFICIENT",
+  });
+
+  // 声明不适用却不写理由 → 输入错误（exit 2），不是「不否决」。
+  cases.push({
+    title: "G6 声明 inapplicable 但没理由 → 输入错误",
+    why: "豁免必须带理由，否则这个字段就是一个随手可按的静音键 —— 那是「没查当通过」的另一种写法",
+    input: g6Input("inapplicable"),
+    expectInputError: "reliabilityWhy",
+    expectVerdict: "INPUT_ERROR",
+  });
+
   return cases;
 }
 
@@ -1140,7 +1392,45 @@ function runSelfTest() {
     let gateSummary;
     let verdict;
     let details = [];
-    if (c.classify) {
+    if (c.expectInputError) {
+      /* 输入形状用例：声明 inapplicable 却不写理由，必须是 **输入错误（exit 2）**，
+       * 不能是一条「不否决」的结论 —— 否则那个声明就退化成一个随手可按的静音键。 */
+      let message = null;
+      try {
+        normalizeInput(c.input);
+      } catch (err) {
+        message = err instanceof InputError ? err.message : String(err);
+      }
+      verdict = "INPUT_ERROR";
+      gateSummary = "input error";
+      if (message === null) problems.push("期望输入错误（exit 2），但 normalizeInput 收下了这份输入");
+      else if (!message.includes(c.expectInputError)) {
+        problems.push("错误信息应含 " + JSON.stringify(c.expectInputError) + "，实得 " + JSON.stringify(message));
+      }
+      details = [String(message)];
+    } else if (c.dualCase) {
+      /* 双口径用例：走**真正的判定入口**（reviewCandidateDual），钉住「没查信度不能当通过」这一条 ——
+       * 单口径的 reviewCandidate 里 G6 SKIP 不否决（历史 15 条用例的兼容面），
+       * 但判定入口必须拒绝给结论。两条路径分开测，否则这条策略等于没测。 */
+      const input = normalizeInput(c.dualCase.input);
+      const rev = reviewCandidateDual(input.candidates[0], input.lenses, input.viewsByLens, input.refsByLens, 0);
+      verdict = rev.verdict;
+      const gates = rev.lensReviews[0].gates;
+      gateSummary = rev.lensReviews[0].lens + ": " + gates.map((g) => g.id + "=" + g.status).join(" ");
+      for (const gate of Object.keys(c.dualCase.expectGates || {})) {
+        const want = c.dualCase.expectGates[gate];
+        const got = gates.find((g) => g.id === gate).status;
+        if (got !== want) problems.push(gate + " 期望 " + want + "，实得 " + got);
+      }
+      if (c.dualCase.expectInsufficient !== undefined) {
+        const said = rev.insufficient === null || rev.insufficient === undefined ? "" : rev.insufficient;
+        if (!said.includes(c.dualCase.expectInsufficient)) {
+          problems.push("INSUFFICIENT 说明里应含 " + JSON.stringify(c.dualCase.expectInsufficient) + "，实得 " + JSON.stringify(said));
+        }
+      }
+      for (const g of gates) if (g.status !== "PASS" && g.status !== "SKIP") flaggedGates.add(g.id);
+      details = ["insufficient=" + JSON.stringify(rev.insufficient)];
+    } else if (c.classify) {
       /* 分档用例：直接喂已知答案的 rho，只验分档纯函数（不经过造数据）。 */
       const cls = classifyStability(c.classify.full, c.classify.segments, c.classify.sizesKind);
       verdict = BLOCKING_STATUS.has(cls.status) ? "REJECT" : "PASS";
@@ -1193,12 +1483,12 @@ function runSelfTest() {
   });
 
   lines.push("");
-  const coverAll = ["G1", "G2", "G3", "G4", "G5"].every((g) => flaggedGates.has(g));
+  const coverAll = ["G1", "G2", "G3", "G4", "G5", "G6"].every((g) => flaggedGates.has(g));
   if (!coverAll) {
     failed += 1;
-    lines.push("  ✗ 门槛覆盖不全：真正拦下过用例的门槛只有 " + ([...flaggedGates].sort().join(" ") || "（无）") + "，五道都必须能拦住东西");
+    lines.push("  ✗ 门槛覆盖不全：真正拦下过用例的门槛只有 " + ([...flaggedGates].sort().join(" ") || "（无）") + "，六道都必须能拦住东西");
   } else {
-    lines.push("  门槛覆盖：" + [...flaggedGates].sort().join(" ") + " 五道都各自拦下过用例 ✅");
+    lines.push("  门槛覆盖：" + [...flaggedGates].sort().join(" ") + " 六道都各自拦下过用例 ✅");
   }
   if (passCases === 0) {
     failed += 1;
@@ -1225,7 +1515,7 @@ function printHelp() {
     "  node scripts/check-metric-candidates.mjs --self-test           验证审查器本身（内置已知答案用例）",
     "  node scripts/check-metric-candidates.mjs --help",
     "",
-    "五道门槛：",
+    "六道门槛：",
     "  G1 取值数    非 null 的不同取值 >= " + G1_MIN_DISTINCT + "；0 算有效值，null 不算",
     "  G2 冗余      与每个已发布指标算 tie-aware Spearman，max|rho| > " + G2_MAX_ABS_RHO + " 即驳回",
     "  G3 分母污染  给了 denominator 就算 rho(指标, 分母)，|rho| > " + G3_MAX_ABS_RHO + " 即驳回",
@@ -1243,6 +1533,12 @@ function printHelp() {
       G5_MIN_RANGE_SEG + " 条即 insufficient。",
     "               unstable 与 insufficient 否决；observe / inapplicable 不否决。",
     "               报告里逐条写出切段量（sizesName）与种类（sizesKind）—— 结论依赖它们。",
+    "  G6 分半信度  把一个会话的事件对半切、两半各算一遍同一个键，再对足够多的会话求两半的秩相关：",
+    "               >= " + G6_MIN_RELIABILITY + " pass / < " + G6_REJECT_RELIABILITY + " 驳回 / 中间观察带（不否决）。",
+    "               阈值与 scripts/audit-sort-keys.mjs --reliability 同一套（实测 600 会话：最低 -0.3992 / 中位 0.4755 / 最高 0.8011）。",
+    "               输入 candidates[].reliability = rho 或 { rho, pairs }；pairs < " + G6_MIN_PAIRS + " 判 insufficient；",
+    "               声明 \"inapplicable\" 必须附 reliabilityWhy（外部量 / 计数 / 全队列归一化分）。",
+    "               **没给 = 没查**：双口径下与 G2 SKIP 同一条纪律 → INSUFFICIENT（exit 2）。",
     "",
     "口径（lens）：输入必须 >= 2 个口径，否则**不给结论**（exit 2）。",
     "  G2 的 |rho| 取决于「数了谁」，连续两版各在一个方向上出过假阴性：",
