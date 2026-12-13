@@ -1951,9 +1951,11 @@ testExtra('nextNavIndex 未命中向前取最近', () => {
 testExtra('buildJsonExport 顶层键完整', () => {
   const demo = X.getDemoData();
   const tree = X.buildRelayTree(demo.nodes, demo.runningCalls, demo.catalog);
+  const baseStats = X.computeStats(tree.rows, tree.lanes);
   const out = X.buildJsonExport({
-    rows: tree.rows, lanes: tree.lanes, stats: X.computeStats(tree.rows, tree.lanes),
+    rows: tree.rows, lanes: tree.lanes, stats: baseStats,
     history: tree.history, lang: 'zh', demo: true, sessionId: 's-1', sessionTitle: '标题',
+    generatedAt: '2026-01-02T03:04:05.000Z',
   });
   // 注意 sort() 是字典序：'lanes' 排在 'lang' 前面（lane < lang）
   assert.deepEqual(Object.keys(out).sort(), [
@@ -1961,13 +1963,55 @@ testExtra('buildJsonExport 顶层键完整', () => {
   ]);
   assert.equal(out.format, 'dsh-git-tree/export');
   assert.equal(out.version, 1);
-  assert.equal(typeof out.generatedAt, 'string');
-  assert.ok(!isNaN(Date.parse(out.generatedAt)), 'generatedAt 应是可解析的 ISO 时间');
+  // generatedAt 只验「是个字符串」等于没验：调用方给了就必须逐字用它（不许恒取当前时间）
+  assert.strictEqual(out.generatedAt, '2026-01-02T03:04:05.000Z',
+    '传进来的 generatedAt 被丢掉了（实现恒取 new Date()）: ' + out.generatedAt);
+  // 没给时才用当前时间，且仍必须是可解析的 ISO 时间（两条路径都要有人管）
+  const auto = X.buildJsonExport({ rows: tree.rows, lanes: tree.lanes, lang: 'zh' });
+  assert.equal(typeof auto.generatedAt, 'string');
+  assert.ok(!isNaN(Date.parse(auto.generatedAt)), 'generatedAt 应是可解析的 ISO 时间');
   assert.equal(out.lang, 'zh');
   assert.deepEqual(out.session, { id: 's-1', title: '标题', demo: true });
   assert.deepEqual(Object.keys(out.history).sort(), ['firstSeq', 'lastSeq', 'missing', 'noMore', 'truncated']);
+  // history 的值也要有人管：noMore 恒 false、truncated 被吞都要红
+  assert.deepEqual(out.history, { firstSeq: 1, lastSeq: 24, missing: 0, truncated: 0, noMore: false },
+    'history 的值没透传（真值来自 buildRelayTree）: ' + JSON.stringify(out.history));
+  const hist = X.buildJsonExport({
+    rows: tree.rows, lanes: tree.lanes, lang: 'zh',
+    history: { firstSeq: 3, lastSeq: 40, missing: 2, truncated: 2, noMore: true },
+  });
+  assert.deepEqual(hist.history, { firstSeq: 3, lastSeq: 40, missing: 2, truncated: 2, noMore: true },
+    'history 的 noMore / truncated 被写死成 false / 0 了: ' + JSON.stringify(hist.history));
+  // 没有 history 时 noMore 仍认顶层 noMore（老调用方的写法）
+  const topNoMore = X.buildJsonExport({ rows: [], lanes: [], noMore: true, truncated: 4 });
+  assert.deepEqual(topNoMore.history, { firstSeq: 0, lastSeq: 0, missing: 0, truncated: 4, noMore: true },
+    '顶层 noMore / truncated 没被认: ' + JSON.stringify(topNoMore.history));
   assert.deepEqual(Object.keys(out.stats).sort(), ['errors', 'events', 'lanes', 'spanMs', 'topTools']);
-  out.stats.topTools.forEach((tp) => assert.deepEqual(Object.keys(tp).sort(), ['count', 'name']));
+  // stats 的值级断言：键名对、值恒 0 的那版实现要在这里红
+  assert.equal(out.stats.events, tree.rows.length, 'stats.events 恒 0？');
+  assert.ok(out.stats.events > 0);
+  assert.equal(out.stats.lanes, tree.lanes.length, 'stats.lanes 恒 0？');
+  assert.ok(out.stats.lanes > 0);
+  assert.equal(out.stats.errors, tree.rows.filter((r) => r.isError === true).length, 'stats.errors 恒 0？');
+  assert.ok(tree.rows.some((r) => r.isError === true), 'fixture 里必须有错误行，否则上面那条空转');
+  const firstT = tree.rows[0].sortTime;
+  const lastT = tree.rows[tree.rows.length - 1].sortTime;
+  assert.equal(out.stats.spanMs, lastT - firstT, 'stats.spanMs 不是首末时间差');
+  assert.ok(out.stats.spanMs > 0);
+  // topTools：列表恒 [] 与 count 恒 0 都要红 —— 先守长度，再守真值
+  assert.equal(Array.from(out.stats.topTools).length, 5, 'topTools 列表恒空？');
+  Array.from(out.stats.topTools).forEach((tp) => assert.deepEqual(Object.keys(tp).sort(), ['count', 'name']));
+  assert.deepEqual(Array.from(out.stats.topTools).map((tp) => tp.name + ':' + tp.count),
+    ['subagent:5', 'team_dispatch:5', 'pwsh:4', 'subagent-task:4', 'subagent-output:3'],
+    'topTools 的值不是 fixture 真值（count 恒 0 / 顺序乱）: ' + JSON.stringify(Array.from(out.stats.topTools)));
+  // 调用方算好的 stats 必须被采用（那拿的是未过滤全量），不许被内部 recompute 覆盖
+  const forged = Object.assign({}, baseStats, {
+    events: 999, lanes: 42, spanMs: 5, errors: 7, topTools: [{ name: 'zzz', count: 7 }],
+  });
+  const outForged = X.buildJsonExport({ rows: tree.rows, lanes: tree.lanes, stats: forged, history: null, lang: 'zh' });
+  assert.deepEqual(outForged.stats, {
+    events: 999, lanes: 42, spanMs: 5, errors: 7, topTools: [{ name: 'zzz', count: 7 }],
+  }, '传入的 stats 被忽略了（内部 recompute 覆盖了调用方的全量统计）: ' + JSON.stringify(outForged.stats));
 });
 
 /* 61. events 每项都有全部约定键，且 isError 是布尔 */
@@ -1981,8 +2025,34 @@ testExtra('buildJsonExport 事件形状固定', () => {
     assert.equal(Object.keys(ev).sort().join(), want, '第 ' + i + ' 个事件键不对: ' + Object.keys(ev).sort().join());
     assert.equal(typeof ev.isError, 'boolean', 'isError 必须是布尔');
   });
+  // 值的断言：time / seq 恒 null 的实现也要在这里红（只查键名是真空转）
+  assert.strictEqual(out.events[0].time, tree.rows[0].sortTime, 'time 没透传 sortTime（恒 null？）');
+  assert.strictEqual(out.events[0].seq, tree.rows[0].seq, 'seq 没透传（恒 null？）');
+  assert.ok(out.events.every((ev) => typeof ev.time === 'number' && ev.time > 0),
+    'time 出现了 null / 非数字：sortTime 没透传');
+  assert.ok(out.events.every((ev) => typeof ev.seq === 'number'), 'seq 出现了 null：行上的 seq 没透传');
+  // isError 必须逐行映射：取反或恒 false 都要红
+  const errSeqs = Array.from(out.events).filter((ev) => ev.isError === true).map((ev) => ev.seq);
+  assert.deepEqual(errSeqs, tree.rows.filter((r) => r.isError === true).map((r) => r.seq),
+    'isError 不是逐行映射（取反 / 恒 false 都要红）: ' + JSON.stringify(errSeqs));
+  assert.ok(errSeqs.length > 0, 'fixture 里必须有错误行，否则上面那条空转');
   assert.deepEqual(Object.keys(out.lanes[0]).sort(),
     ['color', 'endMs', 'events', 'index', 'label', 'running', 'startMs']);
+  // lanes 的值：label / color 恒 null、events 数错、时间窗口没透传都要红
+  const lanesOut = Array.from(out.lanes);
+  assert.deepEqual(lanesOut.map((l) => l.label), ['主会话', 'reviewer', 'tester', 'auditor', 'watcher'],
+    'lane label 恒 null？: ' + JSON.stringify(lanesOut.map((l) => l.label)));
+  assert.deepEqual(lanesOut.map((l) => l.color), ['#3B82F6', '#8B5CF6', '#10B981', '#DB2777', '#3B82F6'],
+    'lane color 恒 null？');
+  assert.deepEqual(lanesOut.map((l) => l.index), [0, 1, 2, 3, 4]);
+  assert.deepEqual(lanesOut.map((l) => l.running), [false, false, false, false, true],
+    'running 只该由 active 推');
+  assert.deepEqual(lanesOut.map((l) => l.events), [26, 6, 3, 3, 2],
+    '每泳道事件数没按 lane 数: ' + JSON.stringify(lanesOut.map((l) => l.events)));
+  assert.deepEqual(lanesOut.map((l) => l.startMs), [1000, 11500, 20500, 20500, 20500],
+    'startMs 没透传');
+  assert.deepEqual(lanesOut.map((l) => l.endMs), [26000, 14999, 21499, 24499, 20501],
+    'endMs 没透传');
   const errCount = tree.rows.filter((r) => r.isError === true).length;
   assert.equal(out.stats.errors, errCount, 'stats.errors 应与行上的 isError 对上');
 });
@@ -2905,6 +2975,14 @@ testExtra('compactionEffectiveness 5 次样本不足', () => {
   assert.equal(e.verdict, 'unknown');
   assert.equal(e.comparable, false);
   assert.equal(e.successRate, 1);
+  /* 上面这条只有 5 份 tokens → tokenRatio 恒 null，`startCount < 6` 这条闸门被
+   * 「tokenRatio === null → unknown」那条分支遮住了（改成 < 5 也不红）。
+   * 补一条「5 次 start + 6 份 tokens」：ratio 算得出来（会判 healthy），但样本不足必须仍是 unknown。 */
+  const masked = X.compactionEffectiveness(starts, [1000, 1000, 1000, 1000, 1000, 1000], X.compactionRhythm(starts));
+  assert.equal(masked.tokenRatio, 1, '5 次 start + 6 份 tokens：收益比算得出来，实际 ' + masked.tokenRatio);
+  assert.equal(masked.verdict, 'unknown',
+    'startCount < 6 必须 unknown（不许被后面的 tokenRatio 分支绕过去），实际 ' + masked.verdict);
+  assert.equal(masked.comparable, false);
 });
 
 /* 138. 6 次 start + 后半略降（0.9）：steady。
@@ -3032,8 +3110,21 @@ testExtra('渲染 smoke 压缩有效性上屏', () => {
   assert.ok(line.indexOf('有效') >= 0, '文案不含「有效」: ' + line);
   assert.equal(line, '压缩有效（收益上升 1.5 倍）', '文案不合契约: ' + line);
   assert.equal(el.props['data-verdict'], 'healthy', 'data-verdict 实际 ' + el.props['data-verdict']);
-  // 只有坏消息才用警示色（healthy/steady 是中性色，色值走 token 不写死在这里）
-  assert.ok(!/gt-effect\[data-verdict="healthy"\]/.test(String(el.props.className)), 'healthy 不该进警示色选择器');
+  /* 只有坏消息才用警示色（healthy/steady 是中性色，色值走 token 不写死在这里）。
+   * 原来的写法拿 JSX 的 className 串去匹配 CSS 选择器语法（gt-effect[data-verdict="healthy"]）——
+   * 类名字符串里永远不可能出现选择器语法，那条断言在结构上恒真。判据搬回 CSS 源码：
+   * 警示色规则只许命中 churning / failing，加进 healthy 就红。 */
+  const warnVerdicts = Array.from(new Set(
+    Array.from(src.matchAll(/\.gt-effect\[data-verdict="([a-z-]+)"\]/g)).map((m) => m[1]))).sort();
+  assert.deepEqual(warnVerdicts, ['churning', 'failing'],
+    '警示色选择器只许命中 churning / failing（healthy/steady 不许进）: ' + JSON.stringify(warnVerdicts));
+  assert.ok(/\.gt-effect\s*\{[^}]*color\s*:\s*var\(--/.test(src),
+    '.gt-effect 的基色不再是中性色 token（healthy/steady 靠它，别写死色值）');
+  // JSX 侧只负责挂钩子：className 里有 gt-effect，判定值走 data-verdict 属性
+  assert.ok(String(el.props.className).split(/\s+/).indexOf('gt-effect') >= 0,
+    'className 里没有 gt-effect 钩子: ' + el.props.className);
+  assert.strictEqual(String(el.props.className).indexOf('data-verdict'), -1,
+    'className 里塞了选择器语法（浏览器不会当选择器解释）: ' + el.props.className);
   // lastDiag 同步判定（真实环境只能靠它确认底部那行怎么写）
   const diag = smokeResult.effectGoodDiag;
   assert.ok(diag, 'lastDiag 未写入');
@@ -3189,6 +3280,14 @@ testExtra('subagentDispatchStats 缺 turn/step 不丢派发', () => {
   // 非对象项与 Host 一致：跳过、不虚增 count（null 不是「缺字段的派发」）
   assert.equal(X.subagentDispatchStats([null, null]).count, 0);
   assert.equal(X.subagentDispatchStats([null, { turn: 1, step: 1 }]).count, 1);
+  /* 只测 null 时 !d 就兜住了，typeof d !== 'object' 那条守卫删掉也不红。
+   * 补非 null 的原始值（数字 / 字符串 / 布尔）：它们同样不是派发记录。 */
+  assert.equal(X.subagentDispatchStats([5, 'x', true, 3]).count, 0,
+    '数字 / 字符串 / 布尔不是派发记录，不该计入 count');
+  assert.equal(X.subagentDispatchStats([5, 'x', true, 3]).batches, 0);
+  assert.equal(X.subagentDispatchStats([{ turn: 1 }, 7, 'y']).count, 1,
+    '混入原始值时只该数那个对象');
+  assert.equal(X.subagentDispatchStats([{ turn: 1 }, 7, 'y']).batches, 1);
 });
 
 /* 157. dispatchSummaryText 的四个数都在（zh / en 各一句，键集相等由上面的断言守着） */
@@ -3254,6 +3353,17 @@ testExtra('162 formatDuration 小时级', () => {
   assert.equal(X.formatDuration(10080000, 'zh'), '2.8 小时');
   assert.equal(X.formatDuration(10080000, 'en'), '2.8h');
   assert.equal(X.formatDuration(7200000, 'zh'), '2 小时', '整数小时不许写成 2.0 小时');
+  /* 逐档扫整数小时：任何一格出现「N.0 小时」都红。
+   * 注意：实现里的 .replace(/\.0$/, '') 是**等价变异** —— Math.round((sec/3600)*10)/10 的结果
+   * 若带 .0 就说明它本来就是整数，而整数不带小数点，那条 replace 永远不命中，删了也没有
+   * 任何可观察差异。所以不为它编断言，改为把「可观察的输出形状」逐个钉死。 */
+  [1, 2, 3, 5, 10, 24].forEach((h) => {
+    const s = X.formatDuration(h * 3600000, 'zh');
+    assert.strictEqual(s, h + ' 小时', '整数小时写成: ' + s);
+    assert.strictEqual(/\.0\s*小时/.test(s), false, '整数小时带了 .0: ' + s);
+  });
+  assert.equal(X.formatDuration(5400000, 'zh'), '1.5 小时', '非整数小时保留一位小数');
+  assert.equal(X.formatDuration(12600000, 'zh'), '3.5 小时');
 });
 
 /* 163. 无效值一律空串（调用方据此整条不显示，绝不显示「0 秒」） */
@@ -3261,6 +3371,12 @@ testExtra('163 formatDuration 无效值一律空串', () => {
   [0, null, undefined, '', NaN, '-5', -5, Infinity, {}].forEach((v) => {
     assert.equal(X.formatDuration(v, 'zh'), '', '无效值应给空串，实际 ' + String(v) + ' → ' + X.formatDuration(v, 'zh'));
   });
+  // 亚秒级是有效耗时：说「1 秒」，绝不显示「0 秒」（Math.max(1, …) 就在守这个）
+  assert.equal(X.formatDuration(400, 'zh'), '1 秒', '400ms 必须说 1 秒，不能是 0 秒');
+  assert.equal(X.formatDuration(400, 'en'), '1s');
+  assert.equal(X.formatDuration(1, 'zh'), '1 秒', '1ms 也说 1 秒');
+  assert.equal(X.formatDuration(499, 'zh'), '1 秒');
+  assert.strictEqual(X.formatDuration(400, 'zh').indexOf('0 秒'), -1, '出现了 0 秒');
 });
 
 /* 164. 渲染 smoke：turn-end 带 durationMs → 该行文本含耗时 */
@@ -3318,6 +3434,16 @@ testExtra('166 slowestTurn 指向窗口内最慢的一轮', () => {
   const enRow = enTree.rows.filter((r) => r.name === 'turn-end' && r.seq === 3)[0];
   assert.ok(enRow, '英文树里最慢一轮也该有行');
   assert.equal(enRow.title, 'turn 2 · 2.8h');
+  /* 并列最慢：留先遇到的那条（seq 升序），结果稳定可复现。
+   * 专守实现里的 ms <= slowestTurn.ms —— 改成 < 会让后一条把前一条顶掉。 */
+  const tie = X.buildRelayTree([
+    { kind: 'user', seq: 1, time: 1000, content: 'hi' },
+    { kind: 'turn-end', seq: 2, time: 2000, turn: 1, reason: 'completed', durationMs: 5000 },
+    { kind: 'turn-end', seq: 3, time: 3000, turn: 2, reason: 'completed', durationMs: 5000 },
+    { kind: 'turn-end', seq: 4, time: 4000, turn: 3, reason: 'completed', durationMs: 5000 },
+  ], [], []);
+  assert.deepEqual(tie.slowestTurn, { seq: 2, turn: 1, ms: 5000 },
+    '并列时必须留先遇到的那条（seq 最小的），实际 ' + JSON.stringify(tie.slowestTurn));
   // 纯新增：rows / lanes 仍是数组，行结构没动
   assert.ok(Array.isArray(tree.rows) && Array.isArray(tree.lanes));
 });
@@ -3846,7 +3972,14 @@ testExtra('202 dispatchSummaryText 老 Host 没有 dispatch → 空串', () => {
 
 /* 203 形状坏了（字符串 / 数字 / 数组）→ 空串，且不许抛异常把整条会话视图打挂 */
 testExtra('203 dispatchSummaryText 形状坏了返回空串不抛', () => {
-  [['字符串', '89'], ['数字', 89], ['布尔', true], ['数组', []]].forEach((pair) => {
+  [['字符串', '89'], ['数字', 89], ['布尔', true], ['数组', []],
+    /* 函数不是数据记录（typeof 是 'function'）。带着 comparable / 四个数的函数能绕过
+     * 「comparable !== true」那条兜底，只有显式的 typeof !== 'object' 拦得住 ——
+     * 删掉那条守卫，这一项立刻红。 */
+    ['函数带字段', Object.assign(function () {}, {
+      comparable: true, count: 10, batches: 5, parallelism: 50, maxConcurrency: 4,
+    })],
+  ].forEach((pair) => {
     let out;
     assert.doesNotThrow(() => { out = X.dispatchSummaryText(pair[1], 'zh'); },
       '非对象输入（' + pair[0] + '）把 dispatchSummaryText 抛挂了');
@@ -4096,6 +4229,11 @@ testExtra('219 retries 缺失或坏形状 → 空串', () => {
     assert.strictEqual(X.retrySummaryText(v, 'zh'), '', '坏形状不该出文案: ' + JSON.stringify(v));
     assert.strictEqual(X.retrySummaryText(v, 'en'), '', '坏形状不该出文案(en): ' + JSON.stringify(v));
   });
+  /* 数组即使自带 total / kinds 也不是 retries 对象：typeof total 那条挡不住它，
+   * 只有 Array.isArray(retries) 这条守卫能拦（删掉它这一条就红）。 */
+  const arrWithTotal = Object.assign([], { total: 35, kinds: 2 });
+  assert.strictEqual(X.retrySummaryText(arrWithTotal, 'zh'), '', '数组带 total 也不是 retries 对象');
+  assert.strictEqual(X.retrySummaryText(arrWithTotal, 'en'), '', '数组带 total 也不是 retries 对象(en)');
 });
 
 /* 220 有效数据 {total:35,kinds:2} → 非空，中英都看得见 35 与 2（只断数字可见） */
@@ -4499,6 +4637,8 @@ testExtra('239 树视图 .gt-canvas 仍保留内联 minWidth: canvasW', () => {
   const m = /className: 'gt-canvas',[\s\S]{0,300}?style:\s*\{[^}]{0,200}?minWidth:\s*canvasW/.exec(src);
   assert.ok(m, 'gt-canvas 的内联 minWidth: canvasW 不见了（树视图横向滚动会坏）');
   const bodies = cssRuleBodies('.gt-canvas');
+  // 守卫：规则块找不到时 bodies 为空，下面的 forEach 在空数组上永远绿（真空真）
+  assert.ok(bodies.length >= 1, '找不到 .gt-canvas 规则块，断言不能空转');
   bodies.forEach((b) => assert.ok(!/min-width\s*:\s*0/.test(b),
     '.gt-canvas 的 CSS 里出现了 min-width:0，会压窄画布: ' + b.trim()));
 });
@@ -4568,6 +4708,18 @@ testExtra('244 未统计的原因说是预算：没有未统计行 / 不知道�
   const en = X.sessionBudgetNote({ scanned: 200 }, 741, 'en');
   assert.ok(en.indexOf('200') >= 0, 'en 没带预算数: ' + en);
   assert.ok(en.toLowerCase().indexOf('null') >= 0, 'en 要说清 null: ' + en);
+  // 只有一个正例时把 { n } 写死成 200 也不会红（Host 说 50 时提示仍写 200）。
+  // 换两个不同的预算数：任何「不读 info.scanned」的实现立刻红。
+  const zh50 = X.sessionBudgetNote({ scanned: 50 }, 741, 'zh');
+  assert.ok(zh50.indexOf('50') >= 0, '中文没带预算数 50: ' + zh50);
+  assert.strictEqual(zh50.indexOf('200'), -1, '预算数是 50 却报出 200（数字被写死）: ' + zh50);
+  const en50 = X.sessionBudgetNote({ scanned: 50 }, 741, 'en');
+  assert.ok(en50.indexOf('50') >= 0, 'en 没带预算数 50: ' + en50);
+  assert.strictEqual(en50.indexOf('200'), -1, 'en 预算数是 50 却报出 200: ' + en50);
+  // 再钉一次「用的是 info.scanned」：小数按 floor，不许原样带小数点
+  const zhFloor = X.sessionBudgetNote({ scanned: 1731.9 }, 741, 'zh');
+  assert.ok(zhFloor.indexOf('1731') >= 0, '预算数 1731.9 应按 floor 显示 1731: ' + zhFloor);
+  assert.strictEqual(zhFloor.indexOf('1731.9'), -1, '预算数不该带小数: ' + zhFloor);
 });
 
 /* 245 中英都有新文案；顺手把「统计没解出来」这个错说法钉住（missing 是目录读不到）。 */
@@ -4973,6 +5125,15 @@ testExtra('263 dismiss 键分动作，旧版键仍兼容', () => {
   const kRestart = X.staleDismissKindKey('restart', v);
   const kRefresh = X.staleDismissKindKey('refresh', v);
   assert.ok(kRestart && kRefresh && kRestart !== kRefresh, '两种动作必须是不同的键');
+  /* kind 维度：只有认识的 kind 才进键，未知动作必须退化成旧格式（前缀 + 版本号）。
+   * 之前只测了 restart / refresh 两个已知值，「任何 kind 都拼进键」那类改法不会红。 */
+  const kWhole = X.staleDismissKindKey('', v);
+  const kBogus = X.staleDismissKindKey('bogus', v);
+  assert.strictEqual(kBogus, kWhole, '未知 kind 必须退化成旧格式键，实际 ' + kBogus);
+  assert.strictEqual(kBogus.indexOf('bogus'), -1, '未知 kind 不许拼进键: ' + kBogus);
+  assert.ok(kBogus.endsWith(v), '旧格式键仍要以版本号结尾: ' + kBogus);
+  assert.strictEqual(X.staleDismissKindKey('Refresh', v), kWhole,
+    'kind 大小写敏感：Refresh 不是认识的 kind');
   assert.ok(kRestart.indexOf(X.STALE_DISMISS_PREFIX) === 0, '新键仍以前缀开头: ' + kRestart);
   assert.ok(kRestart.endsWith(v) && kRefresh.endsWith(v), '新键必须以完整版本号结尾（升级边界）');
   const prefix = X.STALE_DISMISS_PREFIX;
@@ -5165,8 +5326,14 @@ testExtra('272c 均匀度格没有定宽：4 位小数由标题让出宽度，�
   assert.ok(bodies.length >= 1, '找不到 .gt-session-evenness 规则块，断言不能空转');
   const all = bodies.join(' | ');
   assert.ok(/flex\s*:\s*0\s+0\s+auto/.test(all), '该格不是 flex:0 0 auto（会参与伸缩）: ' + all);
-  assert.strictEqual(/(?:^|;)\s*(?:min-)?width\s*:/.test(all), false,
-    '该格被加了定宽：4 位小数（0.8158 比 0.82 宽 2 字符）会被裁掉，必须一并放宽: ' + all);
+  // 定宽的每一种写法都要认：width / min-width / max-width / flex-basis / inline-size(逻辑宽) / size，
+  // 以及 flex 简写里带长度的第三段（flex:0 0 60px）。只认 min-width 会让 flex-basis:60px 溜过去。
+  const FIXED_W = /(?:^|[;{])\s*(?:min-width|max-width|width|inline-size|block-size|flex-basis|size)\s*:/;
+  assert.strictEqual(FIXED_W.test(all), false,
+    '该格被加了定宽（width / flex-basis / inline-size 等）：4 位小数（0.8158 比 0.82 宽 2 字符）会被裁掉，必须一并放宽: ' + all);
+  const FLEX_LEN = /(?:^|[;{])\s*flex\s*:\s*[^;{}]*?[\s,]\d+(?:px|%|em|rem|ch|ex)\b/;
+  assert.strictEqual(FLEX_LEN.test(all), false,
+    '该格的 flex 简写给了定长基值（例如 flex:0 0 60px），宽度不随标题让出: ' + all);
   assert.ok(/white-space\s*:\s*nowrap/.test(all), '该格必须 nowrap（换行会撑高整行）: ' + all);
 });
 
@@ -5564,16 +5731,26 @@ testExtra('295 会话列表是容器查询的容器（container-type:inline-size
 
 /* 296 至少两档，且宽档在前（先撤宽的格，再撤窄的格）。 */
 testExtra('296 存在 @container 且至少两档不同宽度，从宽到窄阶梯降级', () => {
-  const re = /@container\s*\(max-width:\s*(\d+)px\)/g;
+  /* 只认「@container (max-width: Npx) { 选择器 { … } }」这种真规则：注释里提到的阈值不参与。
+   * 原来的写法先 Set 去重、再取每档首次出现的下标比较 —— uniq 本来就按首次出现构造，
+   * 那个下标序列结构上必然单调递增，等于恒真（620 与 560 两条对调照样全绿）。
+   * 这里直接比原始序列：源码顺序必须从宽到窄，对调立刻红。 */
+  const re = /@container\s*\(max-width:\s*(\d+)px\)\s*\{\s*([^{}]+?)\s*\{/g;
   const found = [];
+  const targets = [];
   let m;
-  while ((m = re.exec(src))) found.push(Number(m[1]));
+  while ((m = re.exec(src))) {
+    found.push(Number(m[1]));
+    targets.push(m[2].trim());
+  }
   const uniq = Array.from(new Set(found));
   assert.ok(uniq.length >= 2,
     '@container 宽度档少于 2 个（拖窄侧栏没有阶梯降级）。现有: ' + JSON.stringify(found));
-  const firstIdx = uniq.map((w) => found.indexOf(w));
-  assert.deepEqual(firstIdx, firstIdx.slice().sort((a, b) => a - b),
-    '宽度档必须从大到小排列（宽档在前，窄档在后）。现有: ' + JSON.stringify(found));
+  assert.deepEqual(found.slice().sort((a, b) => b - a), found,
+    '宽度档必须按从宽到窄的源码顺序排列（宽档在前，窄档在后）。现有: ' + JSON.stringify(found));
+  /* 每一档得撤掉不同的东西：两档撤同一格 = 其中一档是死规则，阶梯降级名不副实 */
+  assert.strictEqual(Array.from(new Set(targets)).length, targets.length,
+    '有两个 @container 档撤的是同一个选择器（其中一档是死规则）。现有: ' + JSON.stringify(targets));
 });
 
 /* 297 两格必须都被 @container 覆盖：趋势 60px、均匀度 51px（2 位口径；4 位小数后最宽
@@ -8558,6 +8735,36 @@ testExtra('425 --pre-tag 报「本版新增」而不是整段跳过：计数只�
     assert.ok(m, '没有「本版新增：…区间 N 笔提交」这一行：\n' + res.out);
     assert.strictEqual(m[1], '3', '区间应覆盖 tag 之后的 3 笔提交（不是历史累积），实际 ' + m[1] + '\n' + res.out);
     assert.ok(/本版新增 2 笔未匹配提交/.test(res.out), '应报出区间内 2 笔未匹配（自指那笔不算）：\n' + res.out);
+    /* 上面几条只看得到 counts.unmatched（由 rows 分类算出）与不严格的退出码，谁都看不见 warns
+     * 数组本身：把「selfref 也算进 WARN」那种改法（脚本里 if (r.status === 'unmatched')
+     * 改成 || r.status === 'selfref'）只让 warns 变长，counts.unmatched 不变、非 strict 下
+     * exit 仍 0 —— 原来的断言全绿。所以这里真读 --json，直接咬 warns / selfRecorded。 */
+    const jr = runChangelogCli(['--pre-tag', '--json'], fx.dir);
+    assert.strictEqual(jr.status, 0, '夹具 --pre-tag --json 应 exit 0，实际 ' + jr.status + '\n' + jr.out);
+    const j = JSON.parse(jr.out);
+    assert.strictEqual(j.mode, 'pre-tag', '--pre-tag --json 的模式标记不对: ' + j.mode);
+    assert.strictEqual(j.failed, false, '非 strict 下不该判失败: ' + JSON.stringify(j.fails));
+    assert.ok(j.preTagWarn && j.preTagWarn.available === true, '本版新增统计不可用: ' + JSON.stringify(j.preTagWarn));
+    assert.strictEqual(j.preTagWarn.prevTag, 'v1.0.0', '区间起点应是上一个 tag v1.0.0，实际 ' + j.preTagWarn.prevTag);
+    assert.strictEqual(j.preTagWarn.total, 3, '区间应覆盖 3 笔提交，实际 ' + j.preTagWarn.total);
+    assert.deepEqual(j.preTagWarn.counts,
+      { matched: 0, exempt: 0, audited: 0, selfref: 1, unmatched: 2 },
+      '区间分类计数不对: ' + JSON.stringify(j.preTagWarn.counts));
+    // warns 必须恰好是那两笔真未匹配：自指那笔一旦混进来（被判 selfref 又塞进 WARN）这里就红
+    const warnHashes = j.warns.map((w) => w.hash).sort();
+    assert.deepEqual(warnHashes, [fx.plainHash, fx.delHash].sort(),
+      'warns 不是「恰好两笔真未匹配」（自指那笔混进来了？）: ' + JSON.stringify(j.warns));
+    assert.ok(!j.warns.some((w) => w.hash === fx.selfHash), '自指提交不该进 warns');
+    // selfRecorded 里要有它，且只算本版
+    assert.deepEqual(j.selfRecorded.map((s) => s.hash), [fx.selfHash],
+      'selfRecorded 应只含本版那一笔自指提交: ' + JSON.stringify(j.selfRecorded));
+    // strict 语义：warns 里真有两笔未匹配 → 升级为失败
+    const jrs = runChangelogCli(['--pre-tag', '--json', '--strict'], fx.dir);
+    assert.strictEqual(jrs.status, 1, '--strict 下有两笔未匹配应 exit 1，实际 ' + jrs.status + '\n' + jrs.out);
+    const js = JSON.parse(jrs.out);
+    assert.strictEqual(js.failed, true, '--strict 下 failed 应为 true');
+    assert.strictEqual(js.warns.length, 2, '--strict 下 warns 应仍是那两笔，实际 ' + JSON.stringify(js.warns));
+    // 人读输出那一行也留着（非 strict 下 WARN 不该把结论变红；数据侧由上面的 failed 断言盯）
     assert.ok(res.out.indexOf('PRE-TAG=PASS') >= 0, '非 strict 下 --pre-tag 不该因 WARN 变红：\n' + res.out);
     const real = runChangelogCli(['--pre-tag']);
     assert.strictEqual(real.status, 0, '真仓库 --pre-tag 应 exit 0，实际 ' + real.status + '\n' + real.out);

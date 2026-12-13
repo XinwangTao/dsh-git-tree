@@ -2,6 +2,54 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.96.0] - 2026-12-13
+
+**这一版把变异测试这把尺子从 `test/apps-host.mjs` 挪到 `test/logic.mjs` —— 上一版量的是 450 条运行断言，这一版量的是 2285 条。** 方法照旧：4 个并行切片各负责一段行区间（1199-2880 / 2881-4500 / 4501-6100 / 6101-8577），把仓库 `fs.cpSync` 到系统临时目录（排除 `.git`），在副本上**改坏 `client.js`**，看断言会不会变红；仓库里的 `client.js` 全程一个字节没动。共做 226 个变异，挖出 26 条「改了代码却不红」的断言：分布 12 / 9 / 4 / 1，其中 8 条同一个根因（`buildJsonExport` 值级零覆盖），还有一条是上一版自己刚写的 `test 425`。修的时候原有断言一条没删 —— 断言数 2285 → 2361（+76 条），`testExtra` 数不变（426），全部是在既有用例内加强。
+
+### Added
+
+- **`buildJsonExport` 的值级断言（8 条同一根因）。** 这个函数是「冻结契约」，但原断言只验了键名和 `typeof`：`topTools` 恒 `[]` 也不红（`forEach` 没有长度守卫 = 真空真）、`events.time` 恒 `null`、`isError` 取反、`lane.label` 恒 `null`、`history.noMore` 恒 `false` —— 五种变异全部 0 失败。现在按 fixture 真实值逐项钉死：`stats` 的 `events` / `lanes` / `errors` / `spanMs` 与 `topTools` 的 `name:count` 序列、`events` 的 `time` / `seq` / `isError` 逐行映射、`lanes` 的 `label` / `color` / `index` / `running` / `events` / `startMs` / `endMs` 七个数组、`history` 五值透传；所有 `forEach` 前都先加长度守卫（`Array.from(...).length === 5` 之类），空数组不再恒真。
+- **调用方算好的 `stats` 必须被采用。** 原来「内部 recompute 覆盖了调用方全量统计」不会红；现在传一份明显不同的 `stats` 进去，`outForged.stats` 必须逐字等于它。
+- **`generatedAt` 两条路径都有人管。** 原来只验「是字符串且可解析」，实现恒取 `new Date()` 也不红。现在调用方给了就必须逐字用它（`strictEqual`），没给时才回落到当前时间、且仍须是可解析的 ISO 时间。
+- **`test 244` 补两个不同预算数**（`scanned: 50` 与 `1731.9`）。原来唯一正例只有 `scanned: 200`，把 `{ n: Math.floor(n) }` 写死成 `{ n: 200 }` 全绿；现在中文 / 英文各红一条，写死任何一个数字都会红，`1731.9` 还顺带钉住「按 floor 显示、不许带小数」。
+- **`test 425` 改用 `--pre-tag --json`。** 原来只读 `counts.unmatched`、从不请求 `--json`，而 `PRE-TAG=PASS` 在非 strict 下恒真（`failed = fails>0 || (strict && warns>0)`）。现在直接咬 JSON：`mode`、`preTagWarn.counts`（matched / exempt / audited / selfref / unmatched）、`warns` 恰好两笔真未匹配、`selfRecorded` 单独只含那一笔自指提交，再加 `--strict` 下 exit 1 的语义。
+- **补 fixture 让 8 个原本被遮蔽的变异能变红**：5 次 start + 6 份 tokens（`tokenRatio` 算得出来但样本不足必须仍 `unknown`）、非 `null` 的原始值（数字 / 字符串 / 布尔 / 带字段的函数 / 带 `total` 的数组）、`400ms` 亚秒级（必须说「1 秒」，绝不许「0 秒」）、并列 `durationMs`（必须留先遇到的那条）、`.gt-canvas` 规则块找不到时不许空转、未知 `kind` 必须退化成旧格式键。
+
+### Changed
+
+- **恒真断言换成真的判据。** `assert.ok(!/gt-effect\[data-verdict="healthy"\]/.test(el.props.className))` 的被测对象是 JSX 类名串 `"gt-legend-hint gt-effect"`，**永远不可能含 CSS 选择器语法** —— 给它加 `[data-verdict="healthy"]` 也不红；注释说「验证 CSS 警示色」，实际什么都没验证。判据搬回 CSS 源码：`.gt-effect[data-verdict="…"]` 的选择器集合必须恰为 `churning` / `failing`；另加「基色是中性 token」与「类名里不许塞选择器语法」两条。
+- **`test 296` 的单调性同样恒真。** 先 `Set` 去重、再取每档首次出现的下标比较 —— `uniq` 本来就按首次出现构造，那个下标序列结构上必然递增，620 与 560 两条对调照样全绿。改成直接比原始序列（源码顺序必须从宽到窄），并要求两档撤的不是同一个选择器（否则其中一档是死规则）。
+- **`test 272c` 只认 `min-width` 会漏。** 定宽写成 `width` / `max-width` / `flex-basis` / `inline-size` / `flex:0 0 60px` 的都能溜过去；改成「所有定宽写法 + `flex` 简写里的定长基值」一起认。
+- **`HEAVY_MAX_ROWS` / `HEAVY_NODES` 那条期望值取自被测代码同一个常量 —— 只验了接线，没验值。** 本版只记录、没改成字面量：改成字面量会把「常量的未来调整」变成两处必须同步，那是另一种问题；这一条留作已知缺口，不在本版翻身。
+- **等价变异如实说明：`client.js` 里那段 `.replace(/\.0$/, "")` 是死代码。** `Math.round(x*10)/10` 的字符串永不带 `.0`，删掉没有任何可观察差异 —— 这是唯一保持全绿的变异。测试里写了注释说明为什么不为它编断言，改为把「可观察的输出形状」逐档钉死（1 / 2 / 3 / 5 / 10 / 24 小时都不许出现 `.0`）。
+- **历史段落一字未改。** v1.95.1 及更早段里的「425/425 / 534 ok」是当时的事实 —— 改它才是伪造。
+
+### Verified
+
+- **22/23 变异变红，且对照实验证明旧测试「全盲」**：
+
+```
+验证A：{n: Math.floor(n)} -> {n: 200}       红 1 条（244 的 zh50 断言）
+      对照：同一变异 + HEAD 版 test         PASS 425/425  <- 旧断言完全看不见
+
+验证B：unmatched -> unmatched || selfref     红 1 条（425 的 warns deepEqual）
+      对照：同一变异 + HEAD 版 test         PASS 425/425  <- 旧断言完全看不见
+```
+
+- **`node test/logic.mjs`：写本段之前 `PASS extras 425/425`、exit 0；写入之后 424/425，唯一红的是第 424 条**（它在真仓库上跑完整性检查并要求 exit 0，红的原因正是 F3：顶部版本 1.96.0 先于 `package.json` 的 1.95.1 与最新 tag v1.95.1 前进，闸门 F3（顶部版本 == package.json == 最新 tag）因此红。这是发布流程的预期中间态：本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段藏到别处。
+- **`node test/apps-host.mjs` → 534 ok / 0 FAIL、exit 0**（与上一版持平）。
+- **`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok  (0 条警告)`；`node scripts/docs-check.mjs` → `RESULT=passed`、失败 0 条 / 警告 0 条** —— 都没有回退。
+- **`node test/fresh.mjs` 31 ok、`node test/examples.mjs` 34 ok、`node scripts/audit-sort-keys.mjs --self-test` 18/18、`node scripts/pii-scan.mjs` → `PII clean`**，逐条 exit 0。
+- **如实记下 `--pre-tag` 的检查对象。** `package.json` 仍是 1.95.1（本版只允许改 CHANGELOG.md），所以 `npm run changelog:pre-tag` 检查的是 1.95.1 段：P1–P3 全过、`PRE-TAG=PASS`；P4 会提示「该段不是 CHANGELOG 里最新的一段」（只提示、不挡）。
+- **隔离副本的证据留在仓库状态里**：`git status --short` 只有 `test/logic.mjs` 与 `CHANGELOG.md` 两个修改；`client.js` 不在其中 —— 变异全部发生在临时副本里。
+
+### 已知限制
+
+1. **226 个变异是取样，不是 2285 条逐条变异。** 每个被测对象取 1~2 条代表断言；没被筛中的断言可能仍然是弱断言 —— 筛法是启发式，漏筛就是没查到。
+2. **没做组合变异**（同时改两处）。单点变异能红，不代表两处同时改也在监视下；能挡住一种改法，不保证挡住另一种。
+3. **有一个等价变异未被消除。** `client.js` 里那段 `.replace(/\.0$/, "")` 是死代码，删掉行为不变；测试只能钉住**可观察的输出形状**，钉不住这段代码的存在。
+4. **CSS 布局事实仍在 vm 沙箱里量不出。** 那些源码字面量契约只能验「规则还在」，验不了「渲染真的不溢出」。
+
 ## [1.95.1] - 2026-12-13
 
 **补丁版：v1.95.0 的 tag CI 红了，而 `main` 分支的 CI 是绿的 —— 同一份代码、两个环境、两种结论，说明红的是「测试对环境的假设」，不是产品逻辑。** 两条断言把一条**环境事实**（「`node` 在 PATH 上」）写成了**产品行为**（「放行 PATH 名是对的」）。产品代码一个字节没动：`isOnPath` 探不到就返回 false、`resolveExeTarget` 于是返回 null、路由报 400 `missing-exe` —— 这是安全默认值（宁可说找不到，也不谎报启动成功）。错的是测试：它把「本机能跑通」当成了「哪都能跑通」，于是本地永远绿、tag CI 永远红。版本号进 PATCH 位而不是 MINOR，因为修的是测试对环境的假设，不是新能力。
