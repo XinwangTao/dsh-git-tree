@@ -6230,12 +6230,215 @@ const m4HostSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
 const m4SortKeysSrc = (/const SESSION_SORT_KEYS = \[([^\]]*)\]/.exec(m4HostSrc) || [])[1] || ''
 const m4SortKeys = m4SortKeysSrc.split(',').map(k => k.trim().replace(/^'|'$/g, '')).filter(Boolean)
 const m4Idx = (k) => m4SortKeys.indexOf(k)
-ok('本版接线：SESSION_SORT_KEYS 22 个；argsCharsPerCall 紧跟 callDensityTrend、streamElsPerMsg 紧跟 userMessageShare；被驳回的 asstCharsPerMsg / outputTokensPerMsg 不在表里',
-  m4SortKeys.length === 22
+ok('接线：SESSION_SORT_KEYS 24 个（本段钉住 20 → 22 那一批的位置）；argsCharsPerCall 紧跟 callDensityTrend、streamElsPerMsg 紧跟 userMessageShare；被驳回的 asstCharsPerMsg / outputTokensPerMsg 不在表里',
+  m4SortKeys.length === 24
   && m4Idx('argsCharsPerCall') > 0 && m4Idx('argsCharsPerCall') === m4Idx('callDensityTrend') + 1
   && m4Idx('streamElsPerMsg') > 0 && m4Idx('streamElsPerMsg') === m4Idx('userMessageShare') + 1
   && m4SortKeys[m4SortKeys.length - 1] === 'callGapCv'
   && ['asstCharsPerMsg', 'outputTokensPerMsg'].every(k => m4Idx(k) < 0),
+  'n=' + m4SortKeys.length + ' keys=' + m4SortKeys.join(','))
+
+
+/* ===== 最后两个候选（本版）：toolLatencyMedianMs / reasoningShare =====
+ * 两个都在 24 键候选表上过了双口径复核（window 200 / full 1367，任一 |rho| > 0.8 即驳回）：
+ *   toolLatencyMedianMs  0.7305 / 0.5984  → 通过（窗口那 0.7305 只有 44 对样本，距线 6.95pp）
+ *   reasoningShare       0.3527 / 0.3834  → 通过
+ * 口径的两个关键决定（都在 index.js 的纯函数注释里写全了，这里只钉行为）：
+ *   ① toolLatency 按 **callId** 配对，不按 (turn,step)、也不按 seq 相邻 —— 两条调用交错发出、
+ *      result 乱序回来时只有身份配对是对的。m5-pairing 就是拿这个咬人的：
+ *      正确配对 = [100, 1900] → 中位数 1000；按「下一条结果」配 = [400, 1900] → 中位数 1150。
+ *   ② reasoningShare 取「非空 reasoning 文本」而不是「有 reasoning 块」：
+ *      全量 114911 个 reasoning 块里 41221 个的 text 是空串（35.9%），
+ *      「有块」的会话占比中位数 0.986、43.3% 正好 1.0 —— 那是开关，不是指标。
+ *      m5-ratio 里 4 条消息只有 2 条带非空 reasoning 文本 → 0.5（把空块算进去得 0.75，红）。
+ * 铁律：算不出来给 null，绝不伪造 0（分母 0 / 一对都配不上 → null）；
+ *      而「有数据、算出来真的是 0」是有效观测（m5-zero），不是 null。
+ */
+const M5_ROOT = join(FIXTURE_DIR, 'sessions-metric5')
+const M5_PROJECT = join(M5_ROOT, '--metric5--')
+mkdirSync(M5_PROJECT, { recursive: true })
+
+/** 一条 tool/call：callId 在 data.callId（实测形状）。 */
+const m5Call = (seq, time, callId) => ({
+  type: 'tool/call', seq, time,
+  data: { turn: 1, step: 1, callId, name: 'bash', arguments: '' },
+})
+/** 一条 tool/result：**没有** data.callId，只有 data.toolCallId 与 data.message.source.callId
+ *  （实测形状 —— 只认 data.callId 的实现会把每一条结果都配丢）。 */
+const m5Result = (seq, time, callId) => ({
+  type: 'tool/result', seq, time,
+  data: {
+    toolCallId: callId,
+    message: { role: 'tool', content: [{ type: 'text', text: 'ok' }], source: { kind: 'tool', callId } },
+  },
+})
+/** 一条 assistant/message：content 里放 reasoning / text 块（reasoning 的 text 可以是空串）。 */
+const m5Msg = (seq, blocks) => ({
+  type: 'assistant/message', seq, time: 2000 + seq,
+  data: { turn: 1, step: 1, message: { role: 'assistant', content: blocks, source: { kind: 'model' }, id: 'msg-' + seq } },
+})
+
+// ① 具体值：
+//    toolLatencyMedianMs = median([1120-1000, 5090-5000]) = median([120, 90]) = 105
+//      （偶数个配对取中间两值平均 —— 取整或取小的那个都会红）
+//    reasoningShare = 2 / 4 = 0.5
+//      4 条消息：非空 reasoning('abc') / **空 reasoning** / 非空 reasoning('xy')+text / 纯 text
+//      把空块也算进去 → 0.75（红）；把「有块就算」当判据 → 0.75（红）
+//    ⚠️ 结果**乱序**回来（cb 先到）：说明这一行不是靠「调用顺序 = 结果顺序」蒙对的。
+writePlainSession(join(M5_PROJECT, 'm5-ratio'), [
+  { type: 'session', version: 4 },
+  m5Call(1, 1000, 'ca-1'),
+  m5Call(2, 5000, 'cb-2'),
+  m5Result(3, 5090, 'cb-2'),
+  m5Result(4, 1120, 'ca-1'),
+  m5Msg(5, [{ type: 'reasoning', text: 'abc' }]),
+  m5Msg(6, [{ type: 'reasoning', text: '' }]),
+  m5Msg(7, [{ type: 'reasoning', text: 'xy' }, { type: 'text', text: 'hello' }]),
+  m5Msg(8, [{ type: 'text', text: 'only text' }]),
+], new Date(NOW - 11000))
+
+// ② 有数据但**算出来真的是 0**：call 与 result 同一毫秒 → 0ms；有消息、reasoning 文本全空 → 0
+//    （把任何一处「算不出来」的判据提前到 0 上，这条就红：0 会被写成 null）
+writePlainSession(join(M5_PROJECT, 'm5-zero'), [
+  { type: 'session', version: 4 },
+  m5Call(1, 1000, 'cz-1'),
+  m5Result(2, 1000, 'cz-1'),
+  m5Msg(3, [{ type: 'reasoning', text: '' }]),
+], new Date(NOW - 10500))
+
+// ③ 有调用、**没有任何 result** → toolLatencyMedianMs = null（分母 0，绝不伪造 0ms）；
+//    同一行的 reasoningShare = 0 证明只有延迟这一支降级（不是整行没量到）
+writePlainSession(join(M5_PROJECT, 'm5-nopair'), [
+  { type: 'session', version: 4 },
+  m5Call(1, 1000, 'cn-1'),
+  m5Msg(2, [{ type: 'reasoning', text: '' }]),
+], new Date(NOW - 10000))
+
+// ④ 有调用也有结果、**没有任何 assistant/message** → reasoningShare = null（分母 0）；
+//    延迟照算 1050 - 1000 = 50（若把「没有消息」也当成「没量到」整行 null，这里就红）
+writePlainSession(join(M5_PROJECT, 'm5-nomsg'), [
+  { type: 'session', version: 4 },
+  m5Call(1, 1000, 'cm-1'),
+  m5Result(2, 1050, 'cm-1'),
+], new Date(NOW - 9500))
+
+// ⑤ 配对方式：两条调用交错 + 结果乱序 + 一条**配不上的孤儿结果**。
+//    调用：ca@10000、cb@11000；结果按到达顺序：孤儿@10400、cb@12900、ca@10100。
+//    callId 配对 → [10100-10000, 12900-11000] = [100, 1900] → 中位数 1000。
+//    「下一条结果」配对 → [10400-10000, 12900-11000] = [400, 1900] → 中位数 1150（红）。
+writePlainSession(join(M5_PROJECT, 'm5-pairing'), [
+  { type: 'session', version: 4 },
+  m5Call(1, 10000, 'cp-a'),
+  m5Call(2, 11000, 'cp-b'),
+  m5Result(3, 10400, 'cp-ghost'),
+  m5Result(4, 12900, 'cp-b'),
+  m5Result(5, 10100, 'cp-a'),
+], new Date(NOW - 9000))
+
+// ⑥ 负延迟（时钟倒挂）必须剔除：ca@5000→4000 是 -1000（剔除），cb@1000→1300 是 300
+//    → 中位数 300。夹成 0 得 150（红）；照收得 -350（红）
+writePlainSession(join(M5_PROJECT, 'm5-neg'), [
+  { type: 'session', version: 4 },
+  m5Call(1, 5000, 'cq-a'),
+  m5Call(2, 1000, 'cq-b'),
+  m5Result(3, 4000, 'cq-a'),
+  m5Result(4, 1300, 'cq-b'),
+], new Date(NOW - 8500))
+
+process.env.GITTREE_SESSIONS_ROOT = M5_ROOT
+mod.resetSessionsCache()
+const m5Res = await call('/git-tree/sessions?limit=200')
+const m5Rows = (m5Res.body || {}).sessions || []
+const m5ById = Object.fromEntries(m5Rows.map(s => [s.id, s]))
+const m5Val = (id, k) => (m5ById[id] || {})[k]
+
+// M5-1) 字段契约：每行都有这两个键；值只允许 null / 有限非负数；
+//    toolLatencyMedianMs 是整毫秒或 .5（偶数个配对的中位数），reasoningShare 在 [0,1] 且 4 位小数
+ok('每行都有 toolLatencyMedianMs / reasoningShare 键，值为 null 或有限非负数；延迟是整数或 .5、占比在 [0,1] 且 4 位小数',
+  m5Rows.length === 6
+  && m5Rows.every(s => Object.prototype.hasOwnProperty.call(s, 'toolLatencyMedianMs')
+    && (s.toolLatencyMedianMs === null
+      || (typeof s.toolLatencyMedianMs === 'number' && Number.isFinite(s.toolLatencyMedianMs) && s.toolLatencyMedianMs >= 0
+        && Math.abs(s.toolLatencyMedianMs * 2 - Math.round(s.toolLatencyMedianMs * 2)) < 1e-9)))
+  && m5Rows.every(s => Object.prototype.hasOwnProperty.call(s, 'reasoningShare')
+    && (s.reasoningShare === null
+      || (typeof s.reasoningShare === 'number' && Number.isFinite(s.reasoningShare)
+        && s.reasoningShare >= 0 && s.reasoningShare <= 1
+        && Math.abs(s.reasoningShare * 10000 - Math.round(s.reasoningShare * 10000)) < 1e-9))),
+  JSON.stringify(m5Rows.map(s => s.id + ':' + [s.toolLatencyMedianMs, s.reasoningShare].join('/'))))
+
+// M5-2) 具体值：延迟 105（120 与 90 的平均 —— 偶数配对不取整）、占比 0.5（4 条里 2 条带非空 reasoning）
+ok('toolLatencyMedianMs = 105（[120,90] 的中间两值平均）且 reasoningShare = 0.5（4 条消息里 2 条带非空 reasoning 文本）',
+  m5Val('m5-ratio', 'toolLatencyMedianMs') === 105 && m5Val('m5-ratio', 'reasoningShare') === 0.5,
+  'latency=' + m5Val('m5-ratio', 'toolLatencyMedianMs') + ' share=' + m5Val('m5-ratio', 'reasoningShare'))
+
+// M5-3) 真实 0 不是 null：同一毫秒返回 = 0ms；有消息但 reasoning 文本全空 = 0
+ok('真实 0：m5-zero 的 toolLatencyMedianMs === 0（同一毫秒返回）且 reasoningShare === 0（有消息、非空 reasoning 一条都没有）',
+  Object.is(m5Val('m5-zero', 'toolLatencyMedianMs'), 0) && Object.is(m5Val('m5-zero', 'reasoningShare'), 0),
+  'latency=' + m5Val('m5-zero', 'toolLatencyMedianMs') + ' share=' + m5Val('m5-zero', 'reasoningShare'))
+
+// M5-4) 铁律：没有 result（分母 0）→ null；没有 assistant/message（分母 0）→ null；另一支照算
+ok('铁律：m5-nopair 没有 result → toolLatencyMedianMs === null（且 reasoningShare=0）；m5-nomsg 没有消息 → reasoningShare === null（且延迟=50）',
+  m5Val('m5-nopair', 'toolLatencyMedianMs') === null
+  && Object.is(m5Val('m5-nopair', 'reasoningShare'), 0)
+  && m5Val('m5-nomsg', 'reasoningShare') === null
+  && m5Val('m5-nomsg', 'toolLatencyMedianMs') === 50,
+  JSON.stringify({ nopair: [m5Val('m5-nopair', 'toolLatencyMedianMs'), m5Val('m5-nopair', 'reasoningShare')], nomsg: [m5Val('m5-nomsg', 'toolLatencyMedianMs'), m5Val('m5-nomsg', 'reasoningShare')] }))
+
+// M5-5) 配对方式正确：callId 配 [100,1900] → 1000；「下一条结果」会配成 [400,1900] → 1150（红）
+ok('配对按 callId：交错调用 + 乱序结果 + 孤儿结果 → 中位数 1000（按「下一条结果」配会得到 1150）',
+  m5Val('m5-pairing', 'toolLatencyMedianMs') === 1000,
+  'm5-pairing=' + m5Val('m5-pairing', 'toolLatencyMedianMs'))
+
+// M5-6) 负延迟被剔除而不是夹成 0：[-1000, 300] → 300（夹成 0 得 150，照收得 -350）
+ok('负延迟剔除：m5-neg 的时钟倒挂 -1000ms 不参与中位数 → 300（不是 150、不是 -350）',
+  m5Val('m5-neg', 'toolLatencyMedianMs') === 300,
+  'm5-neg=' + m5Val('m5-neg', 'toolLatencyMedianMs'))
+
+// M5-7) 纯函数边界（reasoningShareOf）：0.5 / 真实 0 / 分母 0 / 没读到文件 / 分子>分母 一律按铁律
+const m5PureShare = [
+  mod.reasoningShareOf(2, 4, 1),   // 0.5
+  mod.reasoningShareOf(0, 4, 1),   // 0（有消息、非空 reasoning 一条都没有）
+  mod.reasoningShareOf(0, 0, 1),   // null（分母 0）
+  mod.reasoningShareOf(2, 0, 1),   // null（分母 0，且 2 不被丢掉）
+  mod.reasoningShareOf(2, 4, 0),   // null（没读到文件）
+  mod.reasoningShareOf(5, 4, 1),   // null（分子大于分母 = 坏数据，不夹取）
+]
+ok('reasoningShareOf 边界：2/4=0.5；0/4=0（真实 0）；分母 0 / 没读到文件 / 分子>分母 一律 null',
+  m5PureShare[0] === 0.5 && Object.is(m5PureShare[1], 0) && m5PureShare[2] === null
+  && m5PureShare[3] === null && m5PureShare[4] === null && m5PureShare[5] === null,
+  JSON.stringify(m5PureShare))
+
+// M5-8) 纯函数边界（toolLatencyMedianMsOf）：乱序按 id 配 → 105；同毫秒 → 真 0；
+//    全负 → null；无配对 → null；没读到文件 → null；同 id 重复按到达顺序第 i 配第 i；奇数个取中间值
+const m5PureLat = [
+  mod.toolLatencyMedianMsOf(
+    [{ id: 'a', time: 1000 }, { id: 'b', time: 5000 }],
+    [{ id: 'b', time: 5090 }, { id: 'a', time: 1120 }], 1),  // 105
+  mod.toolLatencyMedianMsOf([{ id: 'a', time: 1000 }], [{ id: 'a', time: 1000 }], 1),  // 0（真实 0）
+  mod.toolLatencyMedianMsOf([{ id: 'a', time: 2000 }], [{ id: 'a', time: 1000 }], 1),  // null（全负）
+  mod.toolLatencyMedianMsOf([{ id: 'a', time: 1000 }], [], 1),                          // null（无配对）
+  mod.toolLatencyMedianMsOf([{ id: 'a', time: 1000 }], [{ id: 'a', time: 1200 }], 0),  // null（没读到文件）
+  mod.toolLatencyMedianMsOf(
+    [{ id: 'a', time: 1000 }, { id: 'a', time: 1000 }],
+    [{ id: 'a', time: 1100 }, { id: 'a', time: 1300 }], 1),                              // 200（[100,300] 平均）
+  mod.toolLatencyMedianMsOf(
+    [{ id: 'a', time: 1000 }, { id: 'b', time: 1000 }, { id: 'c', time: 1000 }],
+    [{ id: 'c', time: 1300 }, { id: 'a', time: 1100 }, { id: 'b', time: 1200 }], 1),     // 200（奇数个取中间值）
+]
+ok('toolLatencyMedianMsOf 边界：乱序按 id 配=105；同毫秒=0（真实 0）；全负/无配对/没读到文件=null；重复 id 按到达顺序=200；奇数个取中间值=200',
+  m5PureLat[0] === 105 && Object.is(m5PureLat[1], 0) && m5PureLat[2] === null
+  && m5PureLat[3] === null && m5PureLat[4] === null && m5PureLat[5] === 200 && m5PureLat[6] === 200,
+  JSON.stringify(m5PureLat))
+
+// M5-9) 接线（22 → 24）：两个新键都在表里且位置符合语义分组，callGapCv 仍是最后一个，
+//    447 的 resultCharsPerCall 紧邻 eventsPerCall 锚点未被打断。
+ok('接线（22 → 24）：reasoningShare 紧跟 streamElsPerMsg、toolLatencyMedianMs 紧跟 stepMedianMs、callGapCv 仍末端、447 锚点未动',
+  m4SortKeys.length === 24
+  && m4Idx('reasoningShare') > 0 && m4Idx('reasoningShare') === m4Idx('streamElsPerMsg') + 1
+  && m4Idx('toolLatencyMedianMs') > 0 && m4Idx('toolLatencyMedianMs') === m4Idx('stepMedianMs') + 1
+  && m4SortKeys[m4SortKeys.length - 1] === 'callGapCv'
+  && m4Idx('resultCharsPerCall') === m4Idx('eventsPerCall') + 1,
   'n=' + m4SortKeys.length + ' keys=' + m4SortKeys.join(','))
 
 delete process.env.GITTREE_SESSIONS_ROOT

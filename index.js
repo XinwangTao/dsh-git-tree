@@ -587,7 +587,27 @@ const SESSIONS_MAX_OFFSET = 100000
  * **两个新键都远低于 0.8 的共线线**（22 键重跑：0.5701 / 0.4688，取两个口径里大的那个），是新的独立轴。
  *  排序值同样由 sortValue 的通用数字分支给出（0 是有效观测，只有 null 交给末尾规则），
  *  不需要新的显式分支。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'callGapCv']
+/* 本版 22 → 24 键：**最后两个候选**（toolLatencyMedianMs / reasoningShare）在同一套双口径下判定。
+ *  复核命令仍是 `node scripts/audit-sort-keys.mjs --lens both --skip-overlap`
+ *  （window = 生产窗口 200 个会话 / full = 全量 1367 个会话，任一 |rho| > 0.8 即否决）。
+ *  24 键实测的 max|rho|（window / full）：
+ *    toolLatencyMedianMs  0.7305 / 0.5984  → 通过（窗口口径最高那对是 toolEvenness，只有 44 对）
+ *    reasoningShare       0.3527 / 0.3834  → 通过（最高的是 toolLatencyMedianMs）
+ *  ⚠️ **toolLatencyMedianMs 距 0.8 的共线线只有 6.95pp**（0.7305 → 0.8），而且窗口口径上
+ *  那个 0.7305 是在 **44 对**样本上算的（toolEvenness 覆盖率只有 22%，大部分会话没有它的值）。
+ *  小样本的秩相关本来就容易逼近 ±1，随语料增长它可能越线 —— 那时应当按「共线」撤掉它，
+ *  而不是把阈值调高。全量口径 0.5984（1332 对）才是有统计意义的那一个。
+ *  toolLatencyMedianMs（第 23 个位置）插在 stepMedianMs 之后、callGapCv 之前：三者都是**墙钟耗时**
+ *  （后台任务总时长 / 一个推理步骤 / 一次工具调用这一跳），相邻放便于对照「时间花在哪一层」。
+ *  仍然不在末尾：callGapCv 继续守着 373 号用例的「列表最后一个键」锚点。
+ *  reasoningShare（第 17 个位置）插在 streamElsPerMsg 之后、callsPerTurn 之前：它和 streamElsPerMsg
+ *  **共用同一个分母**（assistant/message 条数）—— 一个问「一条消息被切成几块」、
+ *  一个问「多少条消息真的带推理正文」，是同一个单位的两个面，紧挨着排。
+ *  两者的口径选择都写在各自的纯函数注释里（toolLatencyMedianMsOf / reasoningShareOf）：
+ *  **reasoning 占比取「非空文本」而不是「有块」** —— 后者在 1366 个会话上有 43.3% 正好等于 1.0
+ *  （114911 个 reasoning 块里 41221 个是空串占位），那是开关不是指标。
+ *  排序值同样由 sortValue 的通用数字分支给出（0 是有效观测，只有 null 交给末尾规则）。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -1170,6 +1190,16 @@ function publicSession(session, burn) {
      * null = 没量到 / 没有消息 / **一条带 stream 数组的消息都没有**；
      * 有消息而 stream 全空 → **0 会原样发出去**。 */
     streamElsPerMsg: typeof session.streamElsPerMsg === 'number' ? session.streamElsPerMsg : null,
+    /* 工具调用延迟中位数（毫秒，本版起也是排序键）：同一个 measureSession 里按 callId
+     * 配对 tool/call → tool/result 后的耗时中位数（偶数个配对可能带 .5）。
+     * null = 没量到 / 一对都配不上（没有工具调用，或结果都没带 callId）/ 耗时全坏；
+     * **0 会原样发出去** —— 那是「这次调用在同一毫秒返回」这个有效观测。 */
+    toolLatencyMedianMs: typeof session.toolLatencyMedianMs === 'number' ? session.toolLatencyMedianMs : null,
+    /* reasoning 占比（4 位小数，本版起也是排序键）：带非空 reasoning 文本的
+     * assistant/message 条数 ÷ assistant/message 条数。null = 没量到 / 一条消息都没有；
+     * **0 会原样发出去** —— 那是「读到了消息、里面一条非空 reasoning 文本都没有」这个有效观测
+     * （不是「没量到」）。口径为什么是「非空文本」而不是「有块」，见 reasoningShareOf。 */
+    reasoningShare: typeof session.reasoningShare === 'number' ? session.reasoningShare : null,
     /* 这一行的统计到底算出来了没有（布尔，永远有值，不是 null）：
      *   true  = 字段是量出来的结论 —— toolCalls 的 0 就是真的 0 次调用；
      *   false = 超预算 / 本机解不动 .zstd / 解压失败，字段被 NO_STATS 顶成 null。
@@ -1463,6 +1493,19 @@ function makeCounter() {
      * data.argsRaw / data.args 在 tool/call 上出现 0 次；由 toolArgsChars 认全几种写法，
      * 别在这里另写一套判据（本仓库被字段名坑过三次）。 */
     toolArgChars: 0,
+    /* 工具调用延迟中位数（toolLatencyMedianMs）的原料：tool/call 与 tool/result 的
+     * { id, time }。两边各收一个数组、到 measureSession 末尾再按 callId 配对 —— 与
+     * stepMedianMs 同一条纪律：多文件拼接 / 乱序时扫码顺序不保证等于事件顺序，
+     * 边扫边配会把「先 result 后 call」的拼法算成配对失败。
+     * 只存两个小字段（callId 字符串 + 毫秒时间戳），不留任何正文；一条结果只配一次。 */
+    toolCallTimes: [],
+    toolResultTimes: [],
+    /* reasoning 占比（reasoningShare）的分子：带**非空 reasoning 文本**的
+     * assistant/message 条数。与 asstMessages 同一趟解析里数出来，不额外读盘。
+     * ⚠️ 只数「有块」会量成「开关有没有开」：全量实测 114911 个 reasoning 块里
+     * 41221 个的 text 是空串（占 35.9%），所以有块的会话占比中位数 0.986、
+     * 43.3% 的会话正好是 1.0 —— 那接近恒定值，不是指标。见本文件 reasoningShareOf。 */
+    asstReasonMsgs: 0,
     /* 三条 assistant/message 口径（asstCharsPerMsg / outputTokensPerMsg / streamElsPerMsg，
      * v1.84.0）的原料：与 usage.inputTokens 那一支**共用同一次解析**，不为这三个数再 parse
      * 一遍 3 万行的大会话。
@@ -1511,6 +1554,12 @@ function makeCounter() {
             /* 参数字数（argsCharsPerCall，v1.84.0）与派发结构共用这次解析：一条调用一条地加，
              * 不留参数正文（大会话 30MB，留下任何按条计的正文都是白烧内存）。 */
             acc.toolArgChars += toolArgsChars(record)
+            /* 工具调用延迟的 start 端：只收 callId 与时间戳都合法的记录（缺一个就配不上，
+             * 不许猜 —— 与 resultTextChars / stepMedianMs 同一条纪律）。 */
+            if (typeof record.time === 'number' && Number.isFinite(record.time)) {
+              const callId = callIdOf(data)
+              if (callId) acc.toolCallTimes.push({ id: callId, time: record.time })
+            }
             if (DISPATCH_TOOL_NAMES.has(toolName)) {
               acc.dispatchCalls.push({ turn: data.turn, step: data.step, name: toolName })
             } else if (toolName === WAIT_TOOL_NAME) {
@@ -1584,6 +1633,9 @@ function makeCounter() {
               acc.asstStreamEls += streamEls
               acc.asstStreamHits += 1
             }
+            /* reasoning 占比（reasoningShare）的分子：这条消息里**非空 reasoning 文本**的
+             * 字数 > 0 才算「有推理正文」；「有块但 text 是空串」不算（实测占 35.9% 的块）。 */
+            if (reasoningTextChars(record) > 0) acc.asstReasonMsgs += 1
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
@@ -1635,6 +1687,13 @@ function makeCounter() {
             /* 返回字数（resultCharsPerCall，v1.83.0）与失败计数共用这次解析：
              * 分子只数正文 text 块，一条结果一条地加，不存正文（大会话 30MB 不留正文副本）。 */
             acc.resultChars += resultTextChars(record)
+            /* 工具调用延迟的 end 端：与上面同一趟解析，只收 callId + 时间戳都合法的记录。
+             * 结果没有自己的「调用时间」，配不上的结果**不进中位数分母** ——
+             * 它是「没观测到这次调用」，不是「0 毫秒」。 */
+            if (typeof record.time === 'number' && Number.isFinite(record.time)) {
+              const callId = callIdOf(record.data)
+              if (callId) acc.toolResultTimes.push({ id: callId, time: record.time })
+            }
           }
         } catch { /* 半行/坏 JSON：不计数，也不让整条清单失败 */ }
       }
@@ -1842,6 +1901,30 @@ function asstTextChars(record) {
     if ((part.type === 'text' || part.type === 'reasoning') && typeof part.text === 'string') {
       chars += part.text.length
     }
+  }
+  return chars
+}
+
+/**
+ * 一条 assistant/message 里**非空 reasoning 文本**的字数（reasoningShare 的判据原料）。
+ *
+ * 为什么不是「有没有 reasoning 块」：全量实测（1366 个会话 / 123060 条 assistant/message /
+ * 114911 个 reasoning 块）**41221 个块的 text 是空串**（35.9%），只有 1 个会话「有块但一条非空都没有」。
+ * 于是「有块的消息占比」中位数 0.986、43.3% 的会话正好 1.0 —— 它量的是「reasoning 开关开没开」，
+ * 不是「用了多少」，那接近恒定值（恒定值不是指标）。
+ * 只数 reasoner 真正吐出正文的那部分：text 是字符串且 trim 后非空。
+ * 空白串（实测 0 个）与空串同等看待 —— 它们都不算「有推理正文」。
+ * 与 asstTextChars 一样整块跳过 tool-call / image 块：它们不是推理正文。
+ */
+function reasoningTextChars(record) {
+  const data = record && record.data && typeof record.data === 'object' ? record.data : null
+  const message = data && data.message && typeof data.message === 'object' ? data.message : null
+  const content = message && Array.isArray(message.content) ? message.content : null
+  if (!content) return 0
+  let chars = 0
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue
+    if (part.type === 'reasoning' && typeof part.text === 'string' && part.text.trim()) chars += part.text.length
   }
   return chars
 }
@@ -2489,6 +2572,12 @@ const NO_STATS = {
   /* 每条 assistant 消息平均几个 stream 元素同理：没量到 / 没有消息 / 一条带 stream 数组的消息都没有
    * → null；有消息而 stream 为空数组才是真实的 0。 */
   streamElsPerMsg: null,
+  /* 工具调用延迟中位数（毫秒）同理：没量到 / 一对 call+result 都配不上 → null，
+   * 绝不拿 0 冒充「零延迟」（0 是「同一毫秒返回」这个有效观测，由 measureSession 给）。 */
+  toolLatencyMedianMs: null,
+  /* reasoning 占比（4 位小数）同理：没量到 / 一条 assistant/message 都没有 → null。
+   * 有消息而一条带非空 reasoning 文本的都没有 → **真实的 0**（由 measureSession 给）。 */
+  reasoningShare: null,
 }
 
 /* /stats 响应里**原样发出去**的嵌套统计对象（其余统计字段都是标量）。
@@ -2587,6 +2676,12 @@ async function measureSession(session, deadline) {
   /* 每条 assistant 消息平均几个 stream 元素（streamElsPerMsg，v1.84.0）：同理要带「带 stream 的
    * 条数」，一条 stream 数组都没有 = 没观测到，不是「0 个元素」。 */
   const streamElsPerMsg = streamElsPerMsgOf(counter.asstStreamEls, counter.asstStreamHits, counter.asstMessages, readFiles)
+  /* 工具调用延迟中位数（toolLatencyMedianMs，本版）：同一趟扫描里收齐的 call/result 两个数组，
+   * 按 callId 配对后取耗时中位数。原始 {id,time} 数组到这一行就折算掉，不进 /sessions 清单。 */
+  const toolLatencyMedianMs = toolLatencyMedianMsOf(counter.toolCallTimes, counter.toolResultTimes, readFiles)
+  /* reasoning 占比（reasoningShare，本版）：分子是「带非空 reasoning 文本的消息条数」
+   * （与 asstMessages 同一次解析数出来），分母复用 asstMessages —— 不另起一套消息口径。 */
+  const reasoningShare = reasoningShareOf(counter.asstReasonMsgs, counter.asstMessages, readFiles)
   /* 节奏与有效性都只带结论对象，不带原始数组：调用方（/sessions 的 200 条清单）不需要。 */
   return {
     title: counter.title,
@@ -2652,6 +2747,14 @@ async function measureSession(session, deadline) {
     /* 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0）：Σ data.stream.length ÷ 条数。
      * ⚠️ 没有消息 / **一条带 stream 数组的消息都没有** → **null**；有消息而 stream 全空 → 真实的 0。 */
     streamElsPerMsg,
+    /* 工具调用延迟中位数（毫秒，本版）：tool/result.time - tool/call.time，按 callId 配对后取中位数。
+     * ⚠️ 一对都配不上 → **null**，不是 0 —— 0 读起来是「每次调用都在同一毫秒返回」。
+     * 有配对且耗时真的是 0 → **真实的 0**（同一毫秒返回）；负耗时已在中位数函数里剔除。 */
+    toolLatencyMedianMs,
+    /* reasoning 占比（4 位小数，本版）：带非空 reasoning 文本的消息 ÷ assistant 消息条数。
+     * ⚠️ 一条 assistant/message 都没有 → **null**；有消息、一条非空 reasoning 都没有 → 真实的 0。
+     * 口径选「非空文本」而不是「有块」的理由见 reasoningShareOf 的注释（后者接近恒定值）。 */
+    reasoningShare,
     // 回合耗时：同样在这一趟扫描里收齐 turn/start + turn/end，不额外读盘
     turns,
     // 重试结构：同一趟扫描里收齐 llm/retry 的 failure.code，不额外读盘
@@ -2932,6 +3035,100 @@ export function streamElsPerMsgOf(totalEls, streamHits, messageCount, readFiles)
   if (!(typeof streamHits === 'number' && Number.isFinite(streamHits) && streamHits > 0)) return null
   if (!(typeof totalEls === 'number' && Number.isFinite(totalEls) && totalEls >= 0)) return null
   return Math.round((totalEls / messageCount) * 100) / 100
+}
+
+/**
+ * 一次工具调用典型要等多久（毫秒中位数）：
+ *   toolLatencyMedianMs = median(tool/result.time - tool/call.time)，按 **callId** 配对
+ * 「发出去 → 拿回来」的墙钟耗时。与 stepMedianMs（一个推理步骤）、jobDurationMs（后台任务）
+ * 是三个不同粒度的耗时：它量的是**工具这一跳**本身（读写文件、跑命令、等一次检索）。
+ *
+ * 配对口径：按 **callId** 分组，同一个 id 下第 i 个 call 配第 i 个 result。
+ *   为什么是 callId 而不是 (turn, step) 或 seq 相邻：callId 是这次调用的**身份**，
+ *   它不依赖「两个数字单调」「行顺序等于 seq」这些外部性质 —— 两条调用交错发出、
+ *   result **乱序**回来时，只有身份配对是对的，相邻/序号配对会把两次延迟互换
+ *   （夹具 M5 就是拿这个咬住它的）。本机全量实测（1366 个会话 / 129006 call / 129636 result）
+ *   三种配法都配到 129003 对、逐会话中位数完全相同 —— 说明这份数据里三者恰好等价，
+ *   选 callId 是因为它在数据变乱时仍然成立，不是因为它在这里数字更好看。
+ *   同一个 id 出现多次（实测 0 次，但契约上允许）时按到达顺序第 i 配第 i，与 stepMedianMs 一致。
+ *   ⚠️ 配对必须等扫描结束：多文件拼接时行顺序不保证等于事件顺序，边扫边配会把
+ *   「先 result 后 call」的拼法算成配对失败（与 stepMedianMs 同一支）。
+ *   · readFiles === 0（空目录 / 全读不到 / 解压失败 / 超预算）→ null（没量到）；
+ *   · 一对都配不上（没有 tool/call 或没有带 callId 的 result）→ **null**，不是 0
+ *     —— 0 读起来是「每次调用都在同一毫秒返回」，那是伪造；
+ *   · 负耗时（result 早于 call = 时钟回拨 / 写坏）不参与中位数，也不夹成 0（0 是「真的很快」）；
+ *     全是负耗时 → null（没有一条可信的耗时）。
+ * 中位数不取整：偶数个配对取两个中间值的平均（可能是 150.5 这种 .5 值），与 stepMedianMs 同口径。
+ * 导出给自测：配对歧义（交错 + 乱序 result / 重复 id / 负耗时 / 一条都没配上）都在这一支上钉。
+ */
+export function toolLatencyMedianMsOf(calls, results, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!Array.isArray(calls) || !Array.isArray(results)) return null
+  /* 同 id 内按到达顺序收集时间戳：数组顺序就是扫描顺序，不在这里再排序 ——
+   * 「先到的 call」配「先到的 result」就是它们各自的自然顺序（与 stepMedianMs 的 byKey 同构）。 */
+  const byKey = (list) => {
+    const map = new Map()
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      if (typeof item.id !== 'string' || !item.id) continue
+      if (!Number.isFinite(item.time)) continue
+      const bucket = map.get(item.id)
+      if (bucket) bucket.push(item.time)
+      else map.set(item.id, [item.time])
+    }
+    return map
+  }
+  const callTimes = byKey(calls)
+  const resultTimes = byKey(results)
+  const durations = []
+  for (const [id, callList] of callTimes) {
+    const resultList = resultTimes.get(id)
+    if (!resultList) continue
+    const count = Math.min(callList.length, resultList.length)
+    for (let i = 0; i < count; i += 1) {
+      const ms = resultList[i] - callList[i]
+      if (ms >= 0) durations.push(ms) // 负耗时是坏数据，不参与；0 是有效观测（同一毫秒返回）
+    }
+  }
+  if (!durations.length) return null
+  durations.sort((a, b) => a - b)
+  const mid = durations.length >> 1
+  return durations.length % 2 === 1 ? durations[mid] : (durations[mid - 1] + durations[mid]) / 2
+}
+
+/**
+ * reasoning 占比（4 位小数）：带**非空 reasoning 文本**的 assistant 消息 ÷ assistant 消息条数。
+ *
+ * ## 口径为什么是「非空文本」而不是「有 reasoning 块」
+ *
+ * 两种算法在本机全量（1366 个会话）实测差得很远，而且差别不是精度问题：
+ *
+ *   算法A「有 reasoning 块」  有值的 1336 个会话 / 269 种取值 / **众数 1.0 占 43.3%**
+ *                             p25 0.9655 / p50 0.9863 —— 接近恒定值
+ *   算法B「reasoning 文本非空」1336 / 606 种 / 众数 0.8 只占 1.8%
+ *                             p25 0.7125 / p50 0.8052 —— 真的在分布
+ *
+ * 根因在数据里：114911 个 reasoning 块有 **41221 个的 text 是空串**（35.9%）——
+ * 流式占位块。于是「有块」几乎恒为真（只有 1 个会话「有块但无正文」），
+ * A 量的是「这个会话开没开 reasoning」，一个开关；硬要求写着「恒定值不是指标」。
+ * B 量的是「模型真的吐出推理正文的比例」，随会话从 0 到 1 连续变化，众数占比 1.8%。
+ * 另一个候选「reasoning 字数 ÷ 正文字数」更差：中位数 0.9652、p25 0.9415，比 A 还集中
+ * （reasoning 正文一般是 text 的几十倍，比值被压进一窄条）—— 不采纳。
+ *
+ * ## 铁律
+ *   · readFiles === 0（空目录 / 全读不到 / 解压失败 / 超预算）→ null（没量到）；
+ *   · messageCount === 0（读到了、但一条 assistant/message 都没有）→ **null**：分母为 0；
+ *   · 有消息、但一条带非空 reasoning 文本的都没有 → **0** 是有效观测（这个会话真的没有推理正文）；
+ *   · 分子大于分母（坏数据）→ null，不猜也不夹取（与 toolFailRatio 同一纪律）。
+ * 4 位小数：与 userMessageShare 同一档；再给位数只是把噪声当分辨率。
+ * 导出给自测：「有块但空」不算分子、0 与 null 相邻、坏数据这三支都钉在这里。
+ */
+export function reasoningShareOf(reasonMsgs, messageCount, readFiles) {
+  if (!(typeof readFiles === 'number' && readFiles > 0)) return null
+  if (!(typeof messageCount === 'number' && Number.isFinite(messageCount) && messageCount > 0)) return null
+  if (!(typeof reasonMsgs === 'number' && Number.isFinite(reasonMsgs) && reasonMsgs >= 0)) return null
+  if (reasonMsgs > messageCount) return null // 分子大于分母是坏数据，不猜也不夹取
+  return Math.round((reasonMsgs / messageCount) * 10000) / 10000
 }
 
 /** 30 秒缓存（键是 root）：/health 与 /stats 都读它，只有 /sessions 会触发扫盘。 */

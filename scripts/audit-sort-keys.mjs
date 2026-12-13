@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
- * 22 个排序键的实测质量普查：哪些键真的有信息量，哪些只是同一根轴的不同说法。
+ * 24 个排序键的实测质量普查：哪些键真的有信息量，哪些只是同一根轴的不同说法。
  *
  * ## 为什么要有这个脚本
  *
- * 插件有 22 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
+ * 插件有 24 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
  * 一次 200 个真实会话的普查结论是相当严峻的：5 个键与别的键 |rho| > 0.8（同一条轴换个说法），
  * 2 个键众数占比 96%，1 个键只有 38% 的会话有值。那 2 个 96% 的键后来查明是
  * **两种完全不同的病**（见下），旧判据把它们一起报成了 degenerate。
  * 那些数字以前只存在于一次对话里 —— 没有脚本、没有断言，下次谁也不知道怎么复现。
  *
  * 这个脚本把那次普查变成可复跑的：起一个假 ctx 拿到 Host 的 /sessions 路由（与
- * scripts/verify-history-real.mjs 同一套 fixture 手法），对于 22 个键逐个算
+ * scripts/verify-history-real.mjs 同一套 fixture 手法），对于 24 个键逐个算
  * 覆盖 / 取值数 / 众数占比 / 与其它 19 键的最高 |rho|，并按固定判据给出 verdict。
  *
  * ## 判据（「一个值占了绝大多数行」有两种病，处方相反，必须分开判）
@@ -119,7 +119,7 @@
  *           临时抬高到「不限」，详见 index.js 里那两个读数函数）
  *
  * `--lens both` 时 **collinear = 任一 / 两个口径 max|rho| > 0.8**（取最保守，不误杀：
- * 实测 22 个键里 14 个两个口径都 < 0.8）。逐口径的 max|rho| 与成对样本数都会打印出来；
+ * 实测 24 个键里 14 个两个口径都 < 0.8）。逐口径的 max|rho| 与成对样本数都会打印出来；
  * `--json` 里每个键另带 lensRho（两个口径各一份，含 exceeded 标记）与 lensVerdicts / lensCoverage。
  *
  * **redundant（没有独立信息的键）按「逐条判据」合并，方向与 collinear 不同** —— 这是本版补的
@@ -210,7 +210,7 @@ const TOP_DENSE_RATIO = 0.9
  * 不是让它在两个标签之间摇摆的理由。 */
 const TIE_HIGH_SHARE = 0.5
 
-/** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 22 个键。
+/** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 24 个键。
  *  v1.80.0 新增 llmRetries，插在 callGapCv 之前 —— 与 index.js 的顺序逐字保持一致。
  *  v1.103.0 的 18 → 20：resultCharsPerCall 插在 eventsPerCall 之后（同属「一次调用」口径）、
  *  stepMedianMs 插在 jobDurationMs 之后（同属墙钟耗时），callGapCv 仍是最后一个键。
@@ -225,6 +225,14 @@ const TIE_HIGH_SHARE = 0.5
  *
  * 这是**第三份手抄表**（另两份：index.js 的 SESSION_SORT_KEYS、client.js 的下拉框）。
  * v1.99.0 它曾停在 17 键而其余两份是 18 键，当时整套测试全绿、靠人读文档才发现。
+ * 本版 22 → 24：最后两个候选（toolLatencyMedianMs / reasoningShare）在同一张 24 键候选表上
+ *  跑 `--lens both --skip-overlap`，两个都通过：
+ *    toolLatencyMedianMs  0.7305 / 0.5984 → 通过（⚠️ 距 0.8 只有 6.95pp；窗口那对只有 44 个样本）
+ *    reasoningShare       0.3527 / 0.3834 → 通过
+ *  位置与 index.js 逐字一致：reasoningShare 在 streamElsPerMsg 之后、callsPerTurn 之前（共用
+ *  assistant/message 条数这个分母），toolLatencyMedianMs 在 stepMedianMs 之后、callGapCv 之前
+ *  （同属墙钟耗时），callGapCv 仍是最后一个键。
+ *
  * 自 v1.101.0 起 **test/logic.mjs 的 436 会把本数组与 SESSION_SORT_KEYS 逐字比对（含顺序）**：
  * 只改这里、不改 index.js（或反过来）会直接让 logic 变红，不必再靠人工核对。
  * `--self-test` 仍然只用内联 fixture 跑本脚本自己的 18 条断言 —— 它读不到 index.js，
@@ -246,11 +254,13 @@ const SORT_KEYS = [
   'outputInputRatio',
   'userMessageShare',
   'streamElsPerMsg',
+  'reasoningShare',
   'callsPerTurn',
   'llmRetries',
   'toolFailRatio',
   'jobDurationMs',
   'stepMedianMs',
+  'toolLatencyMedianMs',
   'callGapCv',
 ]
 
@@ -279,7 +289,7 @@ const FULL_LENS_LIMIT = 100000
  *  **必须一起抬预算** —— 只抬窗口会让更多会话撞上同一个 8 秒墙，第二个口径拿到的仍是残缺统计。 */
 const FULL_LENS_BUDGET_MS = 180000
 /* 样本少于这个数就加一句警告：n 小的时候秩相关几乎必然接近 ±1，
- * 22 个键会成片判成 collinear（--limit 5 实测 12 个，18 键时的历史快照），那是小样本假象不是结论。 */
+ * 24 个键会成片判成 collinear（--limit 5 实测 12 个，18 键时的历史快照），那是小样本假象不是结论。 */
 const SMALL_SAMPLE = 30
 
 /* ---------- 统计工具（口径与 check-metric-candidates.mjs 相同） ---------- */
@@ -971,7 +981,7 @@ async function fetchLens(lens, options, sortKey, limitOverride) {
  * **形状判据取主口径**（覆盖 / 取值数 / 众数 / M+1 / 前 10 名）：它们描述的是「这个键在生产
  * 窗口里长什么样」，换样本集就不再是同一句话，混着用会让人以为结论来自一个口径。
  * **共线判据取两个口径的较大者**：任一 > 0.8 即 collinear —— 取最保守。
- * 为什么保守不会误杀：实测 22 个键里 14 个两个口径都 < 0.8；翻脸的只有 llmRetries ~ compactions /
+ * 为什么保守不会误杀：实测 24 个键里 14 个两个口径都 < 0.8；翻脸的只有 llmRetries ~ compactions /
  * ~ pressure（0.289 → 0.821），而那个键本来就因 scale-collapse / sparse 不合格。
  *
  * 第三个口径**不能做**（见文件头）：选择规则（谁的样本、取哪一段）比样本量更 dominant，
@@ -1449,7 +1459,7 @@ function runSelfTest() {
 
 function usage() {
   console.log(`
-22 个排序键的实测质量普查（覆盖 / 取值数 / 众数 / M+1 比值 / 最高相关 / 判定）
+24 个排序键的实测质量普查（覆盖 / 取值数 / 众数 / M+1 比值 / 最高相关 / 判定）
 
 用法：
   node scripts/audit-sort-keys.mjs [选项]
@@ -1462,7 +1472,7 @@ function usage() {
   --lens-budget-ms <n>  全量口径的解压预算毫秒（默认 ${FULL_LENS_BUDGET_MS}）
   --json         输出 JSON（合法 JSON，不含表格）
   --self-test    用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
-  --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 22 个键各排一次，约 40 秒）
+  --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 24 个键各排一次，约 40 秒）
   --help         显示本说明
 
 判据（改动等于改判据）：

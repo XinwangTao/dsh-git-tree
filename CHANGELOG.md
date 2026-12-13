@@ -2,6 +2,116 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.106.0] - 2026-12-13
+
+**这一版把最后两个候选接完（22 → 24），并且第一次正面回答「收手判据」—— 结论是它不成立：字段空间没有被穷尽。** 两个候选在双口径下都过线，但真正值得记的不是「下拉框多了两行」，而是**两个口径判断**：`reasoningShare` 取「有 reasoning 块」还是「非空 reasoning 文本」，众数差约 **24 倍**（43.3% vs 1.8%）—— 选错就等于把一个恒定值当成指标；`toolLatencyMedianMs` 的 call / result 配对取 `callId`，而不是 `(turn, step)`、也不是 `seq` 相邻 —— 本语料上三种配法连中位数都一样，但只有身份配对在交错、乱序时仍然正确。收手判据那一边换了方法：不再是「先想一个候选 → 去测」，而是**从数据出发做穷尽性清点**（1368 个会话文件 / 3462MB / 45 种事件类型 / 2437 条字段路径 / 966173 条事件），于是发现了此前**从未被量化**的「流式延迟族」—— 与现有键的 |ρ| ≤ 0.07，是完全独立的轴。另有一笔旧账：`docs/APPS.md` 与 `README.md` 里的键数还停在 22，本版改齐 —— 这是「文档枚举 vs 代码」那条集合比对子判据第 3 次真的抓到东西。
+
+### Added
+
+- **`toolLatencyMedianMs` —— 一次工具调用的典型等待时间（毫秒中位数；偶数个配对取中间两值的平均，所以可能出现 `150.5` 这种值），第 23 个键，插在 `stepMedianMs` 之后、`callGapCv` 之前。** 位置按语义挑：`jobDurationMs`（后台任务总时长）/ `stepMedianMs`（一个推理步骤）/ `toolLatencyMedianMs`（工具这一跳）是三个不同粒度的**墙钟耗时**，相邻放便于对照「时间花在哪一层」；`callGapCv` 继续守着 373 号用例的「列表最后一个键」锚点。zh 文案「工具延迟中位数」、en 文案 `median tool latency`。
+- **`reasoningShare` —— 带非空 reasoning 文本的助手消息 ÷ 助手消息条数（4 位小数，取值 `[0,1]`），第 17 个键，插在 `streamElsPerMsg` 之后、`callsPerTurn` 之前。** 它和 `streamElsPerMsg` **共用同一个分母**（assistant/message 条数）—— 一个问「一条消息被切成几块」、一个问「多少条消息真的带推理正文」，是同一个单位的两个面，所以紧挨着排；4 位小数与 `userMessageShare` 同一档。zh 文案「推理正文占比」、en 文案 `Reasoning text share`。
+- **22 → 24 键三处同改**：Host 的 `SESSION_SORT_KEYS`、`client.js` 的键表与文案映射、`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS`，再补齐两个键的双语文案 —— 缺一处就是「Host 能排、下拉框不给入口」或手抄表漂移。
+- **两级断言一起钉：`test/logic.mjs` 460~467 共 8 条（459 → 467）、`test/apps-host.mjs` M5-1~M5-9 共 9 条（576 → 585）。** 逻辑层钉「形」：三份表 24 键且两个新键齐备（含顺序）/ 位置逐格相邻 / 双语文案走 395 那把尺子（只描述量、不判好坏）/ 两个键真能排（`0` 是有效观测、`null` 排末尾、`.5` 按数值比）/ 新键不出值格 / 两个字段仍照发进 `/sessions` 响应。Host 层新增 `sessions-metric5` 夹具钉「值」：偶数配对取平均（`[120, 90]` → `105`，不取整）/ callId 配对（交错调用 + 乱序结果 + 孤儿结果 → `1000`，按「下一条结果」配会得到 `1150`）/ 负延迟剔除而不夹成 0（`-1000` 与 `300` → `300`）/ 真实 `0` 不是 `null` / 分母为 0、没读到文件、分子大于分母这三支铁律。
+
+### Changed
+
+- **① 最后两个候选，双口径都过。** 仍是同一套命令（window = 生产窗口 200 个会话、full = 全量；**任一 |ρ| > 0.8 即驳回**）：
+
+  ```
+  toolLatencyMedianMs   0.7305 / 0.5984   通过 -> 接线
+  reasoningShare        0.3527 / 0.3834   通过 -> 接线
+  ```
+
+  两个都远低于 0.8，但 `toolLatencyMedianMs` 的窗口口径那个 0.7305 只建立在 **44 对**样本上 —— 见「已知限制」第 1 条。
+
+- **② `reasoningShare` 的口径选择（这一版最值得记的判断）：两个口径量的是两件事。**
+
+  ```
+  口径A「有 reasoning 块」      众数 1.0 占 43.3%，p25 0.9655 / p50 0.9863，269 种取值
+                                量的其实是「有没有开这个开关」，接近恒定值
+
+  口径B「非空 reasoning 文本」  众数 0.8 只占 1.8%，p25 0.7125 / p50 0.8052，606 种取值
+                                量的才是「用了多少」
+
+  证据：114911 个 reasoning 块里 41221 个的 text 是空串（35.9%）—— 流式占位块
+  ```
+
+  **两个口径的众数差约 24 倍（43.3% vs 1.8%）：选错就等于把一个恒定值当成指标。** 第三个候选「reasoning 字数 ÷ 正文字数」更差 —— 中位数 0.9652、p25 0.9415，比 A 还集中（reasoning 正文通常是 text 的几十倍，比值被压进一窄条），不采纳。铁律一并钉在纯函数上：分子只数**非空文本**；`messageCount === 0` → `null`（分母为 0）；有消息、但一条非空 reasoning 都没有 → **`0`**（真实观测）；分子大于分母 → `null`（坏数据，不猜也不夹取）。
+
+- **③ 配对方式也做了论证：三种配法在这份语料上等价，但只有身份配对在数据变乱时成立。**
+
+  ```
+  callId 身份配对 / (turn, step) / seq 相邻
+  本机全量（1366 个会话 / 129006 个 call / 129636 个 result）
+  三种都配到 129003 对、逐会话中位数完全相同
+
+  result 乱序回来时，(turn, step) 与 seq 相邻会把两次延迟互换
+  -> 选 callId：不是因为它在这里数字更好看，是因为它在交错或乱序时仍然正确
+  ```
+
+  夹具 M5-5 就是拿这个咬住它的：交错调用 + 乱序结果 + 孤儿结果 → 按 callId 配得 `1000`，按「下一条结果」配会得 `1150`。另一个边界是负耗时：`result.time` 早于 `call.time`（时钟回拨 / 写坏）不参与中位数，也不夹成 `0`（`0` 是「真的很快」），全是负耗时 → `null`。
+
+- **④ 收手判据：不成立，字段空间没穷尽。** 前面几轮的找法都是「先想一个候选 → 去测」；这一版**换了方法：从数据出发做穷尽性清点**。
+
+  ```
+  全量 1368 个会话文件 / 3462MB / 45 种事件类型 / 2437 条字段路径 / 966173 条事件
+  其中 143 条是数字类型字段（89 条会变）
+  清点后仍有 14 族约 28 条路径【从未被量化】
+  ```
+
+  **从中发现了一个全新的轴：流式延迟族。**
+
+  ```
+  streamP90Ms           97.6% 覆盖 / 26 桶 / 众数 39.8%
+  streamMaxMs           97.8% / 729 取值 / 0.67%
+  ttftMedianMs          97.3% / 24 / 46.6%
+  omitRatio             11.4% / 56 / 42.3%
+  retryDelayMedianMs    22.0% / 92 / 5.0%
+
+  与现有键的 |ρ| ≤ 0.07 —— 完全独立的轴
+  ```
+
+  **前三个同源**（都来自 `stream[].dt` 与 `time0`），是同一个轴的不同切面，**只能取一个** —— 三个都接等于把同一份排序抄三遍。被排除的也都有理由，不是「看一眼觉得不行」：
+
+  ```
+  恒定 / 配置：  contextWindow 99.3%@1048576、maxRetries 77.1%@4、surfaceSpan 100%@1
+  众数太集中：   streamGapMedian 94.3%@0、stallShare 98.4%@0、attCount 92.8%@0
+  太稀疏：       shadow* 2.7%、goal 2.2%、statusCode 4.0%、attachment.bytes 7.2%
+  重复：         blocksPerMsg |ρ|=0.90 vs streamElsPerMsg、usageInPerMsg 0.87 vs tokenInputPerEvent
+  同轴更细：     exitCode / nonzeroExitShare 属 toolFailRatio 那条失败轴
+  ```
+
+- **⑤ 顺带修正一句写过时的文档。** `docs/APPS.md` 与 `README.md` 里的键数 22 → 24，并把枚举按代码顺序对齐（`reasoningShare` 在 `streamElsPerMsg` 之后、`toolLatencyMedianMs` 在 `stepMedianMs` 之后）。**这是「集合比对」子判据第 3 次真的抓到东西**：它精确指出文档枚举里缺 `reasoningShare` / `toolLatencyMedianMs` 两个键 —— 换顺序它不报，缺一个就报。
+
+### Verified
+
+- **写本段之前：`node test/logic.mjs` → `PASS extras 467/467`**（459 → 467，+8 条；exit 0）。
+- **`node test/apps-host.mjs` → `585 ok`**（576 → 585，+9 条；exit 0）。
+- **`node scripts/audit-sort-keys.mjs --self-test` → 18/18**、**`node scripts/check-metric-candidates.mjs --self-test` → 15/15**。
+- **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条**；**`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（0 条警告）**；**`node scripts/pii-scan.mjs` → `PII clean`**。
+- **`node test/fresh.mjs` 31、`node test/examples.mjs` 34 全过。**
+- **三份表 24 键逐字同序**：`index.js` 24 / `client.js` 24 / `scripts/audit-sort-keys.mjs` 24，`deepEqual` 为 `true`（436 / 460 钉住）。
+- **变异验证（在隔离副本里做，工作区文件未动）**：
+
+  ```
+  客户端表漏键                -> 12 红
+  删文案                      -> 14 红
+  配对按到达顺序（而非 callId）-> 3 红
+  铁律伪造 0                  -> 2 红
+  reasoning 口径回退到 A       -> 3 红
+  audit 表漏键                -> 9 红
+  ```
+
+- **`npm run changelog:pre-tag` → `PRE-TAG=PASS`**：P1–P3 全过，F1 / F3 按 pre-tag 语义跳过，F4 版本降序成立；`P4` 只提示不挡 —— `package.json` 还停在 1.105.0，所以它检查的是 1.105.0 而顶部已是 1.106.0，那正是「升 `package.json`」这一步还没做的信号。
+- **写入本段之后 `node test/logic.mjs` 会红一条**（424：它真跑 CHANGELOG 闸门的非 pre-tag 模式并要求 exit 0，而 F3 的判据是「顶部版本 == `package.json` 版本 == 最新 tag」）。实测三个值是 `topVersion 1.106.0` / `pkgVersion 1.105.0` / `latestTag v1.105.0` —— **这是发布流程的预期中间态：本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段挪到别处。**
+
+### 已知限制
+
+1. **`toolLatencyMedianMs` 的窗口口径 |ρ| = 0.7305，只有 44 对样本，距 0.8 只剩 6.95pp** —— 已在代码注释里记「随语料增长可能越线，届时按共线撤掉」，不是把阈值调高；全量口径 0.5984（1332 对）才是有统计意义的那一个。
+2. **流式延迟族只做到「证明有区分度」，还没做双口径 |ρ| 判定** —— 它和现有 24 个键独立（≤ 0.07）是实测的，但「接哪个、与谁共线」要等工作区那套双口径复核，那是下一版的事。
+3. **`omitRatio` 只有 11.4% 的会话有值**，其余 89% 是 `null`；口径（是否值得为它定 `null` 语义、还是直接当不可测丢掉）待定，所以本版没接。
+4. **字段清点用的是 966173 条事件的快照** —— 语料在实时增长，文里那些覆盖比例与取值数会漂；「143 条数字字段 / 14 族 28 条未量化路径」是那个时点的结论，不是永久事实。
+
 ## [1.105.0] - 2026-12-13
 
 **上一版把「双口径」从一条已知限制变成了一道机制（`--lens window|full|both`，任一 |rho| > 0.8 即判 `collinear`），这一版是它第一次真用 —— 结果当场淘汰了一半候选。** 4 个候选里只有 2 个过线，被驳回的两个在窗口与全量上都达 **0.9173 / 0.8950**，而它们彼此就是同一个轴的两种说法：**「一条助手消息有多长」与「它产出了多少 token」在真实语料上几乎同序**。只跑单口径的话，这 4 个大概率会被一起接进去，下拉框里多出来的两行看起来能排，实际是同一份列表。**同一轮还拿双口径回头重审了已发布的 20 个键：判定翻转 0 个** —— 5 个共线键在两个口径下都 > 0.8。但也正是这次重审查出机制只做了一半：`--lens both` 只合并了 `collinear`，`redundant` / `summary` 仍只按窗口口径算，于是「只是口径不同」被当成两个口径的共识。修法是 `redundant` 按逐条判据合并、语义取「更松」。另有一笔 brief 设计缺陷值得记：接线会让一条断言必红，而那一条钉的是**临时决定**，不是产品不变量。

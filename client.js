@@ -308,6 +308,10 @@
        * 慢可能正是在读长文档或跑大工具，绝不用「卡 / 拖沓 / 低效 / 性能」这类词。
        * 与「后台任务总耗时」同属墙钟耗时：一个量后台任务，一个量推理步骤。 */
       sessionsSortStepMedianMs: '步骤耗时中位数',
+      /* 工具调用延迟中位数（毫秒）：7 个字，只描述时长、不评价 ——
+       * 慢可能正是在读大文件或跑长命令，绝不用「卡 / 拖沓 / 低效 / 性能」这类词。
+       * 与「步骤耗时中位数」「后台任务总耗时」同属墙钟耗时，只是粒度不同（工具这一跳）。 */
+      sessionsSortToolLatencyMedianMs: '工具延迟中位数',
       /* 每次工具调用平均带多少字参数（整数）：只描述「一次调用带进去多大的正文」，
        * 不判好坏 —— 参数长可能是在写一个大文件，也可能是一次塞了一整页，方向完全不同。
        * 6 个字，没有顶破 395 的 en <= 25 / zh <= 11 那把尺子。 */
@@ -316,6 +320,10 @@
        * 不评价 —— 切得碎可能是长回答，也可能是大量短块，方向不确定。
        * 6 个字；分母是助手消息条数，与 callsPerTurn（分母是回合）不是一回事。 */
       sessionsSortStreamElsPerMsg: '每条流式元素',
+      /* reasoning 占比（4 位小数）：带非空 reasoning 文本的助手消息 ÷ 助手消息条数。
+       * 只描述「多少条消息真的带推理正文」，不评价 —— 占比低不代表差（短问答本来就不需要长推理）。
+       * 6 个字；分母是助手消息条数，与 callsPerTurn（分母是回合）不是一回事。 */
+      sessionsSortReasoningShare: '推理正文占比',
       sessionsSortCallGapCv: '调用间隔波动',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
@@ -721,10 +729,14 @@
       sessionsSortJobDurationMs: 'Total job duration',
       // Same caliber as zh: median wall time of one reasoning step, never "slow"/"inefficient".
       sessionsSortStepMedianMs: 'median step time',
+      // Same caliber as zh: median wall time of one tool call (result.time - call.time), never "slow".
+      sessionsSortToolLatencyMedianMs: 'median tool latency',
       // Same caliber as zh: chars per tool call only, no verdict.
       sessionsSortArgsCharsPerCall: 'Arg chars per call',
       // Same caliber as zh: stream elements per assistant message, count only.
       sessionsSortStreamElsPerMsg: 'Stream elements/msg',
+      // Same caliber as zh: messages with non-empty reasoning text / assistant messages. No verdict.
+      sessionsSortReasoningShare: 'Reasoning text share',
       sessionsSortCallGapCv: 'call gap variability',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
@@ -1052,7 +1064,14 @@
    * 位置与 Host 逐字一致：argsCharsPerCall 在 callDensityTrend 之后、eventsPerCall 之前
    *（与 eventsPerCall / resultCharsPerCall 共用「工具调用条数」这个分母），streamElsPerMsg
    * 在 userMessageShare 之后、callsPerTurn 之前（按单位计的条数），callGapCv 仍是最后一个键。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'callGapCv'];
+  /* toolLatencyMedianMs / reasoningShare（本版，22 → 24 键）：最后两个候选走同一套双口径判定，
+   * 两个都通过（toolLatency 0.7305 / 0.5984、reasoning 0.3527 / 0.3834）。
+   * 位置与 Host 逐字一致：toolLatencyMedianMs 在 stepMedianMs 之后、callGapCv 之前
+   *（同属墙钟耗时），reasoningShare 在 streamElsPerMsg 之后、callsPerTurn 之前
+   *（与 streamElsPerMsg 共用 assistant/message 条数这个分母）。callGapCv 仍是最后一个键。
+   * ⚠️ toolLatencyMedianMs 距 0.8 只有 6.95pp（窗口口径那 0.7305 更是只有 44 对样本），
+   * 随语料增长可能越线 —— 那时按「共线」撤掉它，不是调高阈值。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'reasoningShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'toolLatencyMedianMs', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -1094,6 +1113,11 @@
      * 不评价 —— 切得碎可能是长回答，也可能是一堆短块，方向不确定。
      * 分母是**助手消息条数**（与 callsPerTurn 的回合数不是一回事），所以紧挨着 callsPerTurn 之前。 */
     streamElsPerMsg: 'sessionsSortStreamElsPerMsg',
+    /* reasoning 占比（本版新增）：带非空 reasoning 文本的助手消息 ÷ 助手消息条数。
+     * 只描述「多少条消息真的带推理正文」，**不评价** —— 占比低可能是这个任务本来就不需要
+     * 长推理，绝不写「思考深度 / 认真程度」这类词。
+     * 分母是助手消息条数（与 streamElsPerMsg 同一个），所以紧挨着它排。 */
+    reasoningShare: 'sessionsSortReasoningShare',
     /* 每轮工具调用数：一轮里平均调几次工具。分母是**回合数**，与 eventsPerCall（每次调用之间
      * 有多少件事）是两个方向完全不同的量，别混。只描述次数 —— **调用多不代表好**
      * （可能是反复试错），所以绝不用「效率 / 积极度 / 勤奋」这类评价词。 */
@@ -1116,6 +1140,12 @@
      * 慢可能正是在读长文档或跑大工具，所以绝不用「卡 / 拖沓 / 低效」这类词。
      * 与 jobDurationMs 同属墙钟耗时，紧挨着它排（一个管后台任务，一个管推理步骤）。 */
     stepMedianMs: 'sessionsSortStepMedianMs',
+    /* 工具调用延迟中位数（毫秒，本版新增）：tool/result 时间 − tool/call 时间，按 callId 配对。
+     * 只描述「一次工具调用典型要等多久」，**不评价** —— 慢可能正是在读大文件 / 跑长命令，
+     * 绝不写「卡 / 拖沓 / 低效 / 性能」这类词。
+     * 与 stepMedianMs / jobDurationMs 同属墙钟耗时（一个管工具这一跳、一个管推理步骤、
+     * 一个管后台任务），所以紧挨着 stepMedianMs 排。 */
+    toolLatencyMedianMs: 'sessionsSortToolLatencyMedianMs',
     /* 调用间隔变异系数：也只描述、不评价 —— 波动大可能正是「先想很久再连着做」，
      * 那是正常的工作方式，所以绝不用「规律性 / 节奏感 / 稳定性」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
@@ -1986,11 +2016,12 @@
    *
    * 只有七个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
    * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn，v1.82.0 起含 toolFailRatio）。
-   * 其余 15 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
+   * 其余 17 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
    * toolEvenness / callDensityTrend / argsCharsPerCall / resultCharsPerCall / streamElsPerMsg /
-   * llmRetries / jobDurationMs / stepMedianMs）在行上都不额外渲染（前九个各有固定格，
-   * argsCharsPerCall / resultCharsPerCall / streamElsPerMsg / llmRetries / jobDurationMs /
-   * stepMedianMs 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
+   * reasoningShare / llmRetries / jobDurationMs / stepMedianMs / toolLatencyMedianMs）
+   * 在行上都不额外渲染（前九个各有固定格，argsCharsPerCall / resultCharsPerCall /
+   * streamElsPerMsg / reasoningShare / llmRetries / jobDurationMs / stepMedianMs /
+   * toolLatencyMedianMs 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
    * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
    * ⚠️ 但上面「也不画 0」有**四个例外**——它们都是「量出来的 0」（有效观测），必须上屏，
