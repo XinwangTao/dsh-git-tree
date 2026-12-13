@@ -1727,7 +1727,7 @@ HEAD v1.30.0（已发布版）：preview-load-earlier 在代码里命中 0 次 �
 
 **当时的现状（v1.80.0）**：`index.js` 的 `SESSION_SORT_KEYS` 与 `client.js` 的下拉框都是 16 键、同序（`llmRetries` 在 `callsPerTurn` 之后），`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 同序、`--self-test` 仍是 18 条。`docs/APPS.md`「哪些排序键真的有信息」的汇总与前 10 名判据已按本次重跑写回，第 16 个键的逐项实测单独成段；那张逐键表仍是 v1.66.0 的 15 行快照（已标注不要当成现状）。**键数只在 WARN 级别有人看**：`scripts/docs-check.mjs` 第 8 类会读 `index.js` 的 `SESSION_SORT_KEYS`、逐行比对文档里的「N 个排序键」/「N 个键」，不一致**只 WARN 不 FAIL**（同一行带版本号、或计数前写着「其它 / 其余」的，分别按历史口径与子集豁免）—— 最终仍要靠人读上下文。
 
-**v1.81.0 起为 17 键，本版起为 18 键**：`SESSION_SORT_KEYS` 与下拉框都是 **18 键**（`toolFailRatio` 在 `llmRetries` 与 `jobDurationMs` 之间），`docs/APPS.md` 的枚举、汇总与第 18 个键的实测、`README.md` 的自测说明都已跟上；`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 是**另一份手抄表**，**本版仍停在 17 键（缺 `toolFailRatio`）** —— 本版实测复跑打出来只有 17 行，补齐这个键不在文档的写范围，记在这里等代码侧跟进。另外，`toolFailRatio` 是第 7 个「按它排序才出现值格」的键（前六个是 `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callGapCv` / `callsPerTurn`，见第 59 节），`README.md` 的值格计数已同步成 7 个。
+**v1.81.0 起为 17 键，本版起为 18 键**：`SESSION_SORT_KEYS` 与下拉框都是 **18 键**（`toolFailRatio` 在 `llmRetries` 与 `jobDurationMs` 之间），`docs/APPS.md` 的枚举、汇总与第 18 个键的实测、`README.md` 的自测说明都已跟上；`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 是**另一份手抄表**，**当时仍停在 17 键（缺 `toolFailRatio`）**，复跑只打出 17 行 —— 那一版里补齐它不在文档的写范围，所以记在这里等代码侧跟进。**该键随后已补齐（`1f0b006`）**，现在两份表都是 18 键、逐字同序，本条记录到此闭合。另外，`toolFailRatio` 是第 7 个「按它排序才出现值格」的键（前六个是 `eventsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callGapCv` / `callsPerTurn`，见第 59 节），`README.md` 的值格计数已同步成 7 个。
 
 ## 80. `null` 是对的，不解释 `null` 才是缺陷 / A null is honest; an unexplained null is the defect
 
