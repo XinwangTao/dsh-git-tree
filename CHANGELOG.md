@@ -234,7 +234,7 @@
 - **`resultCharsPerCall` —— 每次工具调用平均返回多少字符，插在 `eventsPerCall` 之后。** 位置不是简单追加：两者**共用同一个分母**（工具调用条数），中间隔一个键就等于把同一族拆到两处。zh 文案「每次返回字数」、en 文案 `result chars per call` —— **中文必须短**，下拉框有宽度上限，v1.77.0 踩过 144px 的坑。
 - **`stepMedianMs` —— 一个推理步骤的耗时中位数（毫秒），插在 `jobDurationMs` 之后。** 按「同属墙钟耗时这一族」归位；zh 文案「步骤耗时中位数」、en 文案 `median step time`。
 - **`callGapCv` 仍在末端。** 既有断言 373 拿它当现场锚点：两个新键一个插在 `eventsPerCall` 之后、一个插在 `jobDurationMs` 之后，**都不许落到它后面** —— 把锚点挪走，373 就从「钉住末端」退化成「钉住某处」。
-- **`test/logic.mjs` 新增 6 条断言（445 → 451，断言总数（`grep -c 'assert\.' test/logic.mjs`）2494 → 2527）**：446 三份表都是 20 键且逐字同序；447 位置（`resultCharsPerCall` 紧跟 `eventsPerCall`、`stepMedianMs` 紧跟 `jobDurationMs`、`callGapCv` 仍是最后一个）；448 每个键都有非空的 zh / en 文案；449 / 450 两个新键真能排（`0` 参与排序、`null` 与缺失一律排末尾，asc / desc 都是）；451 文案只描述量、中英都不含评价词。
+- **`test/logic.mjs` 新增 6 条断言（445 → 451，断言总数（`grep -c 'assert\.' test/logic.mjs`）2457 → 2494）**：446 三份表都是 20 键且逐字同序；447 位置（`resultCharsPerCall` 紧跟 `eventsPerCall`、`stepMedianMs` 紧跟 `jobDurationMs`、`callGapCv` 仍是最后一个）；448 每个键都有非空的 zh / en 文案；449 / 450 两个新键真能排（`0` 参与排序、`null` 与缺失一律排末尾，asc / desc 都是）；451 文案只描述量、中英都不含评价词。
 - **3 条既有断言同步改数，一条都没删**：388 / 393 / 394 里硬编码的「18 个键」与「其余 11 个键」改成 **20** / **13**（20 − 7 个值格键 = 13）。不改必红 —— 这三条正是「加键时忘同步注释」的原生哨兵。
 
 ### Changed
@@ -299,7 +299,7 @@
 
 ### Verified
 
-- **写本节之前那一次：`node test/logic.mjs` → `PASS extras 451/451`、exit 0**（445 → 451，+6 条；断言总数 2494 → **2527**）。
+- **写本节之前那一次：`node test/logic.mjs` → `PASS extras 451/451`、exit 0**（445 → 451，+6 条；断言总数 2457 → **2494**）。
 - **`node test/apps-host.mjs` → 557 ok**（不变）。
 - **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条**（修完 4 处后）；**`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（0 条警告）**；**`node scripts/pii-scan.mjs` → `PII clean`**。
 - **`node scripts/audit-sort-keys.mjs --self-test` 18/18、`node test/fresh.mjs` 31、`node test/examples.mjs` 34 全过。**
