@@ -422,7 +422,7 @@ tokenRatio >= 1.0                                 → healthy（收益在升）
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
-| `sort` | `burn` | 排序键共 **20 个**：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` / `callDensityTrend` / `eventsPerCall` / `resultCharsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `callsPerTurn` / `llmRetries` / `toolFailRatio` / `jobDurationMs` / `stepMedianMs` / `callGapCv`（Host 的 `SESSION_SORT_KEYS` 与客户端下拉框逐字一致，顺序也一致）。**这 20 个键里有 6 个没有独立信息**（5 共线 / 1 覆盖低；第 16 个 `llmRetries` 判 `sparse`、第 17 个 `jobDurationMs` 判 `ok`、第 18 个 `toolFailRatio` 判 `sparse`，都不计入），逐键实测见下文「哪些排序键真的有信息」 |
+| `sort` | `burn` | 排序键共 **22 个**：`burn` / `mtime` / `records` / `compactions` / `toolCalls` / `bytes` / `pressure` / `toolEvenness` / `callDensityTrend` / `argsCharsPerCall` / `eventsPerCall` / `resultCharsPerCall` / `tokenInputPerEvent` / `outputInputRatio` / `userMessageShare` / `streamElsPerMsg` / `callsPerTurn` / `llmRetries` / `toolFailRatio` / `jobDurationMs` / `stepMedianMs` / `callGapCv`（Host 的 `SESSION_SORT_KEYS` 与客户端下拉框逐字一致，顺序也一致）。**这 22 个键里有 6 个没有独立信息**（5 共线 / 1 覆盖低；第 18 个 `llmRetries` 判 `sparse`、第 19 个 `toolFailRatio` 判 `sparse`、第 20 个 `jobDurationMs` 判 `ok`，都不计入），逐键实测见下文「哪些排序键真的有信息」 |
 | `order` | `desc` | `desc` 大的在前、`asc` 小的在前 |
 | `limit` | 200 | 本次最多返回多少个会话（夹在 1–200 之间，超出上限按 200）；上限与扫盘统计上限 `SESSIONS_LIMIT = 200` 一致 —— 超出这个范围的行没有统计，返回它们只会堆出一片 `burn: null`；被截断时 `truncated` 为 `true` |
 | `offset` | 0 | 翻页起点：从**过滤排序后**的第几条开始发。夹在 0–100000 之间；缺省 / 空串 / 负数 / 非数字一律当 **0**（不报 400，与 `limit` 同一套宽容策略）。超出总数时 `slice` 自然给出空数组，仍 200 —— 100000 只是防荒谬值的护栏，不是「最多能翻到这里」 |
@@ -563,9 +563,34 @@ tool/call 的   data.callId               ← call 侧的 callId（在顶层，�
 
 **真实低频（`sparse`，不是刻度问题，什么都不用改）：`compactions`、`pressure`、`llmRetries`、`toolFailRatio`。**
 
-**没有独立信息的键是 6 个**（`scale-collapse` + `degenerate` + `collinear` + `low-coverage` 的并集）：`burn` / `records` / `toolCalls` / `bytes` / `callsPerTurn`（共线）、`toolEvenness`（覆盖低）。**`compactions` / `pressure` 已经不在其中了** —— 它们现在是 `sparse`，真实低频是健康的分布，把它列进「没有独立信息」会让人去改一个本来没问题的键。**第 16 个键 `llmRetries` 同样不在其中**：它判 `sparse`（真实低频，`0` 占 95.0%），分布极集中这件事已经如实写在上面的实测里 —— **不因为「看起来几乎全是 0」就把它从选项里删掉，也不把它算进「没有独立信息」**。**第 17 个键 `jobDurationMs` 也不在其中**：判 `ok`（|ρ| = 0.74，没到 0.8 的线），覆盖率与取值数都健康 —— **它不进「没有独立信息」，也不该因为「看着像工具调用的近亲」被顺手删掉**。**第 18 个键 `toolFailRatio` 同样不在其中**：判 `sparse`（真实低频，`0` 占 56.6%），分布偏斜这件事已经如实写在上面那段实测里 —— **不因为「大多数会话几乎不失败」就把它删掉，也不把它算进「没有独立信息」**（失败的会话正是「这一轮为什么卡住」的那批）。**`dense` 同样不在这个并集里**（它只是「前 10 名有重复取值」这个观察，不是缺陷标签，也不是删键的理由）。
+**没有独立信息的键是 6 个**（`scale-collapse` + `degenerate` + `collinear` + `low-coverage` 的并集）：`burn` / `records` / `toolCalls` / `bytes` / `callsPerTurn`（共线）、`toolEvenness`（覆盖低）。**`compactions` / `pressure` 已经不在其中了** —— 它们现在是 `sparse`，真实低频是健康的分布，把它列进「没有独立信息」会让人去改一个本来没问题的键。**第 18 个键 `llmRetries` 同样不在其中**：它判 `sparse`（真实低频，`0` 占 95.0%），分布极集中这件事已经如实写在上面的实测里 —— **不因为「看起来几乎全是 0」就把它从选项里删掉，也不把它算进「没有独立信息」**。**第 20 个键 `jobDurationMs` 也不在其中**：判 `ok`（|ρ| = 0.74，没到 0.8 的线），覆盖率与取值数都健康 —— **它不进「没有独立信息」，也不该因为「看着像工具调用的近亲」被顺手删掉**。**第 19 个键 `toolFailRatio` 同样不在其中**：判 `sparse`（真实低频，`0` 占 56.6%），分布偏斜这件事已经如实写在上面那段实测里 —— **不因为「大多数会话几乎不失败」就把它删掉，也不把它算进「没有独立信息」**（失败的会话正是「这一轮为什么卡住」的那批）。**本版新接的两个键同样不在其中**：第 10 个 `argsCharsPerCall`（双口径 max|ρ| 0.5701，最高相关是 `stepMedianMs`）与第 16 个 `streamElsPerMsg`（0.4688，最高相关是 `callGapCv`）都判 `ok` —— 覆盖、取值数、前 10 名都健康。**`dense` 同样不在这个并集里**（它只是「前 10 名有重复取值」这个观察，不是缺陷标签，也不是删键的理由）。
 
-**脚本与插件的键表已经一致（都是 20 键）。** `scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 与 `index.js` 的 `SESSION_SORT_KEYS` 是**两份手抄表**：20 键的顺序是 `… / callsPerTurn / llmRetries / toolFailRatio / jobDurationMs / stepMedianMs / callGapCv`，脚本侧两个新键 `resultCharsPerCall`（在 `eventsPerCall` 之后）与 `stepMedianMs`（在 `jobDurationMs` 之后）已经补齐 —— 本版实测重跑打出 **20 行**，与插件现有的 20 键对得上，**不需要再「先对齐键表」**。`--self-test` 用的是内联 fixture（18 条），它**不会替你比对这两份手抄表**；但 `test/logic.mjs` 的 436 号断言已经替你做这件事 —— 它把脚本的 `SORT_KEYS` 与 `index.js` 的 `SESSION_SORT_KEYS` 逐项 deepEqual（含顺序），改一处漏另一处会直接红。`docs-check` 第 8 类另有一条集合比对，钉住本节上面那串枚举与代码的键名一致（改名 / 删加 / 拼错都会报，换顺序不报）。
+**脚本与插件的键表已经一致（都是 22 键）。** `scripts/audit-sort-keys.mjs` 的 `SORT_KEYS` 与 `index.js` 的 `SESSION_SORT_KEYS` 是**两份手抄表**：22 键的顺序是 `… / argsCharsPerCall / eventsPerCall / resultCharsPerCall / … / userMessageShare / streamElsPerMsg / callsPerTurn / llmRetries / toolFailRatio / jobDurationMs / stepMedianMs / callGapCv`，脚本侧两个新键 `argsCharsPerCall`（在 `callDensityTrend` 之后）与 `streamElsPerMsg`（在 `userMessageShare` 之后）已经补齐 —— 本版实测重跑打出 **22 行**，与插件现有的 22 键对得上，**不需要再「先对齐键表」**。`--self-test` 用的是内联 fixture（18 条），它**不会替你比对这两份手抄表**；但 `test/logic.mjs` 的 436 号断言已经替你做这件事 —— 它把脚本的 `SORT_KEYS` 与 `index.js` 的 `SESSION_SORT_KEYS` 逐项 deepEqual（含顺序），改一处漏另一处会直接红。`docs-check` 第 8 类另有一条集合比对，钉住本节上面那串枚举与代码的键名一致（改名 / 删加 / 拼错都会报，换顺序不报）。
+
+**本版 20 → 22 是「双口径」机制第一次真用。** v1.84.0 已经把 4 个维度算出来、也发进了 `/sessions` 响应，但**没有**进排序键 —— 接线前先把它们临时放进脚本的 `SORT_KEYS`，跑 `node scripts/audit-sort-keys.mjs --lens both --skip-overlap`（window = 生产窗口 200 个会话、full = 全量 1364 个会话；**任一 |ρ| > 0.8 即驳回**）：
+
+| 候选维度 | window max\|ρ\| | full max\|ρ\| | 结论 |
+| --- | --- | --- | --- |
+| `argsCharsPerCall` | 0.7384 | 0.6637 | 接线（第 10 个，紧跟 `callDensityTrend`） |
+| `streamElsPerMsg` | 0.3952 | 0.4686 | 接线（第 16 个，紧跟 `userMessageShare`） |
+| `asstCharsPerMsg` | **0.9173** | **0.8950** | **驳回**（与 `outputTokensPerMsg` 共线） |
+| `outputTokensPerMsg` | **0.9173** | **0.8950** | **驳回**（同一对里的另一个） |
+
+**被驳回的两个不是「没价值」，而是「和彼此说的是同一件事」**：一条助手消息的正文长度与其 output token 数在真实会话上同序到 |ρ| ≈ 0.92 —— 收两个候选等于在下拉框里多一行、多一种看起来能排其实是同一份列表的选项。它们**仍照常在 `/sessions` 响应里发出**（`test/logic.mjs` 459 钉住），只是不进排序键（452 钉住「三份表里都没有」）。
+
+**撤回这两个候选之后重跑 22 键**（接线前的最后一次确认）：`argsCharsPerCall` 0.5701 / 0.4360（最高相关变成 `stepMedianMs` —— 参数越长的一步往往也越久，仍在 0.8 以内）、`streamElsPerMsg` 0.3838 / 0.4688（仍是 `callGapCv`）。**22 键汇总：`ok 12 / collinear 5 / sparse 4 / scale-collapse 0 / degenerate 0 / low-coverage 1`**，没有独立信息的仍是 6 个（见上），前 10 名判据 `ok 20 / dense 2`（`burn` 与 `callDensityTrend` 各 80.0%）。**两个新键都走 `sortValue` 的通用数字分支**（0 是有效观测、只有 `null` 交给末尾规则），不需要新的显式分支 —— 与 `resultCharsPerCall` / `stepMedianMs` 同一套口径。
+
+**双口径这次还暴露了「机制只做了一半」，本版一并补上。** 以前 `--lens both` 只并了 `collinear`（任一 > 0.8 即共线），`redundant` 与 `summary` 仍**只按 window 口径**算 —— 于是「只是口径不同」的结论被当成两个口径的共识。现在 `redundant` 按**逐条判据**合并，三条方向不同：
+
+- **共线**：任一成立即算（与 `collinear` 同一条，关系类判据：任一口径上「这两份列表分不开」都是真的用户可见后果）；
+- **覆盖 / 刻度**（`degenerate` / `scale-collapse`）：**两个口径都成立**才算 —— 窗口覆盖率会被 8 秒解压预算压低（`partial` 的会话字段全是 `null`，那是「没量完」不是「键不可测」：`toolEvenness` 窗口 20.5% / 全量 61.7%），而 `count(M+1)/count(M)` 会在整数计数键上误报（`llmRetries` 全量 count(1) = **77**、比值 **0.0724** → 判 `scale-collapse`，它在窗口口径判 `sparse`、是真实低频）；
+- 只在一个口径上成立的结论**不进** `redundant`，进 `redundantOneSided`（带是哪个口径、哪条判据、两边覆盖率），文本表格里单独打印一行「只在一个口径上成立」。
+
+**实测（本版 22 键重跑）**：合并后 `redundant` = **5 个**（`burn` / `records` / `toolCalls` / `callsPerTurn` / `bytes`，且**全部只因为共线**）；单看窗口口径是 6 个（多一个 `toolEvenness`）、单看全量口径也是 6 个（多一个 `llmRetries`）—— 两个口径「多出来的那一个」互相抵消，这正是以前看不见的那件事。逐口径的判定分布原样并排给出（window：`ok 12 / collinear 5 / sparse 4 / low-coverage 1`；full：`ok 13 / collinear 5 / sparse 3 / scale-collapse 1`），`--json` 里另有 `summary.lensLines` / `redundantCriteria` / `redundantOneSided` 与每行的 `lensVerdicts` / `lensCoverage`。**不加 `--lens` 时一个字节都不变**（新字段只在 `--lens both` 分支里出现；`--self-test` 输出与上一版逐字节相同）。
+
+**共线结论在两个口径上稳不稳？稳的是判定，不总是解释变量。** 判定翻转 **0 个**：5 个共线键（`burn` / `records` / `toolCalls` / `callsPerTurn` / `bytes`）在两个口径下都判 `collinear`；但「与谁共线」会换人 —— 本版 22 键重跑里 `toolCalls` 在窗口口径最相关是 `callsPerTurn`（0.9398）、在全量口径是 `burn`（0.9585），其余 4 个键两口径的最相关对象相同。**引用「和谁共线」时请带上口径**，否则两个都对、合起来就成了矛盾。
+
+**⚠️ `count(M+1)/count(M) >= 0.05` 这一档判据对整数计数键会误报 `scale-collapse`。** 判据问的是「众数 M 之后紧邻的那一档还有没有人」，它的前提是「更细的刻度被取整压平了」。`llmRetries` 是事件计数、本来就只有整数刻度：全量口径 count(M+1) = **77**、比值 **0.0724** ≥ 0.05，被判 `scale-collapse`，但它是**真实低频**（窗口口径判 `sparse`，`0` 占 96.5% / 全量占 77.9%）。**别据此去改刻度**（无刻度可改），也别据此把它列进「没有独立信息的键」—— 上面那套逐条合并就是为这件事加的。
 
 **下拉框文案已经把这 6 个标出来了（v1.77.0）。** 之前 15 个选项长得一样重要，用户切来切去常常是在看同一份列表；现在文案里直接写「和谁排出同一份列表 / 谁排得完全不一样」。**只改文案，不动选项、不动顺序、不动渲染** —— `test/logic.mjs` 的 279 号断言要求下拉选项列表与 `SESSION_SORT_KEYS` 逐项相等且 `children` 严格等于 `STRINGS`，所以能改的位置只有那 12 条中英文案：
 

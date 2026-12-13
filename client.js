@@ -308,6 +308,14 @@
        * 慢可能正是在读长文档或跑大工具，绝不用「卡 / 拖沓 / 低效 / 性能」这类词。
        * 与「后台任务总耗时」同属墙钟耗时：一个量后台任务，一个量推理步骤。 */
       sessionsSortStepMedianMs: '步骤耗时中位数',
+      /* 每次工具调用平均带多少字参数（整数）：只描述「一次调用带进去多大的正文」，
+       * 不判好坏 —— 参数长可能是在写一个大文件，也可能是一次塞了一整页，方向完全不同。
+       * 6 个字，没有顶破 395 的 en <= 25 / zh <= 11 那把尺子。 */
+      sessionsSortArgsCharsPerCall: '每次参数字数',
+      /* 每条助手消息平均几个流式元素（2 位小数）：只描述「一条消息被切成了几块」，
+       * 不评价 —— 切得碎可能是长回答，也可能是大量短块，方向不确定。
+       * 6 个字；分母是助手消息条数，与 callsPerTurn（分母是回合）不是一回事。 */
+      sessionsSortStreamElsPerMsg: '每条流式元素',
       sessionsSortCallGapCv: '调用间隔波动',
       sessionsLoading: '加载中…',
       sessionsRefresh: '刷新',
@@ -713,6 +721,10 @@
       sessionsSortJobDurationMs: 'Total job duration',
       // Same caliber as zh: median wall time of one reasoning step, never "slow"/"inefficient".
       sessionsSortStepMedianMs: 'median step time',
+      // Same caliber as zh: chars per tool call only, no verdict.
+      sessionsSortArgsCharsPerCall: 'Arg chars per call',
+      // Same caliber as zh: stream elements per assistant message, count only.
+      sessionsSortStreamElsPerMsg: 'Stream elements/msg',
       sessionsSortCallGapCv: 'call gap variability',
       sessionsLoading: 'Loading…',
       sessionsRefresh: 'Refresh',
@@ -1029,12 +1041,18 @@
    * 界面却不给入口（v1.19.0 的反面缺陷，本仓库已记过多次）。
    * 位置与 Host 逐字一致：插在 llmRetries 之后、jobDurationMs 之前（列表最后一个键仍是
    * callGapCv，373 号用例的现场锚点不动）。 */
-  /* resultCharsPerCall / stepMedianMs（本版，18 → 20 键）同样必须在这份表里，理由同上：
+  /* resultCharsPerCall / stepMedianMs（v1.103.0，18 → 20 键）同样必须在这份表里，理由同上：
    * Host 的 SESSION_SORT_KEYS 已经列进去、sortValue 的通用数字分支能排（0 是有效观测、
    * null 排末尾）—— 客户端少一条就成了「Host 能排、下拉框不给入口」。
    * 位置与 Host 逐字一致：resultCharsPerCall 在 eventsPerCall 之后（同属「一次调用」口径），
    * stepMedianMs 在 jobDurationMs 之后（同属墙钟耗时），callGapCv 仍是最后一个键。 */
-  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'callGapCv'];
+  /* argsCharsPerCall / streamElsPerMsg（本版，20 → 22 键）：4 个候选先过双口径复核，
+   * 只有这两个通过（args 0.7384 / stream 0.4686；asstCharsPerMsg 与 outputTokensPerMsg
+   * 两个口径 |rho| 都 0.92 上下、互为共线，被驳回、不进表）。
+   * 位置与 Host 逐字一致：argsCharsPerCall 在 callDensityTrend 之后、eventsPerCall 之前
+   *（与 eventsPerCall / resultCharsPerCall 共用「工具调用条数」这个分母），streamElsPerMsg
+   * 在 userMessageShare 之后、callsPerTurn 之前（按单位计的条数），callGapCv 仍是最后一个键。 */
+  const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'callGapCv'];
   const SESSION_SORT_LABELS = {
     burn: 'sessionsSortBurn',
     mtime: 'sessionsSortMtime',
@@ -1049,6 +1067,10 @@
     /* 密度趋势也是排序键：它和 toolEvenness 都能排，但方向不同 —— 均匀度问「平不平」，
      * 趋势问「越跑越密还是越疏」。两者的判据都只看会话自己的数据，null 一律排末尾。 */
     callDensityTrend: 'sessionsSortCallDensityTrend',
+    /* 每次工具调用平均带多少字参数（本版新增）：只描述「一次调用带进去多大的正文」，
+     * 不判好坏 —— 参数长可能是在写一个大文件，也可能一次塞了一整页，方向完全不同。
+     * 与 eventsPerCall / resultCharsPerCall 共用同一个分母（工具调用条数），所以紧挨着排。 */
+    argsCharsPerCall: 'sessionsSortArgsCharsPerCall',
     /* 每次调用的事件数：只描述「平均每次工具调用之间有多少件事」，不判好坏 ——
      * 比值高可能是一次调用前后夹了一堆重试，也可能是大量思考/派发，方向完全相反。 */
     eventsPerCall: 'sessionsSortEventsPerCall',
@@ -1068,6 +1090,10 @@
      * 所以绝不用「自主性 / 依赖度 / 人机协作度」这类词。
      * 与 Host 的 SESSION_SORT_KEYS 逐字一致（test/logic.mjs 278 号断言 deepEqual）。 */
     userMessageShare: 'sessionsSortUserMessageShare',
+    /* 每条助手消息平均几个流式元素（本版新增）：只描述「一条消息被切成了几块」，
+     * 不评价 —— 切得碎可能是长回答，也可能是一堆短块，方向不确定。
+     * 分母是**助手消息条数**（与 callsPerTurn 的回合数不是一回事），所以紧挨着 callsPerTurn 之前。 */
+    streamElsPerMsg: 'sessionsSortStreamElsPerMsg',
     /* 每轮工具调用数：一轮里平均调几次工具。分母是**回合数**，与 eventsPerCall（每次调用之间
      * 有多少件事）是两个方向完全不同的量，别混。只描述次数 —— **调用多不代表好**
      * （可能是反复试错），所以绝不用「效率 / 积极度 / 勤奋」这类评价词。 */
@@ -1960,10 +1986,11 @@
    *
    * 只有七个「没有自己格子」的排序键会返回非空串（v1.53.0 起含 userMessageShare，
    * v1.54.0 起含 callGapCv，v1.59.0 起含 callsPerTurn，v1.82.0 起含 toolFailRatio）。
-   * 其余 13 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
-   * toolEvenness / callDensityTrend / resultCharsPerCall / llmRetries / jobDurationMs /
-   * stepMedianMs）在行上都不额外渲染（前九个各有固定格，resultCharsPerCall / llmRetries /
-   * jobDurationMs / stepMedianMs 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
+   * 其余 15 个键（burn / mtime / records / compactions / toolCalls / bytes / pressure /
+   * toolEvenness / callDensityTrend / argsCharsPerCall / resultCharsPerCall / streamElsPerMsg /
+   * llmRetries / jobDurationMs / stepMedianMs）在行上都不额外渲染（前九个各有固定格，
+   * argsCharsPerCall / resultCharsPerCall / streamElsPerMsg / llmRetries / jobDurationMs /
+   * stepMedianMs 没有常驻格）：返回空串，行 DOM 与 v1.51.0 完全一致。
    * 值不是有限数（null / 缺失 / 坏形状）同样返回空串 —— 调用方据此整格不渲染，不画「—」
    * 也不画 0（同 toolEvennessText / formatPressure 的口径）。
    * ⚠️ 但上面「也不画 0」有**四个例外**——它们都是「量出来的 0」（有效观测），必须上屏，

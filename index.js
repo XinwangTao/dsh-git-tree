@@ -562,7 +562,32 @@ const SESSIONS_MAX_OFFSET = 100000
  * **两个键都远低于 0.8 的共线线**（实测对原 18 键 max|rho| 0.4922 / 0.4420、193 / 199 个不同取值），
  *  是新的独立轴，不是既有键换个说法。排序值由 sortValue 的通用数字分支给出（0 是有效观测，
  *  只有 null 交给末尾规则），不需要新的显式分支。 */
-const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'callGapCv']
+/* 本版 20 → 22 键：v1.84.0 算出来的 4 个维度**先过双口径复核，再过接线这一关**。
+ *  复核命令是 `node scripts/audit-sort-keys.mjs --lens both --skip-overlap`
+ *  （window = 生产窗口 200 个会话、full = 全量 1364 个会话，任一 |rho| > 0.8 即否决），
+ *  四个候选实测的 max|rho|（window / full，同一张 24 键候选表上跑的）是：
+ *    argsCharsPerCall    0.7384 / 0.6637  → 通过（当时最高的是 outputTokensPerMsg，它没进表）
+ *    streamElsPerMsg     0.3952 / 0.4686  → 通过（最高的是 callGapCv）
+ *    asstCharsPerMsg     0.9173 / 0.8950  → **驳回**（与 outputTokensPerMsg 共线，两个口径都超线）
+ *    outputTokensPerMsg  0.9173 / 0.8950  → **驳回**（就是上面那一对里的另一个）
+ *  撤回那两个之后，22 键重跑一次（接线前再确认一次）：argsCharsPerCall 0.5701 / 0.4360
+ *  （最高相关变成 stepMedianMs）、streamElsPerMsg 0.3838 / 0.4688（仍是 callGapCv），都判 ok。
+ *  被驳回的那两个**不是「不重要」**，而是「和彼此说的是同一件事」：一条消息的字数与其 output
+ *  token 数在 200 个真实会话上同序到 |rho| 0.92 —— 收两个键等于给下拉框多一行、多一种看起来
+ *  能排其实是同一份列表的选项。留它们在 /sessions 响应里（字段照发），只是不进排序键。
+ * argsCharsPerCall（第 17 个位置）插在 callDensityTrend 之后、eventsPerCall 之前：
+ *  它、eventsPerCall、resultCharsPerCall **共用同一个分母**（工具调用条数）—— 「带进去多少字」
+ *  「中间夹了几件事」「拿回多少字」是同一个单位的三个面，紧挨着排；tokenInputPerEvent 换成
+ *  「每个事件」的分母，所以留在它们之后（447 号用例还钉着「resultCharsPerCall 紧邻
+ *  tokenInputPerEvent」这条口径不被打断的锚点）。
+ * streamElsPerMsg（第 16 个位置）插在 userMessageShare 之后、callsPerTurn 之前：它和 callsPerTurn
+ *  都是**按单位计的条数**（每条助手消息几个流式元素 / 每回合几次工具调用），排在「比值类」
+ *  （outputInputRatio / userMessageShare）之后，不与比值混在一起。
+ *  仍然不在末尾：callGapCv 继续守着 373 号用例的「列表最后一个键」锚点。
+ * **两个新键都远低于 0.8 的共线线**（22 键重跑：0.5701 / 0.4688，取两个口径里大的那个），是新的独立轴。
+ *  排序值同样由 sortValue 的通用数字分支给出（0 是有效观测，只有 null 交给末尾规则），
+ *  不需要新的显式分支。 */
+const SESSION_SORT_KEYS = ['burn', 'mtime', 'records', 'compactions', 'toolCalls', 'bytes', 'pressure', 'toolEvenness', 'callDensityTrend', 'argsCharsPerCall', 'eventsPerCall', 'resultCharsPerCall', 'tokenInputPerEvent', 'outputInputRatio', 'userMessageShare', 'streamElsPerMsg', 'callsPerTurn', 'llmRetries', 'toolFailRatio', 'jobDurationMs', 'stepMedianMs', 'callGapCv']
 /** 压力只有一个阈值：实测 191 个会话的取值在 2.6 与 21.4 之间是空的，20 落在断层中间。
  *  硬造「中等」档等于编数据，所以只分「重」与「不重」两类。 */
 const PRESSURE_HEAVY = 20
@@ -702,7 +727,7 @@ function makeSession(id, project, dir, files) {
     /* 步骤耗时中位数（毫秒，v1.83.0）：null = 没量到 / 一对都配不上；
      * **0 是有效观测**（这一步耗时 0 毫秒），与「没量到」不是一回事 —— 初始值只能是 null。 */
     stepMedianMs: null,
-    /* 每次工具调用平均带多少字参数（整数，v1.84.0，本版只算值、不进 SESSION_SORT_KEYS）：
+    /* 每次工具调用平均带多少字参数（整数，v1.84.0，本版起也是排序键，双口径 max|rho| 0.7384 < 0.8）：
      * 该会话所有 tool/call 的 data.arguments 字符数之和 ÷ tool/call 条数。
      * null = 没量到 / **一条 tool/call 都没有（分母为 0，均值无定义）**；
      * **0 是有效观测**（有调用、参数是空串），与「没量到」不是一回事 —— 初始值只能是 null。 */
@@ -713,13 +738,14 @@ function makeSession(id, project, dir, files) {
      * 图片/二进制块一律跳过不计数（铁律）。
      * null = 没量到 / 一条 assistant/message 都没有；**0 是有效观测**（有消息、正文全空）。 */
     asstCharsPerMsg: null,
-    /* 每条 assistant 消息平均多少 output token（整数，v1.84.0，本版只算值、不进排序键）：
+    /* 每条 assistant 消息平均多少 output token（整数，v1.84.0，**不进排序键**：与 asstCharsPerMsg
+     * 双口径 |rho| 0.9173 / 0.8950 两个口径都超 0.8，收进来只是同一份列表的第二个入口）：
      * 分子是 **data.usage.outputTokens** 之和（在 data.usage 下，不在 data.message.usage 下 ——
      * 实测 3070/3070 条 assistant/message 都是 data.usage）。
      * null = 没量到 / 没有 assistant/message / **一条带 usage 的消息都没有（输出量不可知，
      * 不拿 0 冒充）**；usage 齐备而 outputTokens 全为 0 → 真实的 0。 */
     outputTokensPerMsg: null,
-    /* 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0，本版只算值、不进排序键）：
+    /* 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0，本版起也是排序键，双口径 max|rho| 0.4686 < 0.8）：
      * 分子是 **data.stream 数组的元素个数**（数长度，不是数字符串字数；实测元素是
      * { type:'chunk'|'text-chunks', … } 对象，一条消息 5~20 个）。
      * null = 没量到 / 没有 assistant/message / **一条带 stream 数组的消息都没有**；
@@ -1112,33 +1138,34 @@ function publicSession(session, burn) {
      * 超预算）**或一条 tool/result 都没有（分母为 0）**；**0 会原样发出去** ——
      * 那是「有结果、一条失败都没有」这个有效观测，不是「没量到」。绝不把 null 折成 0。 */
     toolFailRatio: typeof session.toolFailRatio === 'number' ? session.toolFailRatio : null,
-    /* 每次工具调用平均返回字符数（整数，v1.83.0，本版只算值、不当排序键）：
+    /* 每次工具调用平均返回字符数（整数，v1.83.0）：
      * 同一个 measureSession 在同一趟扫描里累加的正文块字数 ÷ tool/result 条数。
      * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）**或一条 tool/result 都没有
      * （分母为 0）**；**0 会原样发出去** —— 那是「有结果、正文全是空串/纯图片」这个有效观测。
      * 本版起它也是**排序键**（插在 eventsPerCall 之后）：三份手抄表、中英文案、
      * 审计脚本的键数都已同步，由 test/logic.mjs 278 / 436 与 395 的文案尺子一起钉住。 */
     resultCharsPerCall: typeof session.resultCharsPerCall === 'number' ? session.resultCharsPerCall : null,
-    /* 步骤耗时中位数（毫秒，v1.83.0，本版只算值、不当排序键；偶数个配对可能带 .5）：
+    /* 步骤耗时中位数（毫秒，v1.83.0；偶数个配对可能带 .5）：
      * 同一个 measureSession 里按 (turn, step) 配对 step/start → step/end 后的耗时中位数。
      * null = 没量到 / 一对都配不上（没有 step 事件，或只有 start 没有 end）/ 耗时全坏；
      * **0 会原样发出去** —— 那是「这一步真的在同一毫秒内结束」这个有效观测。 */
     stepMedianMs: typeof session.stepMedianMs === 'number' ? session.stepMedianMs : null,
-    /* 每次工具调用平均带多少字参数（整数，v1.84.0，本版只算值、不当排序键）：
+    /* 每次工具调用平均带多少字参数（整数，v1.84.0，本版起也是排序键）：
      * 同一个 measureSession 在同一趟扫描里累加的 data.arguments 字数 ÷ tool/call 条数。
      * null = 没量到（空目录 / 本机解不动 zstd / 文件全读不到 / 超预算）**或一条 tool/call 都没有
      * （分母为 0）**；**0 会原样发出去** —— 那是「有调用、参数全是空串」这个有效观测。 */
     argsCharsPerCall: typeof session.argsCharsPerCall === 'number' ? session.argsCharsPerCall : null,
-    /* 每条 assistant 消息平均多少字正文（整数，含 reasoning 块，v1.84.0，本版只算值、不当排序键）：
+    /* 每条 assistant 消息平均多少字正文（整数，含 reasoning 块，v1.84.0，**不进排序键**：
+     * 与 outputTokensPerMsg 双口径 |rho| 0.9173 / 0.8950，两个口径都超 0.8）：
      * 同一个 measureSession 里累加的 content[text|reasoning].text 字数 ÷ assistant/message 条数。
      * null = 没量到 / 一条 assistant/message 都没有；**0 会原样发出去**（有消息、正文全空）。 */
     asstCharsPerMsg: typeof session.asstCharsPerMsg === 'number' ? session.asstCharsPerMsg : null,
-    /* 每条 assistant 消息平均多少 output token（整数，v1.84.0，本版只算值、不当排序键）：
+    /* 每条 assistant 消息平均多少 output token（整数，v1.84.0，**不进排序键**，理由见上）：
      * Σ data.usage.outputTokens ÷ assistant/message 条数。
      * null = 没量到 / 没有消息 / **一条带 usage 的消息都没有（输出量不可知）**；
      * usage 齐备而全 0 → **0 会原样发出去**。 */
     outputTokensPerMsg: typeof session.outputTokensPerMsg === 'number' ? session.outputTokensPerMsg : null,
-    /* 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0，本版只算值、不当排序键）：
+    /* 每条 assistant 消息平均几个 stream 元素（2 位小数，v1.84.0，本版起也是排序键）：
      * Σ data.stream.length ÷ assistant/message 条数。
      * null = 没量到 / 没有消息 / **一条带 stream 数组的消息都没有**；
      * 有消息而 stream 全空 → **0 会原样发出去**。 */
@@ -2444,13 +2471,13 @@ const NO_STATS = {
    * 比率在空分母上无定义，给 0 会读成「一次都没失败」= 伪造完美。真实的 0
    * （有 N 条结果、全是 isError:false）由 measureSession 给，两者在出口靠 null/0 区分。 */
   toolFailRatio: null,
-  /* 每次工具调用平均返回字符数（v1.83.0，本版只算值不排序）同理：没量到只能是 null。
+  /* 每次工具调用平均返回字符数（v1.83.0）同理：没量到只能是 null。
    * 分母为 0（一条 tool/result 都没有）同样 null —— 空分母上的均值无定义。 */
   resultCharsPerCall: null,
-  /* 步骤耗时中位数（毫秒，v1.83.0，本版只算值不排序）同理：没量到只能是 null；
+  /* 步骤耗时中位数（毫秒，v1.83.0）同理：没量到只能是 null；
    * 一对 step/start+step/end 都配不上（或耗时全坏）也是 null，绝不拿 0 冒充「零耗时」。 */
   stepMedianMs: null,
-  /* 每次工具调用平均带多少字参数（v1.84.0，本版只算值不排序）同理：没量到只能是 null；
+  /* 每次工具调用平均带多少字参数（v1.84.0）同理：没量到只能是 null；
    * 分母为 0（一条 tool/call 都没有）同样 null —— 空分母上的均值无定义，给 0 是伪造。 */
   argsCharsPerCall: null,
   /* 每条 assistant 消息平均多少字正文（含 reasoning 块）同理：没量到 / 一条消息都没有 → null。
@@ -2613,7 +2640,7 @@ async function measureSession(session, deadline) {
     stepMedianMs,
     /* 每次工具调用平均带多少字参数（整数，v1.84.0）：同一条扫描里累加的 data.arguments 字数 ÷ tool/call 条数。
      * ⚠️ 一条 tool/call 都没有（分母为 0）→ **null**，不是 0 —— 0 读起来是「每次调用都不带参数」。
-     * 有调用、参数全是空串 → 真实的 0。本版只算值，不进 SESSION_SORT_KEYS。 */
+     * 有调用、参数全是空串 → 真实的 0。本版起也是排序键（双口径 max|rho| 0.7384 < 0.8）。 */
     argsCharsPerCall,
     /* 每条 assistant 消息平均多少字正文（整数，含 reasoning 块，v1.84.0）：
      * 同一条扫描里累加的 content[text|reasoning].text 字数 ÷ assistant/message 条数。

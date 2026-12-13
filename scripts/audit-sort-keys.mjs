@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
- * 20 个排序键的实测质量普查：哪些键真的有信息量，哪些只是同一根轴的不同说法。
+ * 22 个排序键的实测质量普查：哪些键真的有信息量，哪些只是同一根轴的不同说法。
  *
  * ## 为什么要有这个脚本
  *
- * 插件有 20 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
+ * 插件有 22 个排序键（见 index.js 的 SESSION_SORT_KEYS），但**从来没人系统回答过「哪些真的有用」**。
  * 一次 200 个真实会话的普查结论是相当严峻的：5 个键与别的键 |rho| > 0.8（同一条轴换个说法），
  * 2 个键众数占比 96%，1 个键只有 38% 的会话有值。那 2 个 96% 的键后来查明是
  * **两种完全不同的病**（见下），旧判据把它们一起报成了 degenerate。
  * 那些数字以前只存在于一次对话里 —— 没有脚本、没有断言，下次谁也不知道怎么复现。
  *
  * 这个脚本把那次普查变成可复跑的：起一个假 ctx 拿到 Host 的 /sessions 路由（与
- * scripts/verify-history-real.mjs 同一套 fixture 手法），对于 20 个键逐个算
+ * scripts/verify-history-real.mjs 同一套 fixture 手法），对于 22 个键逐个算
  * 覆盖 / 取值数 / 众数占比 / 与其它 19 键的最高 |rho|，并按固定判据给出 verdict。
  *
  * ## 判据（「一个值占了绝大多数行」有两种病，处方相反，必须分开判）
@@ -119,8 +119,20 @@
  *           临时抬高到「不限」，详见 index.js 里那两个读数函数）
  *
  * `--lens both` 时 **collinear = 任一 / 两个口径 max|rho| > 0.8**（取最保守，不误杀：
- * 实测 20 个键里 12 个两个口径都 < 0.8）。逐口径的 max|rho| 与成对样本数都会打印出来；
- * `--json` 里每个键另带 lensRho（两个口径各一份，含 exceeded 标记）。
+ * 实测 22 个键里 14 个两个口径都 < 0.8）。逐口径的 max|rho| 与成对样本数都会打印出来；
+ * `--json` 里每个键另带 lensRho（两个口径各一份，含 exceeded 标记）与 lensVerdicts / lensCoverage。
+ *
+ * **redundant（没有独立信息的键）按「逐条判据」合并，方向与 collinear 不同** —— 这是本版补的
+ * 另一半机制：以前 `--lens both` 只并了 collinear，redundant / summary 仍只按主口径算，于是
+ * 「只是口径不同」的结论被当成两个口径的共识。现在的规则是：
+ *   · 共线：任一成立即算（与上面同一条，关系类判据，任一口径上都不可区分）；
+ *   · 覆盖 / 刻度（degenerate、scale-collapse）：两个口径都成立才算 —— 窗口覆盖率会被 8 秒预算
+ *     压低（partial 的会话字段全 null：toolEvenness 窗口 19.0% / 全量 61.7%），M+1 判据又会在
+ *     整数计数键上误报（llmRetries 全量 count(M+1) = 77、比值 0.0724 判 scale-collapse，而它在
+ *     窗口口径判 sparse、是真实低频）；
+ *   · 只在一个口径上成立的结论**不进** redundant，进 `redundantOneSided`（带口径、判据、两边覆盖率），
+ *     文本表格里单独一行打印 —— 不许静默丢掉，否则仍是拿一个口径冒充两个口径；
+ *   · 逐口径的判定分布原样列在 `summary.lensLines`（文本里也并排打印），合并数字旁边永远有原始分布。
  *
  * **不要做第三个口径**：「全量里 burn 前 200」把 callsPerTurn 从 0.9389 / 0.8860 拉到 0.4922
  * 判 ok —— 等于洗白一个已共线的键。**选择规则比样本量更 dominant**，两个口径够了。
@@ -198,10 +210,18 @@ const TOP_DENSE_RATIO = 0.9
  * 不是让它在两个标签之间摇摆的理由。 */
 const TIE_HIGH_SHARE = 0.5
 
-/** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 20 个键。
+/** 与 index.js 的 SESSION_SORT_KEYS 逐字一致，顺序也一样：这就是被测的 22 个键。
  *  v1.80.0 新增 llmRetries，插在 callGapCv 之前 —— 与 index.js 的顺序逐字保持一致。
- *  本版 18 → 20：resultCharsPerCall 插在 eventsPerCall 之后（同属「一次调用」口径）、
+ *  v1.103.0 的 18 → 20：resultCharsPerCall 插在 eventsPerCall 之后（同属「一次调用」口径）、
  *  stepMedianMs 插在 jobDurationMs 之后（同属墙钟耗时），callGapCv 仍是最后一个键。
+ *  **本版 20 → 22，是双口径复核第一次真用**：4 个候选（argsCharsPerCall / asstCharsPerMsg /
+ *  outputTokensPerMsg / streamElsPerMsg）先临时进这张表跑 `--lens both --skip-overlap`，
+ *  只有两个通过（measures 见下），另两个撤回：
+ *    argsCharsPerCall    window 0.7384 / full 0.6637 → 保留（插在 callDensityTrend 之后）
+ *    streamElsPerMsg     window 0.3952 / full 0.4686 → 保留（插在 userMessageShare 之后）
+ *    asstCharsPerMsg     window 0.9173 / full 0.8950 → 撤回（与 outputTokensPerMsg 共线）
+ *    outputTokensPerMsg  window 0.9173 / full 0.8950 → 撤回（同一对里的另一个）
+ *  被驳回的两个在 /sessions 响应里照发，只是不进排序键 —— 两个口径都超 0.8 的键不进下拉框。
  *
  * 这是**第三份手抄表**（另两份：index.js 的 SESSION_SORT_KEYS、client.js 的下拉框）。
  * v1.99.0 它曾停在 17 键而其余两份是 18 键，当时整套测试全绿、靠人读文档才发现。
@@ -219,11 +239,13 @@ const SORT_KEYS = [
   'pressure',
   'toolEvenness',
   'callDensityTrend',
+  'argsCharsPerCall',
   'eventsPerCall',
   'resultCharsPerCall',
   'tokenInputPerEvent',
   'outputInputRatio',
   'userMessageShare',
+  'streamElsPerMsg',
   'callsPerTurn',
   'llmRetries',
   'toolFailRatio',
@@ -257,7 +279,7 @@ const FULL_LENS_LIMIT = 100000
  *  **必须一起抬预算** —— 只抬窗口会让更多会话撞上同一个 8 秒墙，第二个口径拿到的仍是残缺统计。 */
 const FULL_LENS_BUDGET_MS = 180000
 /* 样本少于这个数就加一句警告：n 小的时候秩相关几乎必然接近 ±1，
- * 20 个键会成片判成 collinear（--limit 5 实测 12 个，18 键时的历史快照），那是小样本假象不是结论。 */
+ * 22 个键会成片判成 collinear（--limit 5 实测 12 个，18 键时的历史快照），那是小样本假象不是结论。 */
 const SMALL_SAMPLE = 30
 
 /* ---------- 统计工具（口径与 check-metric-candidates.mjs 相同） ---------- */
@@ -823,7 +845,16 @@ function printTable(rows, meta) {
       (OVERLAP_ROWS - 1) + '）；dup 时两边都 >= ' + TIE_HIGH_SHARE + ' 记 dupTie' +
       '（靠同一条次级排序 → 提覆盖率 / 换判据）、否则 dupValue（值本身同序 → 合并或删一个），两者处方相反')
   }
-  if (meta.summary.redundant.length > 0) {
+  if (meta.summary.redundantLine) {
+    /* 双口径（--lens both）：redundant 是**合并后**的结论，逐口径的原始分布并排给出 ——
+     * 读者要能看见「两个口径各自怎么判」，而不是被一个合并数字糊住。 */
+    console.log('  ' + meta.summary.redundantLine)
+    console.log('    合并规则：' + meta.summary.redundantRule)
+    ;(meta.summary.lensLines || []).forEach((item) => {
+      console.log('    口径 ' + item.lens + ' 自己的分布（原样，不合并）：' + item.line)
+    })
+    console.log('    ' + meta.summary.redundantOneSidedLine)
+  } else if (meta.summary.redundant.length > 0) {
     console.log('  没有独立信息的键（' + meta.summary.redundant.length + ' 个，' +
       'scale-collapse + degenerate + collinear + low-coverage 的并集）：' + meta.summary.redundant.join('、'))
   } else {
@@ -940,7 +971,7 @@ async function fetchLens(lens, options, sortKey, limitOverride) {
  * **形状判据取主口径**（覆盖 / 取值数 / 众数 / M+1 / 前 10 名）：它们描述的是「这个键在生产
  * 窗口里长什么样」，换样本集就不再是同一句话，混着用会让人以为结论来自一个口径。
  * **共线判据取两个口径的较大者**：任一 > 0.8 即 collinear —— 取最保守。
- * 为什么保守不会误杀：实测 20 个键里 12 个两个口径都 < 0.8；翻脸的只有 llmRetries ~ compactions /
+ * 为什么保守不会误杀：实测 22 个键里 14 个两个口径都 < 0.8；翻脸的只有 llmRetries ~ compactions /
  * ~ pressure（0.289 → 0.821），而那个键本来就因 scale-collapse / sparse 不合格。
  *
  * 第三个口径**不能做**（见文件头）：选择规则（谁的样本、取哪一段）比样本量更 dominant，
@@ -968,6 +999,16 @@ function mergeLensRows(primaryRows, perLens) {
       }
     }
     merged.lensRho = lensRho
+    /* 逐口径的判定与覆盖率也留在行上：合并后**形状判据取主口径**（见函数头的形状判据说明），
+     * 但「另一个口径怎么判」必须能被看见 —— 否则读者会把这张表的 verdict 当成两个口径的共识。 */
+    merged.lensVerdicts = Object.fromEntries(lensNames.map((lens) => {
+      const src = rowOf(lens, row.key)
+      return [lens, src === undefined ? null : src.verdict]
+    }))
+    merged.lensCoverage = Object.fromEntries(lensNames.map((lens) => {
+      const src = rowOf(lens, row.key)
+      return [lens, src === undefined ? null : src.coverage]
+    }))
     merged.collinearLenses = lensNames.filter((lens) => lensRho[lens].exceeded)
     merged.maxRhoLens = worst === null ? null : worst.lens
     if (worst !== null) {
@@ -993,6 +1034,110 @@ function mergeLensRows(primaryRows, perLens) {
     }
     return merged
   })
+}
+
+/* ---------- 双口径合并：没有独立信息的键（--lens both 专用） ---------- */
+
+/** 单口径下一行的三条「没有独立信息」判据。**拆开**才谈得上逐条合并 —— 它们的失效方式不一样。
+ *
+ * ⚠️ 三条都从**这一行自己的 verdict** 取值，不看原始 coverage / rho：判定里已经有优先级
+ * （degenerate > scale-collapse / sparse > low-coverage > collinear > ok）。绕过优先级会出事 ——
+ * compactions / pressure 的 |rho| 是 1.0000（两个口径都是），但它们被判 sparse（真实低频）：
+ * 拿原始 rho 当「共线」会把这两个键塞进 redundant，而那条并集从头就写着「sparse 不进」。
+ * 判据与合并规则都必须站在同一个 verdict 上，否则合并出来的名单和表里的判定对不上。 */
+function redundantFlagsOf(row) {
+  return {
+    collinear: row.verdict === 'collinear',
+    lowCoverage: row.verdict === 'low-coverage',
+    scaleBad: row.verdict === 'degenerate' || row.verdict === 'scale-collapse',
+  }
+}
+
+/**
+ * 把两个口径的「没有独立信息」合并成一列 —— **逐条判据**合并，不是整列取交或取并。
+ *
+ * 三条判据的失效方式不同，所以合并方向也不同：
+ *
+ *   · 共线（键与键的关系）：**任一**口径超标即算。任一口径上「这两份列表分不开」都是真的用户
+ *     可见后果；而且合并后还能指出是哪一口径（collinearLenses / lensVerdicts）—— 信息不丢。
+ *     这条与 mergeLensRows 里的 collinear 规则一致。
+ *   · 覆盖（这个键能不能测）：**两个口径都** < 50% 才算覆盖不足。窗口覆盖率会被 8 秒解压预算
+ *     压低 —— partial 的会话字段全是 null，那是「没量完」，不是「键不可测」：实测
+ *     toolEvenness 窗口 19.0% / 全量 61.7%。拿窗口口径判它「没有独立信息」等于把扫描预算
+ *     当成了键的属性。
+ *   · 刻度（degenerate / scale-collapse，这个键自己不分档）：**两个口径都**成立才算。刻度是键的
+ *     固定属性，真塌缩会在两个口径上都出现；只在一个口径上出现的更像 M+1 判据在整数计数键上的
+ *     误报 —— 实测 llmRetries 全量 count(M+1) = 77、比值 0.0724 被判 scale-collapse，而它在窗口
+ *     口径判 sparse（真实低频）。据此把它列进「建议删/合并」的名单是错的。
+ *
+ * 因此 **redundant 合并后整体更松**（只保留两个口径都稳的结论），但**只在一个口径上成立的结论
+ * 不进名单却必须列出来**（oneSided）—— 否则就是拿一个口径冒充两个口径，那正是这次要修的缺陷。
+ */
+function mergeLensRedundant(perLens, ordered) {
+  const lensNames = [...perLens.keys()]
+  const rowOf = (lens, key) => perLens.get(lens).rows.find((row) => row.key === key)
+  const redundant = []
+  const criteria = {}
+  const oneSided = []
+  for (const row of ordered) {
+    const flags = new Map()
+    const srcs = new Map()
+    for (const lens of lensNames) {
+      const src = rowOf(lens, row.key)
+      srcs.set(lens, src === undefined ? null : src)
+      flags.set(lens, src === undefined ? null : redundantFlagsOf(src))
+    }
+    const evaluated = lensNames.filter((lens) => flags.get(lens) !== null)
+    const complete = evaluated.length === lensNames.length
+    const hits = []
+    if (evaluated.some((lens) => flags.get(lens).collinear)) hits.push('collinear')
+    if (complete && evaluated.every((lens) => flags.get(lens).lowCoverage)) hits.push('low-coverage')
+    if (complete && evaluated.every((lens) => flags.get(lens).scaleBad)) hits.push('scale')
+    if (hits.length > 0) {
+      redundant.push(row.key)
+      criteria[row.key] = hits
+      continue
+    }
+    /* 只在一个口径上成立：进 oneSided（带是哪个口径、哪条判据、覆盖率），不进 redundant。 */
+    for (const lens of evaluated) {
+      const f = flags.get(lens)
+      const why = []
+      if (f.lowCoverage) why.push('low-coverage')
+      if (f.scaleBad) why.push(srcs.get(lens).verdict)
+      if (why.length === 0) continue
+      oneSided.push({
+        key: row.key,
+        lens,
+        criteria: why,
+        verdict: srcs.get(lens).verdict,
+        coverage: srcs.get(lens).coverage,
+        coverageByLens: Object.fromEntries(evaluated.map((l) => [l, srcs.get(l).coverage])),
+      })
+    }
+  }
+  const rule = '共线任一成立即算；覆盖与刻度（degenerate / scale-collapse）要两个口径都成立才算；' +
+    '只在一个口径上成立的不进名单，单独列在下面'
+  const line = redundant.length > 0
+    ? '没有独立信息的键（' + redundant.length + ' 个，双口径合并）：' + redundant.join('、')
+    : '没有独立信息的键：无（' + SORT_KEYS.length + ' 个键在两个口径上都通过）'
+  const detail = oneSided.map((item) =>
+    item.key + '（' + item.lens + ' ' + item.criteria.join(' / ') +
+    '，覆盖 ' + fmtPct(item.coverageByLens[lensNames[0]]) +
+    (lensNames.length > 1 ? ' / ' + fmtPct(item.coverageByLens[lensNames[1]]) : '') + '）')
+  const oneSidedLine = oneSided.length > 0
+    ? '只在一个口径上成立（不进名单，但列出来）：' + detail.join('、')
+    : '只在一个口径上成立的结论：无'
+  return { redundant, criteria, oneSided, rule, line, oneSidedLine }
+}
+
+/** 逐口径的判定分布（双口径下并排打印）：**每一条都是一整个口径的独立结论**。 */
+function lensVerdictCounts(perLens) {
+  const out = []
+  for (const [lens, entry] of perLens) {
+    const summary = summarize(entry.rows)
+    out.push({ lens, counts: summary.counts, line: summary.line })
+  }
+  return out
 }
 
 /* ---------- self-test：内联 fixture，18 条断言 ---------- */
@@ -1304,7 +1449,7 @@ function runSelfTest() {
 
 function usage() {
   console.log(`
-20 个排序键的实测质量普查（覆盖 / 取值数 / 众数 / M+1 比值 / 最高相关 / 判定）
+22 个排序键的实测质量普查（覆盖 / 取值数 / 众数 / M+1 比值 / 最高相关 / 判定）
 
 用法：
   node scripts/audit-sort-keys.mjs [选项]
@@ -1317,7 +1462,7 @@ function usage() {
   --lens-budget-ms <n>  全量口径的解压预算毫秒（默认 ${FULL_LENS_BUDGET_MS}）
   --json         输出 JSON（合法 JSON，不含表格）
   --self-test    用内联 fixture 跑 18 条断言（不读磁盘、不连 Host）
-  --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 20 个键各排一次，约 40 秒）
+  --skip-overlap 跳过「前 20 名重叠」判据（该判据要按 22 个键各排一次，约 40 秒）
   --help         显示本说明
 
 判据（改动等于改判据）：
@@ -1497,6 +1642,18 @@ async function main() {
   }
 
   const summary = summarize(ordered, overlaps)
+  /* 双口径才改写 redundant / 追加逐口径分布：**默认单口径的输出与历史逐字节一致**，
+   * 所以这些字段只在 dual 分支里出现（printTable 与 JSON 也只在 dual 时读它们）。 */
+  if (dual) {
+    const mergedRed = mergeLensRedundant(perLens, ordered)
+    summary.redundant = mergedRed.redundant
+    summary.redundantCriteria = mergedRed.criteria
+    summary.redundantOneSided = mergedRed.oneSided
+    summary.redundantRule = mergedRed.rule
+    summary.redundantLine = mergedRed.line
+    summary.redundantOneSidedLine = mergedRed.oneSidedLine
+    summary.lensLines = lensVerdictCounts(perLens)
+  }
   const meta = {
     sampleSize,
     root: fetched.root,
@@ -1568,6 +1725,12 @@ async function main() {
         primary: primary.lens,
         budgetMs: options.lensBudgetMs,
         collinearRule: '任一 / 两个口径 max|rho| > ' + COLLINEAR_MAX_RHO + ' 即 collinear（取最保守，不误杀）',
+        /* redundant 的合并规则与 collinear **不同**（逐条判据）：共线任一即算，覆盖与刻度要两个口径
+         * 都成立 —— 理由见 mergeLensRedundant 的文档注释，这里给出机器可读的那份。 */
+        redundantRule: meta.summary.redundantRule,
+        redundantCriteria: meta.summary.redundantCriteria,
+        redundantOneSided: meta.summary.redundantOneSided,
+        lensLines: meta.summary.lensLines,
         items: meta.lenses,
       }
       payload.criteria.collinearRule = payload.lens.collinearRule

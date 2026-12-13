@@ -2,6 +2,101 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.105.0] - 2026-12-13
+
+**上一版把「双口径」从一条已知限制变成了一道机制（`--lens window|full|both`，任一 |rho| > 0.8 即判 `collinear`），这一版是它第一次真用 —— 结果当场淘汰了一半候选。** 4 个候选里只有 2 个过线，被驳回的两个在窗口与全量上都达 **0.9173 / 0.8950**，而它们彼此就是同一个轴的两种说法：**「一条助手消息有多长」与「它产出了多少 token」在真实语料上几乎同序**。只跑单口径的话，这 4 个大概率会被一起接进去，下拉框里多出来的两行看起来能排，实际是同一份列表。**同一轮还拿双口径回头重审了已发布的 20 个键：判定翻转 0 个** —— 5 个共线键在两个口径下都 > 0.8。但也正是这次重审查出机制只做了一半：`--lens both` 只合并了 `collinear`，`redundant` / `summary` 仍只按窗口口径算，于是「只是口径不同」被当成两个口径的共识。修法是 `redundant` 按逐条判据合并、语义取「更松」。另有一笔 brief 设计缺陷值得记：接线会让一条断言必红，而那一条钉的是**临时决定**，不是产品不变量。
+
+### Added
+
+- **`argsCharsPerCall` —— 每次工具调用的参数平均字符数（整数），第 10 个键，插在 `callDensityTrend` 之后。** 位置按语义挑，不是追加：它与 `eventsPerCall` / `resultCharsPerCall` **共用同一个分母**（工具调用条数），中间隔一个键就等于把同一族拆到两处。zh 文案「每次参数字数」、en 文案 `Arg chars per call`。
+- **`streamElsPerMsg` —— 每条助手消息的流式元素个数（2 位小数），第 16 个键，插在 `userMessageShare` 之后、`callsPerTurn` 之前。** 分母是**助手消息条数**，与 `callsPerTurn` 的回合数不是一回事，所以紧挨着它排。zh 文案「每条流式元素」、en 文案 `Stream elements/msg`；`callGapCv` 仍是最后一个键（既有断言 373 的末端锚点，不动）。
+- **20 → 22 键三处同改**：Host 的 `SESSION_SORT_KEYS`、`client.js` 的键表与文案映射、`scripts/audit-sort-keys.mjs` 的 `SORT_KEYS`，再加 12 条中英文案 —— 这是「加一个排序键」在这个仓库的全部成本，缺一处就是「Host 能排、下拉框不给入口」或手抄表漂移。
+- **`test/logic.mjs` 新增 452~459 共 8 条断言（451 → 459）**：三份表 22 键齐备且被驳回的两个一份都没有 / 位置锚点 / 双语文案与 395 那把尺子 / `argsCharsPerCall` 真能排（`0` 参与、`null` 排末尾）/ `streamElsPerMsg` 按数值比较 / 文案只描述量不判好坏 / 新键在行上不出值格 / 被驳回的两个字段仍照发。
+
+### Changed
+
+- **① 4 个候选，双口径淘汰 2 个。** 接线前先把它们临时放进 `SORT_KEYS`，跑 `node scripts/audit-sort-keys.mjs --lens both --skip-overlap`（window = 生产窗口 200 个会话、full = 全量；**任一 |rho| > 0.8 即驳回**）：
+
+  ```
+  argsCharsPerCall     0.7384 / 0.6637   通过 -> 接线
+  streamElsPerMsg      0.3952 / 0.4686   通过 -> 接线
+  asstCharsPerMsg      0.9173 / 0.8950   驳回（与 outputTokensPerMsg 共线）
+  outputTokensPerMsg   0.9173 / 0.8950   驳回（同上，两者互撞）
+  ```
+
+  **如果只有单口径，这 4 个大概率会全接进去** —— 而其中两个说的是同一件事。被驳回的两个**不是被删掉**：它们仍照常在 `/sessions` 响应里发出（459 钉住这一点），只是不进排序键（452 钉住三份表里都没有）。
+
+- **② 拿双口径回头重审已发布的 20 个键：判定翻转 0 个。**
+
+  ```
+  5 个共线键（burn / records / toolCalls / callsPerTurn / bytes）在两个口径下都 > 0.8
+  其中 4 个连「与谁共线」都相同
+  toolCalls 会换人：窗口最相关是 callsPerTurn(0.9398)，全量是 burn(0.9585)
+  -> 判定稳，解释变量不总稳：引用「和谁共线」时请带上口径
+  ```
+
+- **③ 重审顺带查出「机制只做了一半」，一并修掉。**
+
+  ```
+  --lens both 只并了 collinear；redundant / summary 仍只按 window 口径算
+
+  full 单独跑会换掉 redundant 的第 6 位：
+    toolEvenness  window low-coverage(覆盖 20.5%) ->  full ok(61.7%)
+    llmRetries    window sparse                  ->  full scale-collapse(count(M+1)=77, 比值 0.0724)
+  ```
+
+  **修法：`redundant` 改成逐条判据合并，语义取「更松」** —— 共线类判据任一成立即算（与 `collinear` 同一条），覆盖 / 刻度类判据要两个口径都成立。理由有实测支撑：
+
+  ```
+  toolEvenness 的窗口覆盖率被 8 秒解压预算压低（partial 的会话字段全是 null）
+               -> 20.5% vs 61.7% 是「没量完」，不是「键不可测」
+  llmRetries 的 count(M+1)/count(M) >= 0.05 在整数计数键上会误报 scale-collapse
+               -> 它本来就只有整数刻度，窗口口径判 sparse（真实低频）
+  redundant 是「删键建议」-> 假阳性的代价高于假阴性
+  ```
+
+  **合并结果：`redundant` = 5（全部只因为共线）。** 只在一个口径上成立的结论不进 `redundant`，进 `redundantOneSided`（带口径、判据、两边覆盖率）并单独打印一行 —— 单看窗口是 6 个（多 `toolEvenness`）、单看全量也是 6 个（多 `llmRetries`）：**两个口径「多出来的那一个」互相抵消，这正是以前看不见的事。**
+
+- **④ 一处 brief 设计缺陷（值得记）：一条断言钉的是临时决定，不是产品不变量。** 接线会让 `test/apps-host.mjs` 的 M4-19 必红，因为它钉的是上一版的决定：
+
+  ```
+  M4-19 钉的是「本版不加排序键：SESSION_SORT_KEYS 仍是 20 个，且 4 个候选都不在表里」
+  ```
+
+  **决定变了，断言就该跟着变**，不该为了让它绿而迁就旧决定。改成**更强**的版本：22 键 + `argsCharsPerCall` 紧跟 `callDensityTrend` + `streamElsPerMsg` 紧跟 `userMessageShare` + `callGapCv` 仍在末端 + 被驳回的两个不在表里。**断言总数仍是 576 —— 不是靠放宽变绿的。**
+
+- **⑤ 文档同步三处**，都是那次重审的实测结论：`docs/APPS.md` 补了（a）共线判定在两口径都稳、翻转 0 个；（b）`--lens both` 的合并规则（共线任一成立；覆盖与刻度要两口径都成立）；（c）`count(M+1)/count(M) >= 0.05` 对整数计数键会误报 `scale-collapse`。同页的 20 → 22 与 `README.md` 的键数一并改齐。
+
+- **⑥ 默认行为一个字节都不变。** 不加 `--lens` 时 `--self-test` 输出与上一版逐字节相同；默认 `--json` 的字段集与 `criteria` 全等 —— 新字段（`lensLines` / `redundantCriteria` / `redundantOneSided` / 每行 `lensVerdicts`）只在 `--lens both` 分支里出现。
+
+### Verified
+
+- **写本段之前的那一次：`node test/logic.mjs` → `PASS extras 459/459`**（451 → 459，+8 条；exit 0）。
+- **`node test/apps-host.mjs` → 576 ok**（条数不变，M4-19 换成更强的版本；exit 0）。
+- **`node scripts/audit-sort-keys.mjs --self-test` → 18/18**、**`node scripts/check-metric-candidates.mjs --self-test` → 15/15**（新增的 `--lens` 合并与 `redundantOneSided` 都带自测）。
+- **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条**；**`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（0 条警告）**；**`node scripts/pii-scan.mjs` → `PII clean`**。
+- **`node test/fresh.mjs` 31、`node test/examples.mjs` 34 全过。**
+- **三份表 22 键逐字同序**：`index.js` 22 / `client.js` 22 / `scripts/audit-sort-keys.mjs` 22，`deepEqual` 为 `true`（446 / 452 钉住）。
+- **变异验证（在隔离副本里做，工作区文件未动）**：
+
+  ```
+  三份表不一致      -> 5 红（278 / 436 / 446 / 447 / 453）
+  删 zh 文案        -> 7 红
+  null 折 0         -> 14 红
+  M4-19 回退 20     -> 1 红
+  键位置换序        -> 1 红
+  ```
+
+- **`npm run changelog:pre-tag` → `PRE-TAG=PASS`**：P1–P3 全过，F1 / F3 按 pre-tag 语义跳过，F4 版本降序成立；`P4` 只提示不挡 —— `package.json` 还停在 1.104.0，所以它检查的是 1.104.0 而顶部已是 1.105.0，那正是「升 `package.json`」这一步还没做的信号。
+- **写入本段之后，`node test/logic.mjs` → `FAIL extras 458/459`、exit 1，红的是 424 这一条**（它真跑 CHANGELOG 闸门并要求 exit 0，而闸门的 F3 判据是「顶部版本 == `package.json` 版本 == 最新 tag」）。实测三个值是 `topVersion 1.105.0` / `pkgVersion 1.104.0` / `latestTag v1.104.0` —— **这是发布流程的预期中间态：本版没有为了让 F3 变绿去改 `package.json`，也没有把这一段挪到别处。**
+
+### 已知限制
+
+1. **`null 折 0` 的变异只改一支不红** —— 另一支仍会把 `null` 推到末尾，属结构性兜底；想让单支改动也红，需要额外断言。
+2. **`asstCharsPerMsg` / `outputTokensPerMsg` 被驳回，但代码里仍算着** —— 它们照常进 `/sessions` 响应（459 有断言覆盖），只是不在排序键里；「被驳回」不等于「数据没了」。
+3. **`redundant` 合并取「更松」是有代价的** —— 可能漏掉「只在全量口径上退化」的键，所以额外打印了 `redundantOneSided` 供人看：结论仍然要看那一行，不能只看 `redundant` 的数字。
+4. **双口径的全量口径仍需 60 秒左右**，不进每次 CI；它只在评估新维度时跑。
+
 ## [1.104.0] - 2026-12-13
 
 **这一版做两件事：把上一版留下的「已知可落地」4 个候选落地，以及把「双口径」从一条已知限制变成一道机制。** 前者是常规活，后者才是重点 —— **「与已发布键的最高 |rho| > 0.8 即驳回」这条判据取决于「你数了谁」**，v1.102 与 v1.103 各在一个方向上出过假阴性（一次「全量通过、窗口翻脸」，一次「窗口通过、全量翻脸」），而这条此前**只写在已知限制里，没有任何机制保证下次会把两个口径都算一遍**。本版把强制点放在**判定入口**而不是测量入口：`scripts/check-metric-candidates.mjs` 拿到单口径输入直接 `exit 2`，一个 PASS / REJECT 都不打印。另外，核实字段假设时**第 4 次被字段名打脸**（`data.arguments` / `data.message.content[]` / `data.usage.outputTokens` / `data.stream`），四条都是「先穷举再写代码」才发现的，不是靠记性。
@@ -139,7 +234,7 @@
 - **`resultCharsPerCall` —— 每次工具调用平均返回多少字符，插在 `eventsPerCall` 之后。** 位置不是简单追加：两者**共用同一个分母**（工具调用条数），中间隔一个键就等于把同一族拆到两处。zh 文案「每次返回字数」、en 文案 `result chars per call` —— **中文必须短**，下拉框有宽度上限，v1.77.0 踩过 144px 的坑。
 - **`stepMedianMs` —— 一个推理步骤的耗时中位数（毫秒），插在 `jobDurationMs` 之后。** 按「同属墙钟耗时这一族」归位；zh 文案「步骤耗时中位数」、en 文案 `median step time`。
 - **`callGapCv` 仍在末端。** 既有断言 373 拿它当现场锚点：两个新键一个插在 `eventsPerCall` 之后、一个插在 `jobDurationMs` 之后，**都不许落到它后面** —— 把锚点挪走，373 就从「钉住末端」退化成「钉住某处」。
-- **`test/logic.mjs` 新增 6 条断言（445 → 451，断言总数 2457 → 2463）**：446 三份表都是 20 键且逐字同序；447 位置（`resultCharsPerCall` 紧跟 `eventsPerCall`、`stepMedianMs` 紧跟 `jobDurationMs`、`callGapCv` 仍是最后一个）；448 每个键都有非空的 zh / en 文案；449 / 450 两个新键真能排（`0` 参与排序、`null` 与缺失一律排末尾，asc / desc 都是）；451 文案只描述量、中英都不含评价词。
+- **`test/logic.mjs` 新增 6 条断言（445 → 451，断言总数（`grep -c 'assert\.' test/logic.mjs`）2494 → 2527）**：446 三份表都是 20 键且逐字同序；447 位置（`resultCharsPerCall` 紧跟 `eventsPerCall`、`stepMedianMs` 紧跟 `jobDurationMs`、`callGapCv` 仍是最后一个）；448 每个键都有非空的 zh / en 文案；449 / 450 两个新键真能排（`0` 参与排序、`null` 与缺失一律排末尾，asc / desc 都是）；451 文案只描述量、中英都不含评价词。
 - **3 条既有断言同步改数，一条都没删**：388 / 393 / 394 里硬编码的「18 个键」与「其余 11 个键」改成 **20** / **13**（20 − 7 个值格键 = 13）。不改必红 —— 这三条正是「加键时忘同步注释」的原生哨兵。
 
 ### Changed
@@ -204,7 +299,7 @@
 
 ### Verified
 
-- **写本节之前那一次：`node test/logic.mjs` → `PASS extras 451/451`、exit 0**（445 → 451，+6 条；断言总数 2457 → **2463**）。
+- **写本节之前那一次：`node test/logic.mjs` → `PASS extras 451/451`、exit 0**（445 → 451，+6 条；断言总数 2494 → **2527**）。
 - **`node test/apps-host.mjs` → 557 ok**（不变）。
 - **`node scripts/docs-check.mjs` → 8 类全 PASS、失败 0 条 / 警告 0 条**（修完 4 处后）；**`node scripts/lint-css-geometry.mjs` → `CSS-GEOMETRY=ok`（0 条警告）**；**`node scripts/pii-scan.mjs` → `PII clean`**。
 - **`node scripts/audit-sort-keys.mjs --self-test` 18/18、`node test/fresh.mjs` 31、`node test/examples.mjs` 34 全过。**

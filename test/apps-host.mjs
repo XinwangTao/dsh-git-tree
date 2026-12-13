@@ -6217,14 +6217,25 @@ ok('插键不倒退：m4-ratio 的 records=5 / toolCalls=2 / resultCharsPerCall=
   && Object.prototype.hasOwnProperty.call(m4ById['m4-ratio'] || {}, 'pressure'),
   JSON.stringify({ records: (m4ById['m4-ratio'] || {}).records, toolCalls: (m4ById['m4-ratio'] || {}).toolCalls, statsReady: (m4ById['m4-ratio'] || {}).statsReady }))
 
-// M4-19) **本版不加排序键**：SESSION_SORT_KEYS 仍是 20 个，且四个新名一个都不在里面
-//    （直接读 index.js 源码 —— 与 test/logic.mjs 278 号断言读同一行）
+// M4-19) **本版接线**：v1.104.0 的「四个新维度只算值、不进排序键」是**那一版的临时决定**，
+//    不是不变量 —— 这一版先用双口径复核，再按结论接线（20 → 22）：
+//      argsCharsPerCall   0.7384 / 0.6637 通过 → 进表，紧跟 callDensityTrend（同属「一次调用」口径）
+//      streamElsPerMsg    0.3952 / 0.4686 通过 → 进表，紧跟 userMessageShare（按单位计的条数）
+//      asstCharsPerMsg    0.9173 / 0.8950 驳回（与 outputTokensPerMsg 共线，两个口径都 > 0.8）
+//      outputTokensPerMsg 0.9173 / 0.8950 驳回（同一对里的另一个）
+//    ⚠️ 这条比它替换掉的那条**更强**：原来只数个数 + 四个都不在；现在数个数 + **两个位置** +
+//    callGapCv 末端锚点 + **驳回的两个不在**（接错的、没接的、位置挪了、锚点动了，全都会红）。
+//    （直接读 index.js 源码 —— 与 test/logic.mjs 278 / 452 / 453 号断言读同一行）
 const m4HostSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
 const m4SortKeysSrc = (/const SESSION_SORT_KEYS = \[([^\]]*)\]/.exec(m4HostSrc) || [])[1] || ''
 const m4SortKeys = m4SortKeysSrc.split(',').map(k => k.trim().replace(/^'|'$/g, '')).filter(Boolean)
-ok('本版不加排序键：SESSION_SORT_KEYS 仍是 20 个，且 argsCharsPerCall / asstCharsPerMsg / outputTokensPerMsg / streamElsPerMsg 一个都不在里面',
-  m4SortKeys.length === 20
-  && ['argsCharsPerCall', 'asstCharsPerMsg', 'outputTokensPerMsg', 'streamElsPerMsg'].every(k => m4SortKeys.indexOf(k) < 0),
+const m4Idx = (k) => m4SortKeys.indexOf(k)
+ok('本版接线：SESSION_SORT_KEYS 22 个；argsCharsPerCall 紧跟 callDensityTrend、streamElsPerMsg 紧跟 userMessageShare；被驳回的 asstCharsPerMsg / outputTokensPerMsg 不在表里',
+  m4SortKeys.length === 22
+  && m4Idx('argsCharsPerCall') > 0 && m4Idx('argsCharsPerCall') === m4Idx('callDensityTrend') + 1
+  && m4Idx('streamElsPerMsg') > 0 && m4Idx('streamElsPerMsg') === m4Idx('userMessageShare') + 1
+  && m4SortKeys[m4SortKeys.length - 1] === 'callGapCv'
+  && ['asstCharsPerMsg', 'outputTokensPerMsg'].every(k => m4Idx(k) < 0),
   'n=' + m4SortKeys.length + ' keys=' + m4SortKeys.join(','))
 
 delete process.env.GITTREE_SESSIONS_ROOT
