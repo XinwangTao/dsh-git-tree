@@ -455,6 +455,23 @@
       sessionsStatsMissing: '本次 {n} 行未统计（超出解压预算）：这些行的记录/压缩/工具显示为 —，不是 0',
       /* 行级：statsReady=false 的那一行，值格要能被认出来是「没算到」而不是「真的 0」。 */
       sessionsStatsMissingRow: '这一行的记录/压缩/工具未统计（超出解压预算），显示为 —，不是 0',
+      /* ── 选中态提示（本版）：sort 落到分半信度偏低的那五项时，说明条里补一句「这条尺子对它
+       * 量的是什么」—— 不撤键、不改键名、不改顺序（排序偏好存在 localStorage）。
+       *
+       * **按诊断分流写，四类不共用一句话**（同一句概括五种情况等于没说）：
+       *   · callDensityTrend  → 判据不适用：它的值本身就是两半之比，再切是「半场的半场」
+       *   · userMessageShare  → 结构性：负的分半信度 = 两半测的不是同一件事（随会话进程变化）
+       *   · toolFailRatio     → 小分母：56.6% 恒为 0，1 次失败 / 4 次调用就能排到榜首
+       *   · resultCharsPerCall / outputInputRatio → 相位效应：整份值近似前半（实测数字各写各的）
+       *
+       * 措辞纪律（与排序键文案同一把尺子）：只描述「这个量在什么情况下会误导」，不判好坏。
+       * 整句放在 .gt-sessions-note 里（不占下拉框宽度，不受 test/logic.mjs 395 的 25 / 11 字尺子约束），
+       * 英文各写一条，不做字面直译的缩写。 */
+      sessionsSortCaveatCallDensityTrend: '工具密度趋势的分半信度对半切分不适用：它的值本身就是两半之比，把半场再切一半量到的是「半场的半场」，负相关是嵌套切法的结果，不是这个量在抖。',
+      sessionsSortCaveatUserMessageShare: '用户消息占比的分半信度是负的（-0.40 / -0.22）：两半测的不是同一件事 —— 占比随会话进程变化，且与记录数强相关（ρ = -0.60，约等于倒排的会话长度）。',
+      sessionsSortCaveatToolFailRatio: '工具失败率的分母很小：过半会话（86 / 152）恒为 0，1 次失败 / 4 次调用就能排到榜首 —— 少量调用时这个比例会被放大。',
+      sessionsSortCaveatResultCharsPerCall: '每次返回字数偏向会话早期：实测前半 3693 字 / 后半 1408 字，整份值近似等于前半那个数。',
+      sessionsSortCaveatOutputInputRatio: '输出/输入 token 比也偏向会话早期：实测 0.257（前半）→ 0.576（后半），整份值更接近前半。',
       // 派发结构（/git-tree/stats 的 dispatch）：只在样本够（comparable）时上屏，不猜
       sessionsDispatch: '派发 {count} 次 · {batches} 批 · 并行 {parallelism}% · 最大并发 {maxConcurrency}',
       /* 每轮调用数（/stats 顶层 callsPerTurn）：null = 没测出来 → 整条不渲染。
@@ -818,6 +835,14 @@
       sessionsBudgetNote: 'Stats cover only the {n} most recent sessions (decoding budget is limited); older sessions are null, not zero',
       sessionsStatsMissing: '{n} rows not measured (decoding budget reached): their records / compactions / tool calls show —, not 0',
       sessionsStatsMissingRow: 'Records / compactions / tool calls of this row were not measured (decoding budget reached) and show —, not 0',
+      /* Same five selected-key caveats as the zh table (same four diagnoses, one sentence each —
+       * never one word reused). Whole sentences live in the .gt-sessions-note row, so the
+       * 25-char label ruler (test/logic.mjs 395) does not apply here. */
+      sessionsSortCaveatCallDensityTrend: 'The density trend is not a fit for split-half: its value is already a ratio of the two halves, so splitting a half again measures a quarter, and the negative correlation comes from that nesting rather than from the quantity moving.',
+      sessionsSortCaveatUserMessageShare: 'The user message share has a negative split-half reliability (-0.40 / -0.22): the two halves do not measure the same thing — the share shifts as the session progresses and tracks the record count (rho = -0.60, roughly an inverted session length).',
+      sessionsSortCaveatToolFailRatio: 'The tool fail rate has a tiny denominator: over half of the sessions (86 / 152) stay at exactly 0, and 1 failed call out of 4 lands on top — with only a few calls the ratio gets amplified.',
+      sessionsSortCaveatResultCharsPerCall: 'result chars per call leans toward the start of a session: 3693 chars in the front half vs 1408 in the back, so the whole-session value mostly mirrors the front half.',
+      sessionsSortCaveatOutputInputRatio: 'The output/input token ratio also leans toward the start: 0.257 (front half) to 0.576 (back half), so the whole-session value sits closer to the front half.',
       sessionsDispatch: '{count} dispatches · {batches} batches · {parallelism}% parallel · max {maxConcurrency}',
       sessionsCallsPerTurn: '{callsPerTurn} calls/turn',
       sessionsRetriesCount: '{total} retries',
@@ -1312,6 +1337,38 @@
       'data-gt': 'sessions-stats-missing',
       role: 'status',
     }, body);
+  }
+
+  /* 分半信度偏低的那五项（G6 闸门判出来的）：选中时说明条要说清「这条尺子对它量的是什么」。
+   * 键 → 文案键的映射只此一份：判据、渲染、自测都打下面两个函数，不再各写一套。
+   * 不在表里的键（其余二十一项）返回空串 → 整条不出现（不是占位、不是灰字）。 */
+  const SESSIONS_SORT_CAVEAT_LABELS = {
+    callDensityTrend: 'sessionsSortCaveatCallDensityTrend',
+    userMessageShare: 'sessionsSortCaveatUserMessageShare',
+    toolFailRatio: 'sessionsSortCaveatToolFailRatio',
+    resultCharsPerCall: 'sessionsSortCaveatResultCharsPerCall',
+    outputInputRatio: 'sessionsSortCaveatOutputInputRatio',
+  };
+
+  /** 当前排序键的「这条尺子怎么量」整句说明：返回空串 = 不出现。
+   * 未知键 / 坏形状 / 老 Host 没有这个键一律空串 —— 不解释没被问到的东西。 */
+  function sessionsSortCaveat(key, lang) {
+    const labelKey = SESSIONS_SORT_CAVEAT_LABELS[key];
+    if (!labelKey) return '';
+    return t(isLang(lang) ? lang : 'zh', labelKey);
+  }
+
+  /** 说明条的构建入口（与 sessionsStatsMissingRow 同一种做法：渲染处与自测打同一个函数）。
+   * 与 partial / missing / budget 三行是**各自独立的兄弟节点**：这里不读 sessInfo，也没有
+   * 「替换上一句」的语义 —— 四个条件同时成立就长四行，谁也不覆盖谁（共存由结构保证，不靠排序）。 */
+  function sessionsSortCaveatRow(h, key, lang) {
+    const text = sessionsSortCaveat(key, lang);
+    if (!text) return null;
+    return h('div', {
+      className: 'gt-sessions-note',
+      'data-gt': 'sessions-sort-caveat',
+      role: 'status',
+    }, text);
   }
 
   /** 会话过滤（前端兜底）：title / id 大小写不敏感子串；空 query 返回全部。 */
@@ -2994,6 +3051,22 @@
    * （不知道版本就别喊，拼出「更新到 null」的提示比不提示更伤）。 */
   const STALE_DISMISS_PREFIX = 'dsh-git-tree:staleDismissed:';
   const STALE_KINDS = ['restart', 'refresh'];
+
+  /** 投影取值（v1.110.0）：DSH 0.3.0 起 session.projections 只剩 faceOf(key)，get(key) 已移除。
+   * 两种形状都认，读不到一律 null（不猜值、不返回空对象）：
+   *   新：faceOf(key) -> ObservableSnapshot，再 getSnapshot()
+   *   旧：get(key) 直接给值
+   * 两边都没有 = 这个 profile 没启用该投影 -> null。 */
+  function readOneProjection(store, key) {
+    if (!store) return null;
+    if (typeof store.faceOf === 'function') {
+      const snap = store.faceOf(key);
+      if (snap && typeof snap.getSnapshot === 'function') return snap.getSnapshot();
+      return null;
+    }
+    if (typeof store.get === 'function') return store.get(key);
+    return null;
+  }
 
   function staleStr(v) {
     return typeof v === 'string' ? v.trim() : '';
@@ -6288,12 +6361,13 @@
             const chatSubs = {}; // 每个子会话 chat target 的订阅（激活用的，必须留存）
             let cancelled = false;
 
+
             const readProjections = function (ref) {
               const store = ref && ref.binding && ref.binding.session && ref.binding.session.projections;
               if (!store) return null;
               try {
-                const outline = typeof store.get === 'function' ? store.get('turnOutline') : null;
-                const timing = typeof store.get === 'function' ? store.get('subagentTiming') : null;
+                const outline = readOneProjection(store, 'turnOutline');
+                const timing = readOneProjection(store, 'subagentTiming');
                 if (Array.isArray(outline) || timing) {
                   return { entries: Array.isArray(outline) ? outline : [], settledMs: timing && timing.settledMs || 0 };
                 }
@@ -6721,7 +6795,16 @@
               const svc = props.__ctx && props.__ctx.sessions;
               const binding = svc && typeof svc.binding === 'function' ? svc.binding(props.sessionId) : null;
               const session = binding && binding.session;
+              /* v1.110.0：DSH 0.3.0 起 binding.session 不再带 cwd/workingDirectory，
+               * 改从会话列表快照的 byId 取；旧 Host 仍然读 binding.session。两边都没有就是空串
+               * （不拿工作区路径冒充会话目录 —— 那是另一个东西）。 */
               cwd = (session && (session.cwd || session.workingDirectory)) || '';
+              if (!cwd) {
+                const listObs = svc && svc.list;
+                const snap = listObs && typeof listObs.getSnapshot === 'function' ? listObs.getSnapshot() : null;
+                const row = snap && snap.byId && props.sessionId ? snap.byId[props.sessionId] : null;
+                if (row && typeof row.cwd === 'string') cwd = row.cwd;
+              }
             } catch (err) { cwd = ''; }
             if (!cwd && workspacePath) cwd = workspacePath;
 
@@ -7542,6 +7625,10 @@
           const sessBudgetText = sessStatsNoteText
             ? ''
             : sessionBudgetNote(sessInfo, sessBurnNullCount, lang);
+          /* 当前排序键本身的「这条尺子怎么量」（分半信度偏低的那五项才有，其余键空串）：
+           * 说明条里出一条整句，同时拼进下拉框的 title（悬停也能看到，不用先滚到底部）。
+           * 与上面几条互不影响：四条说明行是兄弟节点，各自按自己的条件出现。 */
+          const sessSortCaveatText = sessionsSortCaveat(sessSort, lang);
           const sessMoreEl = sessionsMoreRow(h, {
             hasMore: sessHasMore,
             loading: sessMoreLoading === true,
@@ -7845,7 +7932,11 @@
                 className: 'gt-sessions-sort',
                 'data-gt': 'sessions-sort',
                 'aria-label': tt('sessionsSortLabel'),
-                title: tt('sessionsSortLabel'),
+                /* 悬停提示：选中那五项时把「这条尺子怎么量」一起带上（不给用户一个只说「排序」
+                 * 的 title，也不为它单独造视觉语言）；其余键与升级前逐字一致。 */
+                title: sessSortCaveatText
+                  ? tt('sessionsSortLabel') + ' — ' + sessSortCaveatText
+                  : tt('sessionsSortLabel'),
                 value: sessSort,
                 /* 请求中**不再用原生 disabled**（v1.55.1）：disabled 会把 select 移出 tab 序列并
                  * 强制失焦 —— 实测按一次 ArrowDown 换键 → 请求发出 → disabled 变 true → 焦点没了，
@@ -7944,6 +8035,9 @@
                 className: 'gt-sessions-note', 'data-gt': 'sessions-budget',
               }, sessBudgetText)
               : null,
+            /* 选中了分半信度偏低的那五项 → 多一条说明（与上面三条并列，谁也不覆盖谁）。
+             * 整句在说明条里，所以不受下拉框 25 / 11 字的尺子限制，也不需要缩写。 */
+            sessionsSortCaveatRow(h, sessSort, lang),
             // 每轮调用数：只描述事实，不判好坏；没测出来就整条不出现
             sessCallsText
               ? h('div', {
@@ -8588,12 +8682,21 @@
           return function FallbackDrawer() {
             let sessionId;
             try {
-              if (ctx && ctx.sessions && typeof ctx.sessions.list === 'function') {
-                const list = ctx.sessions.list();
-                const arr = Array.isArray(list) ? list : (list && Array.isArray(list.items) ? list.items : []);
-                const last = arr.length ? arr[arr.length - 1] : null;
-                if (last) sessionId = last.sessionId || last.id;
+              /* v1.110.0：DSH 0.3.0 起 sessions.list 是 ObservableSnapshot（不是函数）。
+               * 新形状取 getSnapshot().ids 的最后一项；旧形状（函数返回数组）照旧。 */
+              const svc = ctx && ctx.sessions;
+              const list = svc && svc.list;
+              let arr = [];
+              if (typeof list === 'function') {
+                const v = list();
+                arr = Array.isArray(v) ? v : (v && Array.isArray(v.items) ? v.items : []);
+              } else if (list && typeof list.getSnapshot === 'function') {
+                const snap2 = list.getSnapshot();
+                const ids = snap2 && Array.isArray(snap2.ids) ? snap2.ids : [];
+                arr = ids.map(function (id) { return (snap2.byId && snap2.byId[id]) || { id: id, sessionId: id }; });
               }
+              const last = arr.length ? arr[arr.length - 1] : null;
+              if (last) sessionId = last.sessionId || last.id;
             } catch (err) {
               sessionId = undefined;
             }
@@ -8934,6 +9037,9 @@
       sessStatsNotMeasured: sessStatsNotMeasured,
       sessionsStatsMissingNote: sessionsStatsMissingNote,
       sessionsStatsMissingRow: sessionsStatsMissingRow,
+      // 选中态提示（分半信度偏低的那五项）：判据与整句都是纯函数，自测直接打同一个函数
+      sessionsSortCaveat: sessionsSortCaveat,
+      sessionsSortCaveatRow: sessionsSortCaveatRow,
       SESS_STAT_PLACEHOLDER: SESS_STAT_PLACEHOLDER,
       // 会话列表翻页（Host：offset / hasMore）：纯函数给自测直接打
       sessionsHasMore: sessionsHasMore,
@@ -8993,6 +9099,8 @@
       sessionSortKeyValueText: sessionSortKeyValueText,
       SESSION_SORT_VALUE_NOTES: SESSION_SORT_VALUE_NOTES,
       relativeTime: relativeTime,
+      // 投影新旧两种形状的取值（v1.110.0）：自测直接打这个纯函数
+      readOneProjection: readOneProjection,
       SESSION_SORT_KEYS: SESSION_SORT_KEYS,
       SESSION_SORT_LABELS: SESSION_SORT_LABELS,
       isSessionSortKey: isSessionSortKey,

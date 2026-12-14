@@ -26,7 +26,7 @@ import zlib from 'node:zlib'
 export const name = 'git-tree-apps'
 
 /** 需要路由与外层信任栅栏。 */
-export const inject = ['webServer', 'connection']
+export const inject = ['webServer']
 
 /** 本模块在磁盘上的路径。ESM 的 import.meta.url 是 file URL，fileURLToPath 才是可读路径。
  *  /health 用它算「进程里正在跑的这份代码」与「磁盘上那份代码」是不是同一个字节序列 —— 见 LOADED_HOST_HASH。 */
@@ -3915,22 +3915,11 @@ function countScanned(list) {
  * @param ctx Cordis 上下文（webServer / connection 由 inject 保证）。
  */
 export function apply(ctx) {
-  const fence = (req, res) => {
-    const connection = ctx.get('connection')
-    const rejection = connection && typeof connection.requestRejection === 'function'
-      ? connection.requestRejection(req)
-      : undefined
-    if (rejection === undefined) return false
-    res.statusCode = rejection
-    res.end()
-    return true
-  }
-
   ctx.effect(() => ctx.webServer.register({
+    auth: 'required',
     kind: 'exact',
     path: `${ROUTE}/apps`,
     handler: async (req, res) => {
-      if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const { apps, source, error } = appsSnapshot()
       // apps 字段保持不变（客户端与老测试依赖它）；source/error 让「为什么是空的」可解释
@@ -3939,10 +3928,10 @@ export function apply(ctx) {
   }), 'git-tree: GET /git-tree/apps')
 
   ctx.effect(() => ctx.webServer.register({
+    auth: 'required',
     kind: 'exact',
     path: `${ROUTE}/health`,
     handler: async (req, res) => {
-      if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const { apps, source, error } = appsSnapshot()
       /* 三个版本类字段各回答一个不同的问题，别混：
@@ -3968,10 +3957,10 @@ export function apply(ctx) {
   }), 'git-tree: GET /git-tree/health')
 
   ctx.effect(() => ctx.webServer.register({
+    auth: 'required',
     kind: 'prefix',
     path: `${ROUTE}/icon`,
     handler: async (req, res) => {
-      if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const pathname = new URL(String(req.url), 'http://localhost').pathname
       /* 畸形百分号编码（% / %zz / %E0%A4%A）会让 decodeURIComponent 抛 URIError。
@@ -4006,10 +3995,10 @@ export function apply(ctx) {
   }), 'git-tree: GET /git-tree/icon/<id>')
 
   ctx.effect(() => ctx.webServer.register({
+    auth: 'required',
     kind: 'exact',
     path: `${ROUTE}/launch`,
     handler: async (req, res) => {
-      if (fence(req, res)) return
       if (req.method !== 'POST') return methodNotAllowed(res, 'POST')
       const essence = String(req.headers['content-type']).split(';', 1)[0].trim().toLowerCase()
       if (essence !== 'application/json') return sendJson(res, 415, { code: 'unsupported-media-type' })
@@ -4037,10 +4026,10 @@ export function apply(ctx) {
   // 会话清单：只读 Host 磁盘。扫盘最坏 ~8 秒，所以结果缓存 30 秒并有总预算，
   // 超预算的会话统计字段为 null（partial:true），外面要能区分「0 条」和「没算出来」。
   ctx.effect(() => ctx.webServer.register({
+    auth: 'required',
     kind: 'exact',
     path: `${ROUTE}/sessions`,
     handler: async (req, res) => {
-      if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const root = sessionsRoot()
       // sort/order/limit/offset/q 都在**整份清单**（缓存里的 all）上做，最后才切片：
@@ -4108,10 +4097,10 @@ export function apply(ctx) {
 
   // 单会话统计：sessionId 先过白名单正则，再用 resolve 后的前缀比对兜一层。
   ctx.effect(() => ctx.webServer.register({
+    auth: 'required',
     kind: 'exact',
     path: `${ROUTE}/stats`,
     handler: async (req, res) => {
-      if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const url = new URL(String(req.url), 'http://localhost')
       const id = url.searchParams.get('sessionId') || ''
@@ -4199,10 +4188,10 @@ export function apply(ctx) {
   // 浏览器半边只能读 legacy.nodes 的当前窗口（那个 107 次压缩的会话只有 276 行），
   // 磁盘上却有 3 万多条 —— 这条路由就是把「Host 能读盘」这个能力借给面板。
   ctx.effect(() => ctx.webServer.register({
+    auth: 'required',
     kind: 'exact',
     path: `${ROUTE}/history`,
     handler: async (req, res) => {
-      if (fence(req, res)) return
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET')
       const url = new URL(String(req.url), 'http://localhost')
       const id = url.searchParams.get('sessionId') || ''

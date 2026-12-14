@@ -1166,7 +1166,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 478; /* 本版 25 → 26：474 / 475 / 476 / 477 / 478（readLinesMed 落地 + shellFailRate 只进响应 ——
+const EXTRA_TOTAL = 490; /* 本版 479 → 485：分半信度偏低的五项改成「选中态提示」（不改下拉标签，395 的 25 / 11 尺子因此一格没动）—— 提示齐备且其余键空串 / 四类诊断各写各的、数字不串门 / 中英都不含评价词（stable 藏在 unstable 里，这条表就是网） / 是整句不是换个词 / 真的上屏（默认 burn 一条都没有） / select title 跟着变 / 与 partial、missing、budget 三行共存 + 25 → 26：474 / 475 / 476 / 477 / 478（readLinesMed 落地 + shellFailRate 只进响应 ——
  * 三份表 26 键且新键位置一致、shellFailRate 一份都没有 / 文案映射与 395 尺子 / 真能排（0 与 .5 参与、按数值比、null 末尾）/
  * 不出值格 + 两个字段照发 + 两个纯函数导出 / shellFailRate 只进响应：不在任何排序表里也不出值格）+ 上一版 468 / 469 / 470 / 471 / 472 / 473（流式延迟族只收 streamP90Ms ——
  * 三份表 25 键且新键位置一致 / 位置（紧跟 toolLatencyMedianMs、callGapCv 仍末端 + 461 锚点改指新邻居）/
@@ -9991,6 +9991,254 @@ testExtra('478 shellFailRate 只进响应：不在三份表 / 文案表 / 值格
     'shellFailRate 不该出值格');
   assert.strictEqual(X.isSessionSortKey('readLinesMed'), true,
     'readLinesMed 的入口丢了（这一版唯一新加的排序键）');
+});
+
+/* ══════ 479~485 分半信度偏低的那五项：选中时给「这条尺子怎么量」（不撤键、不改标签）══════
+ *
+ * 背景：G6 分半信度闸门第一次真跑就判出现役五项偏低（两次独立测量，负相关也算低）：
+ *   userMessageShare    -0.3999 / -0.218
+ *   callDensityTrend    -0.1983 / -0.189
+ *   toolFailRatio        0.1831 /  0.210
+ *   resultCharsPerCall   0.2116 /  0.222
+ *   outputInputRatio     0.2512 /  0.286
+ *
+ * 做法：**不改下拉框标签**（395 的 en<=25 / zh<=11 是实测钉住的，其中两项余量为 0），
+ * 改成「选中态提示」—— sort 落到这五项时，在既有的 .gt-sessions-note 说明条里补一句整句，
+ * 同一句也拼进 select 的 title。键数、键序、选项文案、渲染结构一律不动。
+ *
+ * **按诊断分流，四类不共用一句话**（一句概括五种情况等于没说）：
+ *   · 判据不适用 —— 它的值本身就是两半之比，再切是「半场的半场」
+ *   · 结构性     —— 负的分半信度 = 两半测的不是同一件事，且随会话进程变化
+ *   · 小分母     —— 56.6% 恒为 0，1 次失败 / 4 次调用就能排到榜首
+ *   · 相位效应   —— 整份值近似前半（同一类里两项各带自己的实测数字）
+ *
+ * 每条断言都写明预期的红色变异。
+ */
+
+/* 479 五项各有一条整句提示（中英各一份），其余键返回空串。
+ * 红法：删掉任一项的提示 / 把其它键也塞进表里。 */
+testExtra('479 五项各有整句提示，其余键返回空串（中英都查、缺省回落 zh）', () => {
+  const expect = ['callDensityTrend', 'userMessageShare', 'toolFailRatio', 'resultCharsPerCall', 'outputInputRatio'];
+  expect.forEach((k) => {
+    const zh = X.sessionsSortCaveat(k, 'zh');
+    const en = X.sessionsSortCaveat(k, 'en');
+    assert.ok(typeof zh === 'string' && zh.trim().length > 0, k + ' 的 zh 提示是空串（选中态会什么都不说）');
+    assert.ok(typeof en === 'string' && en.trim().length > 0, k + ' 的 en 提示是空串（只写了一边）');
+    assert.strictEqual(/[一-龥]/.test(zh), true, k + ' 的 zh 提示里没有中文: ' + zh);
+    assert.strictEqual(/[A-Za-z]/.test(en), true, k + ' 的 en 提示里没有英文: ' + en);
+    assert.strictEqual(X.sessionsSortCaveat(k), zh, k + ' 的 lang 缺省没有回落 zh');
+  });
+  const others = X.SESSION_SORT_KEYS.filter((k) => expect.indexOf(k) < 0);
+  assert.strictEqual(others.length, 21, '受检的其余排序键不是 21 个（键表变了？）: ' + others.length);
+  others.forEach((k) => {
+    assert.strictEqual(X.sessionsSortCaveat(k, 'zh'), '', k + ' 不该有提示（会误导：它不是低信度键）');
+    assert.strictEqual(X.sessionsSortCaveat(k, 'en'), '', k + ' 的 en 也不该有提示');
+  });
+  ['', 'burn', null, undefined, 0].forEach((bad) => {
+    assert.strictEqual(X.sessionsSortCaveat(bad, 'zh'), '', '坏形状的键不该产出提示: ' + String(bad));
+  });
+});
+
+/* 480 四类按诊断分流，各写各的：一个词概括五种情况在这里红。
+ * 红法：把五条都写成同一句（甚至同一个词）→ 文本去重后少于 5 条；把两项的实测数字抄混 → 数字归属断言红。 */
+testExtra('480 四类提示各写各的：判据不适用 / 结构性 / 小分母 / 相位效应，数字不串门', () => {
+  const texts = ['callDensityTrend', 'userMessageShare', 'toolFailRatio', 'resultCharsPerCall', 'outputInputRatio']
+    .map((k) => X.sessionsSortCaveat(k, 'zh'));
+  assert.strictEqual(new Set(texts).size, 5, '五条提示不是句句不同的：' + texts.join(' | '));
+  const has = (k, needle) => {
+    const t = X.sessionsSortCaveat(k, 'zh');
+    assert.ok(t.indexOf(needle) >= 0, k + ' 的提示里缺「' + needle + '」: ' + t);
+  };
+  // 判据不适用（不是「不稳」，是尺子量不了它）
+  has('callDensityTrend', '不适用');
+  has('callDensityTrend', '半场');
+  // 结构性：负相关 + 随会话进程变化 + 与记录数的关系
+  has('userMessageShare', '负');
+  has('userMessageShare', '随会话进程');
+  has('userMessageShare', '记录数');
+  // 小分母：恒为 0 的比例 + 少量调用时被放大
+  has('toolFailRatio', '86 / 152');
+  has('toolFailRatio', '少量调用');
+  // 相位效应：两项同一类，但各写自己的实测数（前半/后半不一）
+  has('resultCharsPerCall', '3693');
+  has('resultCharsPerCall', '1408');
+  has('outputInputRatio', '0.257');
+  has('outputInputRatio', '0.576');
+  // 数字不串门：相位效应那两个值只属于各自那一项
+  assert.strictEqual(X.sessionsSortCaveat('toolFailRatio', 'zh').indexOf('3693'), -1, '小分母的提示里混进了字数额');
+  assert.strictEqual(X.sessionsSortCaveat('resultCharsPerCall', 'zh').indexOf('0.257'), -1, '两项的实测数抄混了');
+});
+
+/* 481 措辞纪律：只描述「这个量在什么情况下会误导」，不判好坏。
+ * 红法：把提示改成「这个指标很差 / 不可靠 / unstable」→ 这里红。
+ * 表里留 stable 是有意的：它藏在 unstable 里 —— 想用一个更重的词表达「不稳」会被咬住。
+ * 但「失败 / fail」不进表：那是 toolFailRatio 的指标名本身（同 398 的口径）。 */
+testExtra('481 五条提示中英都不含评价词（同 396 / 398 / 451 那把尺子）', () => {
+  const bannedZh = ['好', '坏', '差', '低效', '高效', '慢', '拖沓', '卡顿', '性能', '质量', '健康', '稳定', '可靠', '错误', '风险', '优秀', '弱'];
+  const bannedEn = ['good', 'bad', 'worst', 'best', 'efficien', 'slow', 'fast', 'quality', 'health', 'stable', 'error', 'risk', 'brittle', 'poor', 'waste'];
+  assert.strictEqual(bannedZh.indexOf('失败'), -1, '「失败」是指标名，不能进禁忌表');
+  assert.strictEqual(bannedEn.indexOf('fail'), -1, '「fail」是指标名，不能进禁忌表');
+  ['callDensityTrend', 'userMessageShare', 'toolFailRatio', 'resultCharsPerCall', 'outputInputRatio'].forEach((k) => {
+    const zh = X.sessionsSortCaveat(k, 'zh');
+    const en = X.sessionsSortCaveat(k, 'en').toLowerCase();
+    bannedZh.forEach((w) => assert.strictEqual(zh.indexOf(w), -1,
+      k + ' 的 zh 提示出现评价词「' + w + '」（说的是尺子，不是会话）: ' + zh));
+    bannedEn.forEach((w) => assert.strictEqual(en.indexOf(w), -1,
+      k + ' 的 en 提示出现评价词「' + w + '」: ' + en));
+  });
+  // 反向自检：这张表抓得住典型改写（否则纪律本身成了摆设）
+  assert.ok(bannedZh.some((w) => '这个指标很差'.indexOf(w) >= 0), '禁忌词表抓不住「很差」');
+  assert.ok(bannedEn.some((w) => 'this metric is unstable'.toLowerCase().indexOf(w) >= 0),
+    'en 禁忌词表抓不住 unstable（stable 本该在表里）');
+});
+
+/* 482 形状是「一句整话」，不是一个词：太短会把「按诊断分流」退化成换个词再说一遍。
+ * 红法：把提示改成「偏低」两个字 → 长度下界红。 */
+testExtra('482 提示是一句整话（够长、单行），不是换个词再说一遍', () => {
+  ['callDensityTrend', 'userMessageShare', 'toolFailRatio', 'resultCharsPerCall', 'outputInputRatio'].forEach((k) => {
+    const zh = X.sessionsSortCaveat(k, 'zh');
+    const en = X.sessionsSortCaveat(k, 'en');
+    assert.ok(zh.length >= 30, k + ' 的 zh 提示太短，说明不了「怎么 misleading」: ' + zh.length + ' 字 ' + zh);
+    assert.ok(en.length >= 60, k + ' 的 en 提示太短: ' + en.length + ' 字符 ' + en);
+    assert.ok(zh.length <= 160, k + ' 的 zh 提示太长（说明条是整句，不是一段）: ' + zh.length + ' 字');
+    assert.ok(en.length <= 320, k + ' 的 en 提示太长: ' + en.length + ' 字符');
+    [zh, en].forEach((s) => assert.strictEqual(s.indexOf('\n'), -1, k + ' 的提示里有换行（说明条会断成两行）'));
+  });
+});
+
+/* 483 真的上屏：选中 toolFailRatio（现成的渲染捕获）→ 说明条出现且文本逐字等于纯函数；
+ * 默认 burn → 一条都不出现。红法：只写 STRINGS 不接渲染 / 让提示对所有键都出现。 */
+testExtra('483 选中低信度键时说明条真的出现（默认 burn 时一条都没有）', () => {
+  const pick = (cap) => (cap && Array.isArray(cap.nodes) ? cap.nodes : [])
+    .filter((n) => n.props && n.props['data-gt'] === 'sessions-sort-caveat');
+  const hit = pick(smokeResult.sessionsToolFailCapture);
+  assert.strictEqual(hit.length, 1, 'sort=toolFailRatio 时应恰好一条选中态提示，实际 ' + hit.length);
+  assert.strictEqual(hit[0].props.className, 'gt-sessions-note',
+    '没复用现有说明条样式（发明了新视觉语言）');
+  assert.strictEqual(hit[0].props.role, 'status', '说明条缺 role=status');
+  assert.strictEqual(hit[0].props.children, X.sessionsSortCaveat('toolFailRatio', 'zh'),
+    '上屏文本与纯函数不是同一句');
+  assert.strictEqual(pick(smokeResult.sessionsEvennessCapture).length, 0,
+    '默认排序（burn）不该出现选中态提示');
+});
+
+/* 484 下拉框 title 会跟着当前键变（悬停就能看到，不用先滚到底部）。
+ * 红法：title 写死回 tt('sessionsSortLabel') → 红。 */
+testExtra('484 select 的 title 在选中低信度键时带上提示，其余键与升级前逐字一致', () => {
+  const titleOf = (cap) => {
+    const sel = (cap && cap.nodes ? cap.nodes : []).find((n) => n.props && n.props['data-gt'] === 'sessions-sort');
+    assert.ok(sel, '渲染捕获里找不到排序下拉');
+    return String(sel.props.title);
+  };
+  const zhLabel = X.STRINGS.zh.sessionsSortLabel;
+  assert.strictEqual(titleOf(smokeResult.sessionsEvennessCapture), zhLabel,
+    '默认排序的 title 变了（应保持升级前的「排序」）');
+  const cav = titleOf(smokeResult.sessionsToolFailCapture);
+  assert.ok(cav.indexOf(zhLabel) === 0, 'title 应以「排序」开头: ' + cav);
+  assert.ok(cav.indexOf(X.sessionsSortCaveat('toolFailRatio', 'zh')) >= 0,
+    'title 里没有当前键的提示: ' + cav);
+});
+
+/* 485 与 partial / missing / budget 共存：四条说明行是各自独立的兄弟节点，谁也不覆盖谁。
+ * 红法：把 partial 那条说明改成提示行（覆盖）→ 源码里 sessions-partial 消失，这里红。 */
+testExtra('485 选中态提示与 partial / missing / budget 三行共存（各自独立，不互相覆盖）', () => {
+  const stub = (type, props, ...kids) => ({
+    type, props: Object.assign({}, props, { children: kids.length === 1 ? kids[0] : kids }),
+  });
+  const row = X.sessionsSortCaveatRow(stub, 'toolFailRatio', 'zh');
+  assert.ok(row, 'toolFailRatio 没产出说明条');
+  assert.strictEqual(row.props['data-gt'], 'sessions-sort-caveat');
+  assert.strictEqual(row.props.className, 'gt-sessions-note', '没复用现有说明条样式');
+  assert.strictEqual(row.props.children, X.sessionsSortCaveat('toolFailRatio', 'zh'));
+  assert.strictEqual(X.sessionsSortCaveatRow(stub, 'burn', 'zh'), null, '默认键不该产出说明条');
+  assert.strictEqual(X.sessionsSortCaveatRow(stub, 'nope', 'zh'), null, '未知键不该产出说明条');
+  // 构建器不读 sessInfo（签名里根本没有）：共存由结构保证，不靠「谁先谁后」
+  assert.ok(/function sessionsSortCaveatRow\(h, key, lang\)/.test(src),
+    '说明条构建器多读了信息参数（共存会退化成覆盖）');
+  // 四条说明行的 data-gt 一个都不许少（覆盖 = 这里红）
+  ['sessions-partial', 'sessions-missing', 'sessions-budget', 'sessions-sort-caveat'].forEach((g) => {
+    assert.ok(src.indexOf("'data-gt': '" + g + "'") >= 0, g + ' 说明行不在源码里了（被覆盖？）');
+  });
+  // 接线：渲染处真的调构建器（纯函数再好不上屏也等于零）
+  assert.ok(src.indexOf('sessionsSortCaveatRow(h, sessSort, lang)') >= 0,
+    '说明条没接进渲染（纯函数再好也不上屏）');
+});
+
+/* ── v1.110.0 · DSH 0.3.0-rc.1 适配 ────────────────────────────────────────
+ * 0.3.0 把三处客户端 API 换了形状。这里钉的是「新旧两种形状都认」，
+ * 而不是「改成新的」—— 插件要能在两个版本上都跑，删掉旧分支等于替一部分用户开门。
+ *
+ * 每条的红色变异都写在行内。
+ */
+
+/* 486 投影取值认两种形状：新 faceOf(key).getSnapshot()、旧 get(key)。
+ * 红法：删掉新版分支 -> 新夹具 null；删掉旧版分支 -> 旧夹具 null。 */
+testExtra('486 readOneProjection 认新旧两种投影形状（faceOf+getSnapshot / get）', () => {
+  const R = X.readOneProjection;
+  assert.strictEqual(typeof R, 'function', 'readOneProjection 没导出（自测打不到）');
+  // 新形状：faceOf -> ObservableSnapshot
+  const newShape = { faceOf: (k) => ({ getSnapshot: () => (k === 'turnOutline' ? [{ id: 1 }] : { settledMs: 42 }) }) };
+  assert.deepStrictEqual(R(newShape, 'turnOutline'), [{ id: 1 }], '新版形状取不到 turnOutline');
+  assert.deepStrictEqual(R(newShape, 'subagentTiming'), { settledMs: 42 }, '新版形状取不到 subagentTiming');
+  // 旧形状：get 直接给值
+  const oldShape = { get: (k) => (k === 'turnOutline' ? [{ id: 2 }] : { settledMs: 7 }) };
+  assert.deepStrictEqual(R(oldShape, 'turnOutline'), [{ id: 2 }], '旧版形状取不到 turnOutline（删了旧分支？）');
+  assert.deepStrictEqual(R(oldShape, 'subagentTiming'), { settledMs: 7 }, '旧版形状取不到 subagentTiming');
+  // 两种都没有 = null（不是 {}、不是 []：宁可没有，也不编一个空壳）
+  assert.strictEqual(R({}, 'turnOutline'), null, '两种形状都没有时应当是 null');
+  assert.strictEqual(R(null, 'turnOutline'), null, 'store 为 null 时应当返回 null 而不是抛错');
+  assert.strictEqual(R(undefined, 'x'), null, 'store 为 undefined 时应当返回 null');
+  // 新版 faceOf 返回的不是快照（形状不对）-> null，不要瞎调
+  assert.strictEqual(R({ faceOf: () => ({}) }, 'k'), null, 'faceOf 返回无 getSnapshot 的对象时应为 null');
+  assert.strictEqual(R({ faceOf: () => null }, 'k'), null, 'faceOf 返回 null 时应为 null');
+});
+
+/* 487 新版优先：两种形状同时存在时用 faceOf（0.3.0 的 get 已移除，留着是残留）。
+ * 红法：把两个分支顺序调换。 */
+testExtra('487 两种形状并存时优先用新形状（faceOf），不退回 get', () => {
+  const both = {
+    faceOf: () => ({ getSnapshot: () => 'NEW' }),
+    get: () => 'OLD',
+  };
+  assert.strictEqual(X.readOneProjection(both, 'k'), 'NEW',
+    '两种形状并存时取到了旧形状（分支顺序反了）');
+});
+
+/* 488 readProjections 的落点：两种形状都能拼出 { entries, settledMs }。
+ * 红法：把 readProjections 里的 readOneProjection 换回 store.get -> 新夹具恒 null。 */
+testExtra('488 readProjections 用 readOneProjection（新版投影能拼出 entries/settledMs）', () => {
+  const src488 = X.__src || src;
+  assert.ok(src488.indexOf('readOneProjection(store, \'turnOutline\')') >= 0,
+    'readProjections 没用 readOneProjection（新版投影会恒 null）');
+  assert.ok(src488.indexOf('readOneProjection(store, \'subagentTiming\')') >= 0,
+    'readProjections 没对 subagentTiming 用 readOneProjection');
+  // 旧写法不许残留
+  assert.strictEqual(src488.indexOf("typeof store.get === 'function' ? store.get('turnOutline')"), -1,
+    '还留着旧的 store.get 直取（新版下恒 null）');
+});
+
+/* 489 sessions.list 认两种形状：新版 ObservableSnapshot（有 getSnapshot）、旧版函数。
+ * 红法：只留函数分支 -> 新版拿不到会话；只留快照分支 -> 旧版拿不到。 */
+testExtra('489 sessions.list 的新版形状（getSnapshot().ids/byId）与旧版函数都被认', () => {
+  const src489 = X.__src || src;
+  // 新版分支存在：getSnapshot -> ids -> byId
+  assert.ok(/list\.getSnapshot\(\)/.test(src489), '没有 list.getSnapshot() 分支（新版拿不到会话）');
+  assert.ok(/snap2\.ids/.test(src489), '新版分支没读 ids');
+  assert.ok(/snap2\.byId/.test(src489), '新版分支没读 byId');
+  // 旧版分支还在：typeof list === 'function'
+  assert.ok(/typeof list === 'function'/.test(src489), '删掉了旧版函数分支（老 Host 会拿不到会话）');
+});
+
+/* 490 cwd 回退链：先 binding.session（旧），再无 cwd 时读会话列表快照的 byId（新）。
+ * 红法：删掉 byId 回退 -> 新版 cwd 恒空。 */
+testExtra('490 cwd 先读 binding.session，取不到再读列表快照 byId（新版）', () => {
+  const src490 = X.__src || src;
+  assert.ok(/session\.cwd \|\| session\.workingDirectory/.test(src490),
+    '删掉了旧版 binding.session.cwd 分支');
+  assert.ok(/snap\.byId && props\.sessionId/.test(src490),
+    '没有从列表快照 byId 取 cwd 的回退（新版 cwd 会恒空）');
+  assert.ok(/typeof row\.cwd === 'string'/.test(src490),
+    'byId 取 cwd 时没做类型检查（可能塞进非字符串）');
 });
 
 if (extraFailures.length) {

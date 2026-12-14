@@ -2,6 +2,35 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.110.0] - 2026-12-14
+
+**这一版适配 DSH 桌面版 0.3.0-rc.1：三处 API 换了形状，一处换掉了名字。** 升级后发现插件的 7 条 Host 路由全部返回 `401` —— 不是路由没注册（不存在的那条返回 `404`），而是鉴权被挡下。根因是 `connection.requestRejection` 这个 API 在 0.3.0 里**整个消失**（全包 23168 个条目里 0 命中），而插件从 v1.0.0 起就靠它给每条路由单独做鉴权。`fence()` 里写的是 `typeof connection.requestRejection === 'function' ? ... : undefined`，于是它**静默失效**：既不报错，也不鉴权。新版 `WebRoute.auth` 的缺省值是 `'required'`，插件从没声明过，于是全被拒。
+
+### Added
+
+- 六条断言（486–490）钉住「新旧两种形状都认」，而不是「改成新的」——插件要能在两个版本上都跑，删掉旧分支等于替一部分用户开门。六项变异逐一验证全红（删新分支 / 删旧分支 / 调换分支顺序 / 退回旧写法 / 删快照分支 / 删回退）。
+
+### Changed
+
+- **Host：删掉 `fence()` 与 7 处调用**，改由 `webServer` 的 `auth: 'required'` 兜底，并在 7 个 `register()` 上**显式写出来**（不依赖缺省值：缺省值是实现细节，写出来才是契约）；`inject` 从 `['webServer','connection']` 收敛为 `['webServer']`。
+- **客户端：投影取值** —— `session.projections.get(key)` 在 0.3.0 已移除，只剩 `faceOf(key)` 返回的快照。提取成模块级纯函数 `readOneProjection`，先试 `faceOf(key).getSnapshot()`，再退回 `get(key)`，两者都没有就 `null`（不返回空对象、不猜值）。
+- **客户端：`sessions.list`** —— 在 0.3.0 里是 `ObservableSnapshot` 而不是函数，旧代码的 `typeof list === 'function'` 判断让它成了死分支。改成两个分支都走：函数取数组，快照取 `getSnapshot().ids` 再映射 `byId`。
+- **客户端：`cwd`** —— `binding.session.cwd` / `workingDirectory` 在 0.3.0 不再存在。保留旧读取，取不到时回退到会话列表快照的 `byId[id].cwd`，并做字符串类型检查。
+
+### Verified
+
+- `test/logic.mjs` **490/490**（485 → 490，+5 条）；`test/apps-host.mjs` **603 ok / 0 FAIL**。
+- `npm test` **全绿**；`audit-sort-keys --self-test` **18/18**、`check-metric-candidates --self-test` **23/23**。
+- `docs-check` **失败 0 / 警告 0**、`lint-css-geometry` **0 条警告**、`check-doc-refs` 三类全绿、`PII clean`。
+- 会话格式核对：升级后新写的 **19 个会话 / 107603 行 / 44 种事件类型**，与升级前的 45 种相比**没有新增类型**；`verify-history-real.mjs` 对 **1421 个真实会话**跑完 **43 项全部通过**，说明解析半边不受版本影响。
+
+### 已知限制
+
+1. **没有在真实浏览器里复测 200** —— 新版要签名 cookie，脚本拿不到（原有 `verify-live.mjs` 早就写明 401 时需手工贴 cookie，退出码 2 = 测不了）。能确证的是路由存在（401 而非 404）且 `auth` 已显式声明。
+2. **`turnOutline` / `subagentTiming` 两个投影是否在当前 profile 启用未验证** —— 代码路径对了，但若 profile 没开，取到的仍是 `null`，这与「取不到」在界面上无法区分。
+3. **同一套代码在两个版本上都跑，靠的是能力探测而非版本号** —— 好处是不会因版本字符串误判，代价是分支永远存在，每年的清理成本会累积。
+4. **`openTab` 在没有屏上会话时仍会抛 `no session surface is mounted`** —— 这是 0.3.0 的既有行为，现有重试逻辑继续有效，本版未改。
+5. **`working-directory/change` 事件类型从未被处理** —— 升级前就在，属既有缺口，不是本版引入；本版未扩大范围去修。
 ## [1.109.0] - 2026-12-13
 
 **这一版把上一版的一次性判断变成机制：候选校验加第 6 道闸门 G6 —— 分半信度。** 上一版用「分半信度只有 0.1011」拒掉了 `shellFailRate`，那个判断是对的，但它只活在 CHANGELOG 里：下一版谁再提一个指标，双口径 rho 过了就会进表，**没有任何机制会问「它稳吗」**。G6 就是那个机制 —— 把一个会话的事件按到达顺序切成前后两半，两半各算一遍同一个键，再对足够多的会话求这两列的秩相关。相关高 = 测的是「会话的属性」（前后一致），相关低 = 测的是「事件噪声」（前后无关，排序等于抛硬币）。测量放在 `audit-sort-keys --reliability`（读真实会话），判定放在 `check-metric-candidates`（查候选输入），两处阈值写成同一对数并在两边注释里互相点名；同时给 8 个「分半信度不适用」的键逐条写上机制性理由，而不是一句「测不了」。
