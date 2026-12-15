@@ -3052,6 +3052,31 @@
   const STALE_DISMISS_PREFIX = 'dsh-git-tree:staleDismissed:';
   const STALE_KINDS = ['restart', 'refresh'];
 
+  /** 重会话里一次发现最多排多少个子会话读取（v1.110.2）。超过要打诊断，不静默。 */
+  const HEAVY_CHILD_CAP = 32;
+  /** 已收工子会话「一次性读取」允许重试几次：首读常常只拿到 turnOutline（薄），
+   *  给 K 次机会拿到 Chat，之后无论厚薄都收手（否则又变成持续轮询）。 */
+  const ONCE_READ_K = 3;
+
+  /** 排这一轮要读哪些子会话（v1.110.2）：活跃的继续轮询，**已收工的也至少读一次**。
+   * 旧实现重会话直接 filter(laneIsActive) 把已收工的剔掉、又不写已取标记，
+   * 于是它们每轮都被剔一次、永远读不到 —— 「子代理只跑了一步」的又一成因。
+   * 返回 { poll, once }：poll 走原来的 700ms 持续轮询，once 只读一次然后收手。 */
+  function planChildReads(candidates, isActive, isFetched, cap) {
+    const list = Array.isArray(candidates) ? candidates : [];
+    const poll = [];
+    const once = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const t = list[i];
+      if (!t || !t.id) continue;
+      if (isFetched(t.id)) continue;
+      if (isActive(t.id)) poll.push(t);
+      else once.push(t);
+    }
+    // 活跃的优先占名额：它们才在长，读一次最值。
+    const limit = typeof cap === 'number' && isFinite(cap) && cap > 0 ? Math.floor(cap) : HEAVY_CHILD_CAP;
+    return { poll: poll.slice(0, limit), once: once.slice(0, limit) };
+  }
   /** 子会话 retain 的选项（v1.110.1）：DSH 0.3.0 起 Chat 组装**只在某个 reference 持有
    * `conversation` facet 时运行**（dsh-client-ui-conversation assembly.ts：「while the facet is
    * not retained, the target's view stays empty」）。不声明它就永远读到空数组，泳道只剩
@@ -3758,8 +3783,24 @@
     const launchByCallId = new Map();
     const forkByAnchor = Object.create(null); // 锚点 → 共用的扇出节点
 
+    /* catalog 与 branches 的配对（v1.110.2）：**先按 id 认人，再退回位置**。
+     * 旧写法一律 catalogList[k] —— 失败派发不占泳道，但它可能占掉 catalog 的一个位置；
+     * 少一条/多一条也会整体错位，于是泳道 id 指向**另一个子代理**，
+     * 它自己的轨迹就被静默丢弃（长会话、多轮派发几乎必发）。
+     * 位置配对只作为兜底：能按 id 认出来的时候绝不猜。 */
+    const catalogByName = Object.create(null);
+    catalogList.forEach(function (e) {
+      if (!e || typeof e !== 'object') return;
+      const key = e.name || e.label;
+      if (typeof key === 'string' && key && !catalogByName[key]) catalogByName[key] = e;
+    });
     branches.forEach(function (L, k) {
-      const entry = catalogList[k] || null;
+      /* 认人优先用**名字**：派发参数里的 name 就是模型给这个子代理起的名字
+       * （catalog 条目也带同名），它不会因为 catalog 多一条/少一条而漂移。
+       * 名字对不上（老数据没起名、或名字重复）才退回位置 —— 位置是最后手段，不是首选。 */
+      const byName = (typeof L.argsName === 'string' && L.argsName
+        && catalogByName[L.argsName]) || null;
+      const entry = byName || catalogList[k] || null;
       const laneIndex = lanes.length;
       L.laneIndex = laneIndex;
       L.label = childLabel(L, entry, k, langKey);
@@ -4175,13 +4216,23 @@
         const childNodes = Array.isArray(info.nodes) ? info.nodes : null;
         if (childNodes) {
           let count = 0;
-          childNodes.forEach(function (n, ni) {
-            if (!n || typeof n !== 'object' || count >= 60) return;
+          /* v1.110.2：从**尾部**取 60 条，而不是从头部。
+           * Chat 节点按时间升序，旧写法 count>=60 从 0 数 ⇒ 保留最老的 60 条，
+           * 子代理跑到 100 步时，用户看到的是前 60 步，**最后 40 步和最终交付全被切掉**。
+           * 与全树截断（只保留最后 N 行）同口径：最新的一定在。
+           * slice 而不是倒序 forEach：保持原有 add 顺序（时间升序），只在起点处截。 */
+          const CHILD_ROW_CAP = 60;
+          const childStart = Math.max(0, childNodes.length - CHILD_ROW_CAP);
+          for (let ni = childStart; ni < childNodes.length; ni += 1) {
+            const n = childNodes[ni];
+            if (!n || typeof n !== 'object') continue;
             const t = num(n.time, NaN);
-            if (!isFinite(t)) return;
+            if (!isFinite(t)) continue;
             if (n.kind === 'tool-result') {
               const name = toolNameOf(n);
-              if (isLaunchName(name)) return; // 孙代理不在这里展开
+              /* v1.110.2：孙代理**不再整条丢弃**。旧写法 `return` 连这一行一起丢，
+               * 于是「子代理又派了子代理」在图上完全看不见。这里只表示「不展开成嵌套泳道」，
+               * 行本身照常显示（名字就是它调用的工具名）。 */
               const info2 = summarize(name, n);
               const row = baseOf(outlineSeq -= 1, t);
               row.order = 1;
@@ -4194,11 +4245,11 @@
               row.callId = n.callId || '';
               add(row);
               count += 1;
-              return;
+              continue;
             }
             if (n.kind === 'assistant' && hasText(n)) {
               const text = oneLine(assistantText(n), 42);
-              if (!text) return;
+              if (!text) continue;
               const row = baseOf(outlineSeq -= 1, t);
               row.order = 1;
               row.lane = lane.index;
@@ -4209,7 +4260,8 @@
               add(row);
               count += 1;
             }
-          });
+            if (count >= CHILD_ROW_CAP) break;
+          }
           return;
         }
 
@@ -6373,14 +6425,13 @@
                   });
                 }
               } catch (err) { /* 目录读不到就只靠 catalog */ }
-              /* 重会话降档：只认「泳道还活跃」的子代理。
-               * 大会话里历史子代理可能有几十条，逐条 retain + 读 store 的收益接近 0
-               * （它们早就收工了），成本却是持续读会话 store / 拉子会话历史 ——
-               * 这正是「面板自己把会话拖慢」的主要来源之一。 */
-              if (heavyRef.current) {
-                return out.filter(function (t) { return t && laneIsActive(t.id); }).slice(0, 8);
-              }
-              return out.slice(0, 8);
+              /* 重会话降档（v1.110.2 修正）：**不再把已收工的剔掉**。
+               * 旧写法 filter(laneIsActive) 会把「打开面板前就结束」和「排队期间结束」的
+               * 子代理每轮都剔一次，而它们又没写过已取标记 —— 于是永远读不到，
+               * 泳道只剩父日志那条「任务/结果」。降档的真实目的是「别持续轮询」，
+               * 不是「别读」：已经收工的走一次性读取（首读后立即 release），成本比原来更低。
+               * 上限与活跃优先的编排交给 planChildReads（可被自测直接打）。 */
+              return out;
             };
             const ac = new AbortController();
             const refs = [];
@@ -6453,6 +6504,10 @@
             const pollChild = function (entry) {
               if (cancelled) return;
               const id = entry.id;
+              /* 已收工的子代理：只读一次就收手（v1.110.2）。
+               * 旧实现把它们整类剔掉 —— 想省成本，结果是一整条泳道永远空白。
+               * 现在读 K 次（首读常只拿到 turnOutline，薄），拿到 Chat 或次数用尽即 release。 */
+              const onceOnly = laneIsActive(id) !== true;
               let ref = null;
               try {
                 const address = (typeof svc.subagentAddress === 'function' ? svc.subagentAddress(id) : null)
@@ -6573,6 +6628,18 @@
                   scheduleRecheck();
                   return;
                 }
+                /* 一次性档（v1.110.2）：已收工的子代理不持续轮询。
+                 * 拿到 Chat 立刻收手；只拿到薄 turnOutline 就再试几次（ONCE_READ_K），
+                 * 之后无论厚薄都收手并 release —— 不留在内存里空转，也不假装读到了。
+                 * 薄数据仍会 publish（用户先看到任务/每轮摘要），绝不会因为「不够厚」而丢。 */
+                if (onceOnly && tries >= ONCE_READ_K) {
+                  outlineFetched.current[parentId + ':' + id] = true;
+                  delete inFlight[id];
+                  diag('child-once', id, 'chat=' + lastCount + ' tries=' + tries
+                    + ' rich=' + (got.gotRich ? '1' : '0'));
+                  try { if (ref && typeof ref.release === 'function') ref.release(); } catch (err) { /* ignore */ }
+                  return;
+                }
                 if (tries >= 1800) { // 700ms × 1800 ≈ 21 分钟
                   delete inFlight[id];
                   diag('child-give-up', id, 'tries=' + tries + ' chat=' + lastCount
@@ -6615,19 +6682,28 @@
               if (cancelled) return;
               round += 1;
               const all = discover();
-              const fresh = all.filter(function (t) {
-                if (!t || !t.id) return false;
-                if (outlineFetched.current[parentId + ':' + t.id]) return false; // 已拿到丰富数据
-                if (inFlight[t.id]) return false;                                 // 已经在轮询
-                return true;
-              });
-              if (fresh.length) {
+              /* 谁来读、怎么读（v1.110.2）：活跃的持续轮询；已收工的走一次性档。
+               * 由 planChildReads 统一编排，重会话的上限也在这里生效（超了打 diag）。 */
+              const plan = planChildReads(
+                all,
+                function (id) { return laneIsActive(id) === true; },
+                function (id) { return outlineFetched.current[parentId + ':' + id] === true; },
+                HEAVY_CHILD_CAP
+              );
+              const queuedPoll = plan.poll.filter(function (t) { return !inFlight[t.id]; });
+              const queuedOnce = plan.once.filter(function (t) { return !inFlight[t.id]; });
+              if (plan.poll.length + plan.once.length > HEAVY_CHILD_CAP) {
+                diag('child-cap', 'active=' + plan.poll.length + ' settled=' + plan.once.length
+                  + ' cap=' + HEAVY_CHILD_CAP);
+              }
+              if (queuedPoll.length || queuedOnce.length) {
                 if (round === 1 || Object.keys(inFlight).length === 0) {
-                  diag('children', 'all=' + all.length + ' fresh=' + fresh.length
-                    + ' ids=' + fresh.map(function (t) { return t.id; }).join('|'));
+                  diag('children', 'all=' + all.length + ' poll=' + queuedPoll.length
+                    + ' once=' + queuedOnce.length
+                    + ' ids=' + queuedPoll.concat(queuedOnce).map(function (t) { return t.id; }).join('|'));
                 }
-                fresh.forEach(function (t) { inFlight[t.id] = true; });
-                run(fresh);
+                queuedPoll.concat(queuedOnce).forEach(function (t) { inFlight[t.id] = true; });
+                run(queuedPoll.concat(queuedOnce));
               } else if (round === 1) {
                 diag('no-children', 'lanes=' + (lanesRef.current || EMPTY)
                   .map(function (l) { return l.index + ':' + (l.active ? 'A' : '-') + ':' + l.id; }).join(',')
@@ -9150,6 +9226,7 @@
       // 子会话 retain 选项与 Chat 空数组分类（v1.110.1）：自测直接打这两个纯函数
       childRetainOptions: childRetainOptions,
       childChatState: childChatState,
+      planChildReads: planChildReads,
       shouldLogChildChatFacet: shouldLogChildChatFacet,
       SESSION_SORT_KEYS: SESSION_SORT_KEYS,
       SESSION_SORT_LABELS: SESSION_SORT_LABELS,

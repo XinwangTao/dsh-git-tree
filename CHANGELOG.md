@@ -2,6 +2,40 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.110.2] - 2026-12-15
+
+**这一版把 1.110.1 记录下来的三条「子 Agent 轨迹」缺陷一并修掉。** 三条都属于同一类：**静默丢数据** —— 不报错、不崩溃，只是图上少了几行，而用户只能得出「这插件不好用」的结论。
+
+### Fixed
+
+- **重会话里已收工的子代理 100% 读不到。** `discover()` 在 `heavyRef.current` 时执行 `out.filter(laneIsActive)`，而 `laneIsActive = !hasResult`（父日志里这次派发已经有了结果）。于是「打开面板前就结束」和「排队期间结束」的子代理每一轮都被剔一次，而它们又没写过 `outlineFetched` —— 剔除后下一轮重新进候选、再被剔，**永远读不到**。降档的真实目的是「别持续轮询」，不是「别读」。现在已收工的子代理走**一次性档**：读 K 次（`ONCE_READ_K=3`，首读常只拿到薄的 turnOutline），拿到 Chat 或次数用尽即 `ref.release()` 并打 `child-once` 诊断。成本比原来更低——原来那 8 条还在的逻辑每个 retain 最长存活 30 分钟。
+- **泳道 id 按下标配对 catalog，会串到别的子代理头上。** 旧写法一律 `catalogList[k]`：失败派发不占泳道却可能占掉 catalog 的一个位置，少一条/多一条也会整体错位，于是泳道 id 指向**另一个**子会话，它自己的轨迹被静默丢弃（长会话、多轮派发几乎必发）。现在先按**名字**认人（派发参数里的 `name` 与 catalog 条目同名，不会因条目增减漂移），认不出才退回位置兜底。
+- **子代理节点超过 60 条时保留最老的，把交付切掉。** `childNodes` 按时间升序，`count >= 60` 从头部数 ⇒ 只留前 60 条。子代理跑到 100 步时，用户看到前 60 步，**最后 40 步和最终交付全部消失**。改成从尾部取窗口（与全树截断「只保留最后 N 行」同口径），并在循环内用 `break` 而不是靠 `return` 提前退出。
+- **子代理再派子代理时，那一行整条消失。** `isLaunchName(name)` 命中后 `return` 是连**行**一起丢，不是「不展开成嵌套泳道」。现在照常显示该行（名字就是它调用的工具名），只是不建嵌套泳道。
+
+### Changed
+
+- `discover()` 不再按活跃性剔除候选：降档从「谁值得读」改成「怎么读」（活跃持续轮询 / 已收工一次性），上限与优先级统一由 `planChildReads` 编排。
+- 子会话节点合并的循环从 `forEach` 改成带 `break` 的 `for`，起点为尾部窗口；`return` 全部改为 `continue`（原来 `return` 会顺带跳过剩余节点）。
+- `retain` 的释放提前到一次性档结束时（`child-once`），不再等组件卸载才 release。
+
+### Added
+
+- `planChildReads(candidates, isActive, isFetched, cap)`：把「谁读、怎么读」抽成纯函数——活跃的进 `poll`（持续轮询），已收工的进 `once`（一次性），`isFetched` 跳过，上限 `HEAVY_CHILD_CAP=32` 且**超限打 `child-cap` 诊断**而不是静默丢。
+- 六条回归断言（495–500）：已收工必须进一次性档 / 尊重已取标记并截断 / 60 条取尾部 / 孙代理行保留 / 按名字认 catalog / `discover` 不按活跃剔人。
+- **六项变异逐一验证全红**：已收工被剔除、`once` 恒空、忽略 `isFetched`、从头部取 60、孙代理丢行、退回位置配对。
+
+### Verified
+
+- `test/logic.mjs` **500/500**（494 → 500）；`test/apps-host.mjs` **603 ok / 0 FAIL**；`npm test` **exit 0**。
+- `docs-check` 失败 0 / 警告 0、`pii-scan` clean、`lint-css-geometry` 0 条警告、`check-doc-refs` 三类全绿、`audit-sort-keys --self-test` 18/18、`check-metric-candidates --self-test` 23/23。
+
+### 已知限制
+
+1. **重会话降档从未在真实浏览器里触发过** —— 一次性档的 retain 成本是推算（本机最大会话 31,291 记录 / 129 次 team_dispatch ≈ 2.6s Host CPU），不是实测。
+2. **`entries` 支路仍无上限** —— 同一条泳道若只有 turnOutline（无 Chat），500 轮会铺 1002 行；`nodes` 支路才有 60 条上限。
+3. **一条泳道同时有 nodes 与 entries 时**，父日志的「任务」行会被删掉，但 entries 又不会铺（因为 nodes 支路已 `return`）——该 brief 会凭空消失。未修。
+4. **子泳道只认 `tool-result` 与含文本 `assistant` 两种 kind**（主泳道认 9 种）：子会话里的 `turn-error` / `model-retry` / `compaction` / `command` / `user` 不会单独成行。
 ## [1.110.1] - 2026-12-15
 
 **这一版修的是「子 Agent 轨迹太少」——一个从 v1.0.0 起就存在的静默失效，被 DSH 0.3.0 的 facet 契约放大成常态。** 用户报告泳道里只剩任务与结果，中间的工具调用一条都没有。数据一直在磁盘上（实测某个子会话 `tool/result` 71 条、`assistant/message` 30 条），丢在读取端：DSH 0.3.0 起，`ctx.sessions.retain()` 的 `facets` 默认是**空集**，而 Chat 组装器只有在某个 reference 持有 `conversation` facet 时才折叠节点（`dsh-client-ui-conversation` assembly.ts：「while the facet is not retained, the target's view stays empty」）。插件调用 `retain(address, { source, signal })` 没声明它，于是 `ChatSnapshot.legacy.nodes` 恒为空数组，`readChat()` 返回 null，渲染只能退回 `turnOutline` 的每轮任务/结果摘要。

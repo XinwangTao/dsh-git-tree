@@ -1166,7 +1166,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 494; /* 本版 479 → 485：分半信度偏低的五项改成「选中态提示」（不改下拉标签，395 的 25 / 11 尺子因此一格没动）—— 提示齐备且其余键空串 / 四类诊断各写各的、数字不串门 / 中英都不含评价词（stable 藏在 unstable 里，这条表就是网） / 是整句不是换个词 / 真的上屏（默认 burn 一条都没有） / select title 跟着变 / 与 partial、missing、budget 三行共存 + 25 → 26：474 / 475 / 476 / 477 / 478（readLinesMed 落地 + shellFailRate 只进响应 ——
+const EXTRA_TOTAL = 500; /* 本版 479 → 485：分半信度偏低的五项改成「选中态提示」（不改下拉标签，395 的 25 / 11 尺子因此一格没动）—— 提示齐备且其余键空串 / 四类诊断各写各的、数字不串门 / 中英都不含评价词（stable 藏在 unstable 里，这条表就是网） / 是整句不是换个词 / 真的上屏（默认 burn 一条都没有） / select title 跟着变 / 与 partial、missing、budget 三行共存 + 25 → 26：474 / 475 / 476 / 477 / 478（readLinesMed 落地 + shellFailRate 只进响应 ——
  * 三份表 26 键且新键位置一致、shellFailRate 一份都没有 / 文案映射与 395 尺子 / 真能排（0 与 .5 参与、按数值比、null 末尾）/
  * 不出值格 + 两个字段照发 + 两个纯函数导出 / shellFailRate 只进响应：不在任何排序表里也不出值格）+ 上一版 468 / 469 / 470 / 471 / 472 / 473（流式延迟族只收 streamP90Ms ——
  * 三份表 25 键且新键位置一致 / 位置（紧跟 toolLatencyMedianMs、callGapCv 仍末端 + 461 锚点改指新邻居）/
@@ -10297,6 +10297,120 @@ testExtra('494 空 Chat 只在结构性缺口时报一次：no-facet/absent 报�
   assert.ok(/retainInfo\(id\)/.test(src), '诊断没走 retainInfo（拿不到 facet 计数）');
   assert.ok(src.indexOf('shouldLogChildChatFacet(state, chatFacetLogged[id] === true)') >= 0,
     '调用点没走 shouldLogChildChatFacet（守卫又变成不可测）');
+});
+
+/* ── v1.110.2 · 三条「子 Agent 轨迹」缺陷的回归 ───────────────────────────
+ * 共同点：三条都是**静默**丢数据 —— 泳道串位、已收工子代理整类不读、长子代理只留最老 60 行。
+ * 每条都配一个能杀死错误实现的断言，而不是只查源码字符串。
+ */
+
+/* 495 已收工的子代理必须有人读（旧实现在重会话里把它们整类剔掉）。
+ * 红法：planChildReads 对 !isActive 直接丢弃（旧 filter 行为）。 */
+testExtra('495 planChildReads 把已收工的子代理排进一次性读取，而不是丢掉', () => {
+  const P = X.planChildReads;
+  const cand = [
+    { id: 'a-running' }, { id: 'b-done' }, { id: 'c-done' }, { id: 'd-running' },
+  ];
+  const active = { 'a-running': true, 'b-done': false, 'c-done': false, 'd-running': true };
+  const fetched = {};
+  const plan = P(cand, (id) => active[id] === true, (id) => fetched[id] === true, 32);
+  assert.strictEqual(plan.poll.map((t) => t.id).join(','), 'a-running,d-running',
+    '活跃的应进 poll，实际 ' + JSON.stringify(plan.poll.map((t) => t.id)));
+  assert.strictEqual(plan.once.map((t) => t.id).join(','), 'b-done,c-done',
+    '已收工的必须进 once（否则永远读不到），实际 ' + JSON.stringify(plan.once.map((t) => t.id)));
+  assert.ok(plan.once.length > 0, '已收工的被整类丢弃了（重会话里泳道会永远空白）');
+});
+
+/* 496 已取过的（onceRead）不再重排；上限生效且活跃优先。
+ * 红法：忽略 isFetched / 不切上限。 */
+testExtra('496 planChildReads 尊重已取标记并按上限截断', () => {
+  const P = X.planChildReads;
+  const cand = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  const done = { a: true, b: true, c: true };
+  const allFetched = P(cand, () => true, (id) => done[id] === true, 32);
+  assert.strictEqual(allFetched.poll.length + allFetched.once.length, 0,
+    '三个都取过了还在排（会无限重复读）');
+  const many = [];
+  for (let i = 0; i < 50; i += 1) many.push({ id: 'c' + i });
+  const capped = P(many, () => false, () => false, 8);
+  assert.strictEqual(capped.once.length, 8, '上限没生效，实际 ' + capped.once.length);
+  assert.strictEqual(capped.once.map((t) => t.id).join(','), 'c0,c1,c2,c3,c4,c5,c6,c7',
+    '截断顺序不对（应当保持发现顺序）');
+});
+
+/* 497 子会话 Chat 只保留**最新** 60 条（旧实现保留最老，交付被切）。
+ * 红法：改回从头部取。 */
+testExtra('497 子会话节点超过上限时保留最新，而不是最老', () => {
+  const nodes = [toolResult(1, 5000, 'subagent', { prompt: 'x', name: 'kid' }, { callTime: 1000 })];
+  const childNodes = [];
+  for (let i = 0; i < 100; i += 1) {
+    childNodes.push({
+      kind: 'tool-result', seq: i, time: 2000 + i * 10, callId: 'k' + i, name: 'pwsh',
+      args: {}, call: { name: 'pwsh', argsRaw: '{}' }, isError: false, content: '', subCalls: [],
+    });
+  }
+  const outlines = { 'kid': { nodes: childNodes, settledMs: 0 } };
+  const catalog = [{ id: 'kid', childSessionId: 'kid', name: 'kid', createdAt: 0, mode: 'default' }];
+  const tree = DEBUG.buildRelayTree(nodes, [], catalog, outlines);
+  // 只看子会话自己的节点：父日志那条派发行时间戳是 1000，不参与上限统计
+  const laneRows = tree.rows.filter((r) => r.lane > 0 && typeof r.sortTime === 'number' && r.sortTime >= 2000);
+  assert.ok(laneRows.length > 0, '子泳道一行都没有');
+  const lastTime = 2000 + 99 * 10;
+  assert.ok(laneRows.some((r) => r.sortTime === lastTime),
+    '最新的一条（' + lastTime + '）没出现 —— 保留了最老的 60 条？');
+  const earliest = Math.min.apply(null, laneRows.map((r) => r.sortTime));
+  assert.ok(earliest > 2000, '仍从最早的节点开始取（起点应为尾部窗口），实际最早 ' + earliest);
+  assert.ok(laneRows.length <= 60, '超过 60 条上限，实际 ' + laneRows.length);
+});
+
+/* 498 子代理再派子代理时，那一行不能整条消失（旧实现 `return` 连行一起丢）。
+ * 红法：把 isLaunchName 的分支改回 return。 */
+testExtra('498 子会话里的派发（孙代理）仍有自己的一行，不再整条丢弃', () => {
+  const nodes = [toolResult(1, 5000, 'subagent', { prompt: 'x', name: 'kid' }, { callTime: 1000 })];
+  const outlines = {
+    'kid': {
+      nodes: [
+        { kind: 'tool-result', seq: 1, time: 2100, callId: 'g1', name: 'team_dispatch',
+          args: {}, call: { name: 'team_dispatch', argsRaw: '{}' }, isError: false, content: '', subCalls: [] },
+        { kind: 'tool-result', seq: 2, time: 2200, callId: 'g2', name: 'pwsh',
+          args: {}, call: { name: 'pwsh', argsRaw: '{}' }, isError: false, content: '', subCalls: [] },
+      ],
+      settledMs: 0,
+    },
+  };
+  const catalog = [{ id: 'kid', childSessionId: 'kid', name: 'kid', createdAt: 0, mode: 'default' }];
+  const tree = DEBUG.buildRelayTree(nodes, [], catalog, outlines);
+  const names = tree.rows.filter((r) => r.lane > 0).map((r) => r.name);
+  assert.ok(names.indexOf('pwsh') >= 0, '普通工具行丢了：' + JSON.stringify(names));
+  assert.ok(names.indexOf('team_dispatch') >= 0,
+    '孙代理那一行整条消失（旧实现的 return）：' + JSON.stringify(names));
+});
+
+/* 499 catalog 与派发按**名字**认人，位置错位时不串到别人头上。
+ * 红法：改回一律 catalogList[k]。 */
+testExtra('499 泳道按名字认 catalog，catalog 多一条也不会串到别的子代理', () => {
+  const nodes = [toolResult(1, 5000, 'subagent', { prompt: 'x', name: 'tester' }, { callTime: 1000 })];
+  // 故意把 catalog 的第一条换成别人：位置配对会把泳道 id 指到 's-other'
+  const catalog = [
+    { id: 's-other', childSessionId: 's-other', name: 'other', createdAt: 0, mode: 'default' },
+    { id: 's-tester', childSessionId: 's-tester', name: 'tester', createdAt: 1, mode: 'default' },
+  ];
+  const outlines = { 's-tester': { nodes: [{ kind: 'type' }], settledMs: 0 } };
+  const tree = DEBUG.buildRelayTree(nodes, [], catalog, outlines);
+  assert.strictEqual(tree.lanes.length, 2, '应只有主泳道 + 1 条子泳道，实际 ' + tree.lanes.length);
+  assert.strictEqual(tree.lanes[1].id, 's-tester',
+    '泳道 id 串到了 ' + tree.lanes[1].id + '（按位置配对了 catalog）');
+});
+
+/* 500 discover 不再按「活跃」剔人（旧实现在重会话里把已收工的整类剔掉）。
+ * 红法：把 discover 的 return 改回 out.filter(laneIsActive)。 */
+testExtra('500 discover 的返回值不经过活跃性过滤（已收工的仍在候选里）', () => {
+  // 行为面：discover 内部只依赖 catalogRef / svc；这里查它的返回表达式不含活跃过滤。
+  const seg = src.slice(src.indexOf('const discover = function () {'), src.indexOf('const ac = new AbortController();'));
+  assert.ok(seg.length > 0, '没找到 discover 源码段（重构了？请同步这条断言）');
+  assert.strictEqual(/out\.filter\(function \(t\) \{ return t && laneIsActive/.test(seg), false,
+    'discover 又按活跃性剔人（已收工子代理会永久读不到）');
+  assert.ok(/return out;/.test(seg), 'discover 没有直接返回候选集');
 });
 
 if (extraFailures.length) {
