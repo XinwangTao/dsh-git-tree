@@ -3052,6 +3052,32 @@
   const STALE_DISMISS_PREFIX = 'dsh-git-tree:staleDismissed:';
   const STALE_KINDS = ['restart', 'refresh'];
 
+  /** 子会话 retain 的选项（v1.110.1）：DSH 0.3.0 起 Chat 组装**只在某个 reference 持有
+   * `conversation` facet 时运行**（dsh-client-ui-conversation assembly.ts：「while the facet is
+   * not retained, the target's view stays empty」）。不声明它就永远读到空数组，泳道只剩
+   * turnOutline 的每轮任务/结果 —— 这就是「子代理只跑了一步」的又一成因，而且完全静默。
+   * 只补 facets 一个键：source / signal / connection 的语义都不动（connection 缺省仍为 true）。 */
+  function childRetainOptions(signal) {
+    return { source: 'git-tree', facets: { conversation: true }, signal: signal };
+  }
+
+  /** 读到的子会话 Chat 属于哪种情况（v1.110.1）：
+   *   'rows'    —— 有节点，正常；
+   *   'empty'   —— facet 已持有、暂时还没折叠出东西（可能真的还没落盘）；
+   *   'no-facet'—— facet 计数为 0：这个空数组是**配置错**，不是「还没加载」，重试一万次也还是空；
+   *   'absent'  —— 拿不到 retainInfo（老 Host）：不做判断，按老行为静默。 */
+  function childChatState(nodes, retainedConversationCount) {
+    if (Array.isArray(nodes) && nodes.length > 0) return 'rows';
+    if (typeof retainedConversationCount !== 'number') return 'absent';
+    return retainedConversationCount > 0 ? 'empty' : 'no-facet';
+  }
+
+  /** 这个子会话要不要打「空 Chat」诊断：只有**结构性**的两种情况值得报，
+   * 且每个子会话只报一次（alreadyLogged 由调用方写回）—— 正常加载中的 empty 不报。 */
+  function shouldLogChildChatFacet(state, alreadyLogged) {
+    if (alreadyLogged) return false;
+    return state === 'no-facet' || state === 'absent';
+  }
   /** 投影取值（v1.110.0）：DSH 0.3.0 起 session.projections 只剩 faceOf(key)，get(key) 已移除。
    * 两种形状都认，读不到一律 null（不猜值、不返回空对象）：
    *   新：faceOf(key) -> ObservableSnapshot，再 getSnapshot()
@@ -6359,6 +6385,7 @@
             const ac = new AbortController();
             const refs = [];
             const chatSubs = {}; // 每个子会话 chat target 的订阅（激活用的，必须留存）
+            const chatFacetLogged = {}; // 每个子会话只报一次「facet 缺失」诊断，不刷屏
             let cancelled = false;
 
 
@@ -6386,7 +6413,24 @@
                 }
                 const snap = typeof target.getSnapshot === 'function' ? target.getSnapshot() : null;
                 const nodes = snap && snap.legacy && Array.isArray(snap.legacy.nodes) ? snap.legacy.nodes : null;
-                return nodes && nodes.length ? nodes : null;
+                if (nodes && nodes.length) return nodes;
+                /* v1.110.1：空数组有两种完全不同的意思，以前都被当成「还没加载」：
+                 *  · facet 已持有（计数 > 0）→ 确实还没折叠出东西，继续轮询是对的；
+                 *  · facet 计数为 0 → 组装器根本没跑，这个空数组永远不会变。
+                 * 后者以前只能靠「泳道怎么老是 3 行」去猜，现在每个子会话打一次诊断。 */
+                try {
+                  const info = svc && typeof svc.retainInfo === 'function'
+                    ? svc.retainInfo(id) : null;
+                  const snap2 = info && typeof info.getSnapshot === 'function' ? info.getSnapshot() : info;
+                  const facets = snap2 && snap2.retainedFacets ? snap2.retainedFacets : null;
+                  const count = facets && typeof facets.conversation === 'number' ? facets.conversation : undefined;
+                  const state = childChatState(nodes, count);
+                  if (shouldLogChildChatFacet(state, chatFacetLogged[id] === true)) {
+                    chatFacetLogged[id] = true; // 只报一次：写回在决定之后，守卫本身可被断言
+                    try { console.log('[git-tree][gt-diag] chat-' + state, id, 'conversation=' + String(count)); } catch (e) { /* ignore */ }
+                  }
+                } catch (err) { /* 拿不到 retainInfo 就不说话（老 Host 行为不变） */ }
+                return null;
               } catch (err) {
                 if (!chatErrLogged) {
                   chatErrLogged = true;
@@ -6418,7 +6462,9 @@
                     mode: entry.mode === 'one-shot' || entry.mode === 'unknown' || entry.mode === 'continuable'
                       ? entry.mode : 'continuable',
                   };
-                ref = svc.retain(address, { source: 'git-tree', signal: ac.signal });
+                /* v1.110.1：必须显式持有 conversation facet，否则 Chat 组装器不折叠，
+                 * legacy.nodes 恒空 —— 泳道只剩 turnOutline 的任务/结果（静默的「只跑一步」）。 */
+                ref = svc.retain(address, childRetainOptions(ac.signal));
                 refs.push(ref);
               } catch (err) {
                 try { console.log('[git-tree] retain failed', id, String(err && err.message || err)); } catch (e) { /* ignore */ }
@@ -9101,6 +9147,10 @@
       relativeTime: relativeTime,
       // 投影新旧两种形状的取值（v1.110.0）：自测直接打这个纯函数
       readOneProjection: readOneProjection,
+      // 子会话 retain 选项与 Chat 空数组分类（v1.110.1）：自测直接打这两个纯函数
+      childRetainOptions: childRetainOptions,
+      childChatState: childChatState,
+      shouldLogChildChatFacet: shouldLogChildChatFacet,
       SESSION_SORT_KEYS: SESSION_SORT_KEYS,
       SESSION_SORT_LABELS: SESSION_SORT_LABELS,
       isSessionSortKey: isSessionSortKey,

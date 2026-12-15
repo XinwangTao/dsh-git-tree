@@ -1166,7 +1166,7 @@ try {
  * 与原 7 条分开计数：原契约输出必须仍是「PASS 7/7」，新增用例单独一行 PASS extras。
  */
 const X = DEBUG;
-const EXTRA_TOTAL = 490; /* 本版 479 → 485：分半信度偏低的五项改成「选中态提示」（不改下拉标签，395 的 25 / 11 尺子因此一格没动）—— 提示齐备且其余键空串 / 四类诊断各写各的、数字不串门 / 中英都不含评价词（stable 藏在 unstable 里，这条表就是网） / 是整句不是换个词 / 真的上屏（默认 burn 一条都没有） / select title 跟着变 / 与 partial、missing、budget 三行共存 + 25 → 26：474 / 475 / 476 / 477 / 478（readLinesMed 落地 + shellFailRate 只进响应 ——
+const EXTRA_TOTAL = 494; /* 本版 479 → 485：分半信度偏低的五项改成「选中态提示」（不改下拉标签，395 的 25 / 11 尺子因此一格没动）—— 提示齐备且其余键空串 / 四类诊断各写各的、数字不串门 / 中英都不含评价词（stable 藏在 unstable 里，这条表就是网） / 是整句不是换个词 / 真的上屏（默认 burn 一条都没有） / select title 跟着变 / 与 partial、missing、budget 三行共存 + 25 → 26：474 / 475 / 476 / 477 / 478（readLinesMed 落地 + shellFailRate 只进响应 ——
  * 三份表 26 键且新键位置一致、shellFailRate 一份都没有 / 文案映射与 395 尺子 / 真能排（0 与 .5 参与、按数值比、null 末尾）/
  * 不出值格 + 两个字段照发 + 两个纯函数导出 / shellFailRate 只进响应：不在任何排序表里也不出值格）+ 上一版 468 / 469 / 470 / 471 / 472 / 473（流式延迟族只收 streamP90Ms ——
  * 三份表 25 键且新键位置一致 / 位置（紧跟 toolLatencyMedianMs、callGapCv 仍末端 + 461 锚点改指新邻居）/
@@ -10239,6 +10239,64 @@ testExtra('490 cwd 先读 binding.session，取不到再读列表快照 byId（�
     '没有从列表快照 byId 取 cwd 的回退（新版 cwd 会恒空）');
   assert.ok(/typeof row\.cwd === 'string'/.test(src490),
     'byId 取 cwd 时没做类型检查（可能塞进非字符串）');
+});
+
+/* ── v1.110.1 · 子会话 Chat 的 conversation facet ───────────────────────────
+ * DSH 0.3.0 起，Chat 组装只在某个 reference 持有 facets.conversation 时运行；
+ * 不声明它，legacy.nodes 永远是空数组，泳道只剩 turnOutline 的任务/结果。
+ * 这一组钉的是「必须声明」与「空数组的两种意思不能混」，不是某个具体写法。
+ */
+
+/* 491 retain 必须显式持有 conversation facet（漏了就是静默空 Chat）。
+ * 红法：删掉 facets / 把 conversation 改成 false / 把 source 改掉。 */
+testExtra('491 子会话 retain 显式持有 conversation facet，且保留 source 与 signal', () => {
+  const sig = { aborted: false };
+  const opt = X.childRetainOptions(sig);
+  assert.ok(opt && typeof opt === 'object', 'childRetainOptions 没返回对象');
+  assert.ok(opt.facets && typeof opt.facets === 'object', '没传 facets（Chat 组装器不会折叠）');
+  assert.strictEqual(opt.facets.conversation, true, 'conversation facet 不是 true（空 Chat 会静默发生）');
+  assert.strictEqual(opt.source, 'git-tree', 'source 被改掉了（retainInfo 的来源归属会错）');
+  assert.strictEqual(opt.signal, sig, 'signal 没透传（取消/释放语义会坏）');
+  assert.strictEqual(opt.connection, undefined, '不该显式改 connection：缺省 true 的语义要原样保留');
+});
+
+/* 492 调用点真的用了这个选项（纯函数对、调用点不用 = 白修）。
+ * 红法：把 retain 调用改回内联 { source, signal }。 */
+testExtra('492 真实 retain 调用点使用 childRetainOptions（不是内联对象）', () => {
+  assert.ok(src.indexOf('svc.retain(address, childRetainOptions(ac.signal))') >= 0,
+    'retain 调用点没走 childRetainOptions（facet 又会漏）');
+  assert.strictEqual(src.indexOf("svc.retain(address, { source: 'git-tree', signal: ac.signal })"), -1,
+    '还留着旧的、不带 facets 的 retain 调用');
+});
+
+/* 493 空数组的两种意思必须分开：facet 缺失是配置错，不是「还没加载」。
+ * 红法：把 no-facet 与 empty 合并 / 让缺失也返回 empty（会继续无限轮询空 Chat）。 */
+testExtra('493 childChatState 区分 rows / empty / no-facet / absent', () => {
+  const C = X.childChatState;
+  assert.strictEqual(C([{ kind: 'assistant' }], 1), 'rows', '有节点时应当 rows');
+  assert.strictEqual(C([], 1), 'empty', 'facet 已持有但空 -> empty（继续轮询是对的）');
+  assert.strictEqual(C([], 0), 'no-facet', 'facet 计数 0 -> no-facet（永远空，不是还没加载）');
+  assert.strictEqual(C([], undefined), 'absent', '拿不到 retainInfo -> absent（老 Host 不改行为）');
+  assert.strictEqual(C(null, 0), 'no-facet', 'nodes 为 null 且 facet 0 时也应当 no-facet');
+  assert.notStrictEqual(C([], 0), 'empty', 'no-facet 被当成 empty 了（会永远轮询一个不存在的 Chat）');
+  assert.notStrictEqual(C([], 1), 'no-facet', 'empty 被当成 no-facet 了（正常加载中的子会话被误报）');
+});
+
+/* 494 空 Chat 时诊断只报一次，且必须区分两种情况（不刷屏、不静默）。
+ * 红法：删掉 chatFacetLogged 守卫 / 删掉诊断分支。 */
+testExtra('494 空 Chat 只在结构性缺口时报一次：no-facet/absent 报，empty/rows 不报', () => {
+  const S = X.shouldLogChildChatFacet;
+  assert.strictEqual(S('no-facet', false), true, 'facet 缺失却不报（又变成静默）');
+  assert.strictEqual(S('absent', false), true, '拿不到 retainInfo 时不报（老 Host 线索丢失）');
+  assert.strictEqual(S('empty', false), false, '正常加载中也报（刷屏、误导）');
+  assert.strictEqual(S('rows', false), false, '有节点还报（无意义日志）');
+  assert.strictEqual(S('no-facet', true), false, '同一个子会话重复报（只报一次没生效）');
+  assert.strictEqual(S('absent', true), false, '同一个子会话重复报 absent');
+  assert.ok(src.indexOf("chat-' + state") >= 0, '诊断没带状态（分不出 facet 缺失与暂时为空）');
+  assert.ok(/retainedFacets/.test(src), '诊断没读 retainedFacets（等于没判据）');
+  assert.ok(/retainInfo\(id\)/.test(src), '诊断没走 retainInfo（拿不到 facet 计数）');
+  assert.ok(src.indexOf('shouldLogChildChatFacet(state, chatFacetLogged[id] === true)') >= 0,
+    '调用点没走 shouldLogChildChatFacet（守卫又变成不可测）');
 });
 
 if (extraFailures.length) {

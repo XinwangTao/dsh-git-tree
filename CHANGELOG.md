@@ -2,6 +2,41 @@
 
 本文件格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.110.1] - 2026-12-15
+
+**这一版修的是「子 Agent 轨迹太少」——一个从 v1.0.0 起就存在的静默失效，被 DSH 0.3.0 的 facet 契约放大成常态。** 用户报告泳道里只剩任务与结果，中间的工具调用一条都没有。数据一直在磁盘上（实测某个子会话 `tool/result` 71 条、`assistant/message` 30 条），丢在读取端：DSH 0.3.0 起，`ctx.sessions.retain()` 的 `facets` 默认是**空集**，而 Chat 组装器只有在某个 reference 持有 `conversation` facet 时才折叠节点（`dsh-client-ui-conversation` assembly.ts：「while the facet is not retained, the target's view stays empty」）。插件调用 `retain(address, { source, signal })` 没声明它，于是 `ChatSnapshot.legacy.nodes` 恒为空数组，`readChat()` 返回 null，渲染只能退回 `turnOutline` 的每轮任务/结果摘要。
+
+**为什么以前「看着还行」**：更早的 DSH 无条件组装 Chat，漏传 facet 没有后果；0.3.0 把它改成按声明计算后，同一行代码从「能用」变成「永远拿不到」，而且**不报错**——`readChat` 把空数组当「还没加载」，继续按 700ms 轮询一个永远不会变的空值。这正是本插件反复记录的同一类缺陷：兜底到看不见的地方，等于一个永远发现不了的失效。
+
+### Fixed
+
+- 子会话 `retain` 显式持有 `facets: { conversation: true }`（`childRetainOptions()`），`source` / `signal` / `connection` 缺省语义一律不动。
+- 空 Chat 不再一律当「还没加载」：`childChatState()` 区分 `rows` / `empty`（facet 已持有，确实还没折叠）/ `no-facet`（计数 0，配置错，重试一万次也空）/ `absent`（拿不到 retainInfo，老 Host 行为不变）。`shouldLogChildChatFacet()` 决定是否打一次 `[git-tree][gt-diag] chat-no-facet` 诊断——每个子会话只报一次，不刷屏。
+
+### Changed
+
+- 子会话 `retain` 的选项从内联对象改为 `childRetainOptions(signal)`：单一入口，漏传 facet 这类缺陷下次再也写不出来。
+- `readChat()` 的空数组处理从「一律当还没加载」改为按 `childChatState()` 分类，`no-facet` / `absent` 各打一次诊断（`chatFacetLogged` 每个子会话一次），正常加载中的 `empty` 保持安静。
+
+### Added
+
+- 四条回归断言（491–494）钉住「必须声明 facet」「调用点真的用它」「空数组的三种意思不能混」「结构性缺口只报一次」。**九项变异逐一验证全红**：删 facets / `conversation:false` / 调用点退回内联 / `no-facet` 当 `empty` / `empty` 当 `no-facet` / 删诊断分支 / 守卫永远报 / 忽略 `alreadyLogged` / 只认 `no-facet` 不认 `absent`。
+
+### Verified
+
+- `test/logic.mjs` **494/494**（490 → 494）；`test/apps-host.mjs` **603 ok / 0 FAIL**；`npm test` **全绿**。
+- `docs-check` 失败 0 / 警告 0、`pii-scan` clean、`lint-css-geometry` 0 条警告、`check-doc-refs` 三类全绿、`audit-sort-keys --self-test` 18/18、`check-metric-candidates --self-test` 23/23。
+
+### 版本口径更正
+
+上一版（1.110.0）的记录把当前 DSH 写作 `0.3.0-rc.1`；实测 `resources/runtime/primary-runtime/runtime.json` 是 **`0.3.0-rc.2`**，asar 内 `@deepseek-ai/dsh-*` 亦是 rc.2。1.110.0 的三处 API 适配对 rc.2 依然成立（已按 rc.2 源码逐个复核），只是版本标注写错了。
+
+### 已知限制
+
+1. **没有在真实浏览器里复测 200** —— 新版要签名 cookie，本机浏览器自动化后端当前不可用（`backend=none`），窗口截图接口也被环境拒绝。能确证的是：路由已注册（401 而非 404）、facet 契约与节点形状按 rc.2 源码逐条核对。
+2. **`turnOutline` / `subagentTiming` 两个投影是否在该 profile 启用未验证** —— 代码路径正确，未启用时取到 null，与「取不到」在界面上不可区分。
+3. **`catalogList[k]` 按下标配对泳道 id 是另一条真缺陷** —— 失败派发不占位、catalog 多一条时泳道会错位到别的子代理轨迹。本轮不在范围内，已记录为后续项。
+4. **重会话降档只读「活跃且前 8 条」子会话** —— 已收工的第 9 个之后永不读。同样是后续项。
 ## [1.110.0] - 2026-12-14
 
 **这一版适配 DSH 桌面版 0.3.0-rc.1：三处 API 换了形状，一处换掉了名字。** 升级后发现插件的 7 条 Host 路由全部返回 `401` —— 不是路由没注册（不存在的那条返回 `404`），而是鉴权被挡下。根因是 `connection.requestRejection` 这个 API 在 0.3.0 里**整个消失**（全包 23168 个条目里 0 命中），而插件从 v1.0.0 起就靠它给每条路由单独做鉴权。`fence()` 里写的是 `typeof connection.requestRejection === 'function' ? ... : undefined`，于是它**静默失效**：既不报错，也不鉴权。新版 `WebRoute.auth` 的缺省值是 `'required'`，插件从没声明过，于是全被拒。
