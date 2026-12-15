@@ -1,0 +1,11 @@
+# v1.110.2 · 变异验证（6/6 KILLED）
+# 同前：本仓库无 test/mutations/ 与 mutation-check.sh；一次性脚本改 client.js → 跑 node test/logic.mjs → 恢复。
+
+M10 已收工被 discover 剔除（旧 filter 行为）   -> KILLED
+M11 planChildReads 丢弃已收工（once 恒空）      -> KILLED
+M12 忽略 isFetched                              -> KILLED
+M13 60 条从头部取                               -> KILLED
+M14 孙代理整条丢行                              -> KILLED
+M15 退回位置配对 catalog                        -> KILLED
+
+# 对照：M10 首次 SURVIVED（495 只测纯函数），补 500（查 discover 返回表达式）后转 KILLED。
