@@ -1,0 +1,29 @@
+# P2 · 客户端 API 适配（DSH 0.3.0-rc.2 源码核对 + 代码形状核对）
+# 实测安装版本：resources/runtime/primary-runtime/runtime.json → desktopVersion = 0.3.0-rc.2
+#                （原计划写作 rc.1，属标注偏差；asar 内 @deepseek-ai/dsh-* 亦为 rc.2）
+
+## 已确认的契约（逐条摘自 rc.2 打包源码）
+1. dsh-api-session-controller/src/client/contract/session.ts:56-64
+   faceOf(key): ObservableSnapshot<unknown> —— getSnapshot() 返回 projection 值本身；缺省为 undefined 快照。
+   → GitTree readOneProjection 取值语义正确（turnOutline=条目数组；subagentTiming={settledMs}）。
+2. dsh-api-session-controller/src/client/contract/sessions.ts:35-49,66-76
+   SessionRetainOptions.facets：「an absent key is not computed」；connection 缺省 true。
+   → **retain 未声明 facets 时，相关派生物根本不会计算。**
+3. dsh-client-ui-conversation/src/client/conversation/assembly.ts:52-56,164-184,403-410
+   「while the facet is not retained, the target's view stays empty」——conversation facet 计数是唯一闸门。
+4. dsh-client-ui-chat/src/client/conversation-nodes/chat-snapshot-builder.ts:852-893,992-997
+   legacy.nodes = 已定稿贡献按 seq 排序；ToolResultNode{kind:'tool-result',time,callId,name,isError}、
+   AssistantMessageNode{kind:'assistant',time,blocks} —— 形状与 GitTree client.js 合并逻辑一致。
+5. SessionListState{ids,byId,phase,...} 无 current/selected；SessionFace 无 cwd，SessionSummary 有 cwd。
+   → v1.110.0 的三处兼容改法方向正确（sessions.list 用 getSnapshot、cwd 走 byId）。
+
+## 命中的缺陷（P2 结论）
+DEF-1（严重，本轮修复）：client.js pollChild 的 svc.retain(address,{source,signal}) 未声明
+        facets:{conversation:true} → legacy.nodes 恒为 []；readChat 返回 null；渲染退回 turnOutline。
+        对照组：dsh-client-ui-subagent / sidebar-right / workspace 三处均显式声明该 facet。
+DEF-2（真缺陷，未修）：buildRelayTree 用 catalogList[k] 按下标配对 lane.id；失败派发不占位、
+        catalog 多一条时泳道会取到别的子代理轨迹。
+DEF-3（真缺陷，未修）：重会话降档只读「活跃且前 8 条」子会话，已收工的第 9 个之后永不读。
+DEF-4（真缺陷，未修）：合并期只认 tool-result 与含文本 assistant；纯 tool-call 步、reasoning 不成行；
+        单子会话 60 行上限保留最老。
+DEF-5（环境）：无签名 cookie 时无法验证认证后 200（见 P1）。

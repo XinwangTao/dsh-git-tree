@@ -1,0 +1,25 @@
+# P1 · Host 鉴权与路由（只读探测）
+# 时间：2026-12-15 10:13 前后；端口 65058（DSH WebServer，pid 64996，boot 08:58:19）；9230 为 PTC，非 GitTree。
+# 无凭据 GET，仅看状态码；不读取、不请求、不输出任何 cookie/token。
+
+$ for p in /git-tree/health /git-tree/apps /git-tree/sessions /git-tree/stats /git-tree/history /git-tree/launch /git-tree/icon/x.png; do curl -s -o /dev/null -w "65058 $p -> %{http_code}\n" http://127.0.0.1:65058$p; done
+65058 /git-tree/health -> 401
+65058 /git-tree/apps -> 401
+65058 /git-tree/sessions -> 401
+65058 /git-tree/stats -> 401
+65058 /git-tree/history -> 401
+65058 /git-tree/launch -> 401
+65058 /git-tree/icon/x.png -> 401
+
+$ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:65058/git-tree/definitely-no-route
+65058 /git-tree/definitely-no-route -> 404
+65058 /git-tree/ -> 404
+65058 /git-tree/health/x -> 404
+65058 POST /git-tree/whatever -> 405 (Allow: GET, HEAD)
+65058 /api/health -> 401   # 前缀鉴权门同样 401：401 不能区分「插件坏了」
+65058 / -> 401 (HTML 12921 B)
+
+# 结论（可证）：7 条路由已注册且要求认证（exact×6 + prefix×1），未注册路径 404。
+# 结论（不可证）：认证后的 200 与实际面板渲染 —— 需要浏览器签名 cookie；本机浏览器自动化 backend=none，
+#                 窗口截图接口被环境拒绝（MOD_DOES_NOT_SUPPORT_IMAGES）。故不产出 after/ 截图。
+# 结论（不可证）：日志里不存在 HTTP 访问审计（webserver 不写 access log），无法区分真实页面请求与裸探测。

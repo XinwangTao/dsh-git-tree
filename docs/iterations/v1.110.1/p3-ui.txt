@@ -1,0 +1,18 @@
+# P3 · 真实 UI 状态（未能采集，如实记录）
+
+尝试与结果：
+1. bcdp_help → backend=none（本机无可用浏览器自动化后端；无 CDP 端点、无本机 ego CLI 激活）。
+2. cua getCapabilities → 可用（accessibility/screenRecording=true，sessionLocked=false）。
+3. cua listWindows → 找到 DSH 窗口（title「贴片机CLI功能整合项目 (3) — DeepSeek Harness」，2560×1392）。
+4. cua screenshot(windowId=78520646) → 失败：MOD_DOES_NOT_SUPPORT_IMAGES。
+   （当前 lead 模型未声明图像输入；这是环境限制，不是页面故障。）
+
+因此：**没有**P3 的视觉/渲染转储，也不据此宣称面板「空白」或「正常」。
+用户口述的体验症状（「子 Agent 轨迹太少」）是这一轮的触发证据；根因由 P2 的契约与代码对照确认，
+不依赖 P3。
+
+复现方法（下次有人能做 UI 观测时）：
+1. 让某会话派过 subagent/team_dispatch；
+2. 控制台：ctx.sessions.retainInfo('<childId>').getSnapshot() → 修复前 retainedFacets 为 undefined；
+3. 打开该 child 的 chat（侧栏内部会带 facet）→ 泳道立即长出工具调用行；
+4. 修复后：面板自身 retain 期间 retainedFacets.conversation 应为 1，且 [git-tree][gt-diag] chat-no-facet 不再出现。
